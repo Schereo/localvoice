@@ -178,6 +178,7 @@ def update_keys(feed_url):
 
 
 def engine_path(option):
+    """localvoice-engine in the layout scripts/build-engine.sh stages (its dist/ folder)."""
     if option:
         return option.resolve(strict=True)
     output = subprocess.check_output([str(ROOT / "scripts/build-engine.sh")], text=True)
@@ -185,11 +186,32 @@ def engine_path(option):
     return Path(line[len("Engine: "):])
 
 
+def embed_engine(engine, helpers, legal):
+    """The helper, the MLX kernels it loads from beside it, and the licenses of what it links."""
+    dist = engine.parent
+    metallib = dist / "mlx.metallib"
+    notices = dist / "licenses"
+    license_file = dist / "FluidAudio-LICENSE"
+    staging.require(metallib.is_file() and notices.is_dir() and license_file.is_file(),
+                    f"Expected mlx.metallib, licenses/ and FluidAudio-LICENSE beside {engine}.")
+    shutil.copy2(engine, helpers / "localvoice-engine")
+    shutil.copy2(metallib, helpers / "mlx.metallib")
+    span = dist / staging.SPAN_RUNTIME
+    if span.is_file():
+        shutil.copy2(span, helpers / staging.SPAN_RUNTIME)
+    shutil.copy2(license_file, legal / "FluidAudio-LICENSE")
+    if (dist / "ThirdPartyLicenses").is_dir():
+        shutil.copytree(dist / "ThirdPartyLicenses", legal / "FluidAudio-ThirdPartyLicenses")
+    for item in sorted(notices.iterdir()):
+        shutil.copy2(item, legal / item.name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", default=shutil.which("python3.11"),
                         help="existing ARM64 Python 3.11 (not installed by this script)")
-    parser.add_argument("--engine", type=Path, help="reuse a previously built localvoice-engine")
+    parser.add_argument("--engine", type=Path,
+                        help="reuse localvoice-engine from build-engine.sh's dist/ folder")
     parser.add_argument("--output", default="LocalVoice.app", help="app bundle name inside build/dev")
     parser.add_argument("--bundle-identifier", default="com.localvoice.dev")
     parser.add_argument("--display-name", default="LocalVoice Test")
@@ -259,7 +281,7 @@ def main():
         staging.copy_source(archive, scratch, resources / "ctrlspeak", resources / "Legal",
                             require_license=False)
         shutil.copy2(vad, resources / "silero_vad.jit")
-        shutil.copy2(engine, helpers / "localvoice-engine")
+        embed_engine(engine, helpers, resources / "Legal")
         if args.portable:
             embedded = resources / "runtime"
             embedded.mkdir()

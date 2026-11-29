@@ -35,6 +35,11 @@ VAD_SHA256 = "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720"
 VAD_CONFIG = "vad=silero_vad.jit\n"
 ENGINE_CONFIG = "engine=../Helpers/localvoice-engine\n"
 ENGINE_HELPER = "Contents/Helpers/localvoice-engine"
+# MLX loads its kernels from mlx.metallib beside the executable (Qwen3-ASR).
+MLX_METALLIB = "Contents/Helpers/mlx.metallib"
+# Swift's Span back-deployment runtime; macOS 26 has it in /usr/lib/swift, macOS 15 does not.
+SPAN_RUNTIME = "libswiftCompatibilitySpan.dylib"
+ENGINE_NOTICES = ("FluidAudio-LICENSE", "speech-swift-LICENSE", "mlx-swift-LICENSE")
 MANIFEST = "Contents/Resources/build-manifest.json"
 RESOURCES = "Contents/Resources"
 RUNTIME = f"{RESOURCES}/runtime"
@@ -395,11 +400,16 @@ def verify(app):
     else:
         require(vad is None and vad_record is None, "Unexpected Silero artifact.")
     if engine:
+        metallib = records.get(MLX_METALLIB, {})
         require(os.access(app / ENGINE_HELPER, os.X_OK)
-                and f"{RESOURCES}/Legal/FluidAudio-LICENSE" in records,
-                "The engine requires its executable and the FluidAudio license.")
+                and all(f"{RESOURCES}/Legal/{name}" in records for name in ENGINE_NOTICES),
+                "The engine requires its executable and the FluidAudio, speech-swift and mlx-swift licenses.")
+        require(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("mlx_metallib")))
+                and metallib.get("sha256") == manifest["mlx_metallib"],
+                "The engine requires mlx.metallib beside it, as recorded in the manifest.")
     else:
-        require(ENGINE_HELPER not in records, "Unconfigured engine helper.")
+        require(ENGINE_HELPER not in records and MLX_METALLIB not in records
+                and manifest.get("mlx_metallib") is None, "Unconfigured engine helper.")
     require(os.access(app / RESOURCES / "run-ctrlspeak", os.X_OK), "Wrapper is not executable.")
     require(runtime_packages(app / RUNTIME) == manifest["python_distributions"],
             "Python distributions differ from the manifest.")
@@ -419,6 +429,13 @@ def stage(args):
                 "The engine helper must be an executable file.")
         require(args.engine_license.is_file() and args.engine_license.stat().st_size,
                 "A non-empty FluidAudio license is required.")
+        require(args.mlx_metallib.is_file() and args.mlx_metallib.name == "mlx.metallib"
+                and args.mlx_metallib.open("rb").read(4) == b"MTLB",
+                "--mlx-metallib must be the mlx.metallib built by scripts/build-engine.sh.")
+        require(args.engine_notices.is_dir()
+                and all((args.engine_notices / name).is_file() and (args.engine_notices / name).stat().st_size
+                        for name in ENGINE_NOTICES[1:]),
+                "--engine-notices must hold the speech-swift and mlx-swift licenses.")
     resource_bundle = getattr(args, "engine_resources", None)
     if resource_bundle:
         require(engine and resource_bundle.is_dir() and resource_bundle.name == "FluidAudio_FluidAudio.bundle",
@@ -469,7 +486,16 @@ def stage(args):
         if engine:
             shutil.copyfile(engine, app / ENGINE_HELPER)
             (app / ENGINE_HELPER).chmod(0o755)
+            shutil.copyfile(args.mlx_metallib, app / MLX_METALLIB)
+            if f"@rpath/{SPAN_RUNTIME}" in run("xcrun", "otool", "-L", str(engine)):
+                span = engine.parent / SPAN_RUNTIME
+                require(span.is_file(), f"The engine loads {SPAN_RUNTIME}; put it beside the executable.")
+                shutil.copyfile(span, (app / ENGINE_HELPER).parent / SPAN_RUNTIME)
             shutil.copyfile(args.engine_license, notices / "FluidAudio-LICENSE")
+            for item in sorted(args.engine_notices.iterdir()):
+                require(item.is_file() and not item.is_symlink() and item.name not in ENGINE_NOTICES[:1],
+                        f"Unexpected engine notice: {item.name}")
+                shutil.copyfile(item, notices / item.name)
             dependency_notices = args.engine_license.parent / "ThirdPartyLicenses"
             if dependency_notices.is_dir():
                 shutil.copytree(dependency_notices, notices / "FluidAudio-ThirdPartyLicenses",
@@ -528,6 +554,7 @@ def stage(args):
             "runtime_sha256": args.runtime_sha256,
             "silero_vad": VAD_SHA256 if args.vad_artifact else None,
             "engine": bool(engine),
+            "mlx_metallib": sha256(app / MLX_METALLIB) if engine else None,
             "python_distributions": packages,
             "architecture": "arm64",
             "min_macos": minimum,
@@ -569,8 +596,11 @@ Inputs (not acquired by this script):
    --vad-artifact: optional Silero VAD v6.2.1 silero_vad.jit
                   (SHA-256 {VAD_SHA256});
                    supply its upstream license with --vad-license.
-   --engine: executable built from providers/engine with a macOS 15
-                      deployment target. Also pass --engine-license and any
+   --engine: localvoice-engine from scripts/build-engine.sh (macOS 15
+                      deployment target); a libswiftCompatibilitySpan.dylib it
+                      loads is taken from beside it. Also pass --mlx-metallib,
+                      the FluidAudio license as --engine-license, the other
+                      licenses as --engine-notices, and any
                       FluidAudio_FluidAudio.bundle via --engine-resources.
                       A ThirdPartyLicenses/ directory beside the license is copied.
 
@@ -593,6 +623,8 @@ separate steps. Speech models aren't bundled; they are installed by the model li
     parser.add_argument("--engine", type=Path)
     parser.add_argument("--engine-license", type=Path)
     parser.add_argument("--engine-resources", type=Path)
+    parser.add_argument("--mlx-metallib", type=Path)
+    parser.add_argument("--engine-notices", type=Path)
     parser.add_argument("--min-macos", help="explicit deployment target, e.g. 15.0")
     parser.add_argument("--output", type=Path, help="default: build/LocalVoice.app (must not exist)")
     parser.add_argument("--verify", type=Path, metavar="APP")
@@ -601,7 +633,8 @@ separate steps. Speech models aren't bundled; they are installed by the model li
         if args.verify is not None:
             if any((args.source, args.runtime, args.runtime_sha256, args.min_macos, args.output,
                      args.vad_artifact, args.vad_license, args.engine,
-                     args.engine_license, args.engine_resources)):
+                     args.engine_license, args.engine_resources, args.mlx_metallib,
+                     args.engine_notices)):
                 parser.error("--verify cannot be combined with build options")
             manifest = verify(args.verify)
             print(f"Verified staging layout: {args.verify} (arm64, macOS {manifest['min_macos']}+).")
@@ -610,8 +643,10 @@ separate steps. Speech models aren't bundled; they are installed by the model li
                 parser.error("building requires --source, --runtime, --runtime-sha256 and --min-macos")
             if bool(args.vad_artifact) != bool(args.vad_license):
                 parser.error("--vad-artifact and --vad-license must be supplied together")
-            if bool(args.engine) != bool(args.engine_license):
-                parser.error("--engine and --engine-license must be supplied together")
+            if not (bool(args.engine) == bool(args.engine_license) == bool(args.mlx_metallib)
+                    == bool(args.engine_notices)):
+                parser.error("--engine, --engine-license, --mlx-metallib and --engine-notices "
+                             "must be supplied together")
             args.output = args.output or Path("build/LocalVoice.app")
             stage(args)
     except (ValueError, KeyError, TypeError, RuntimeError, OSError, tarfile.TarError,
