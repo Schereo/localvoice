@@ -51,6 +51,8 @@ final class QwenSession {
             longInputThresholdSeconds: .infinity
         )
         let text = try model.transcribeThrowing(audio: request.samples, sampleRate: 16_000, options: options)
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // mlx-qwen3-asr also stops decoding once a loop repeats 20 times; speech-swift
+        // runs on to the token cap, so the text is repaired here the same way.
+        return QwenText.collapsingRepetitions(text).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

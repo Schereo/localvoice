@@ -167,6 +167,56 @@ struct QwenRequest: Equatable {
     }
 }
 
+enum QwenText {
+    /// Collapse a decoder loop the way Qwen3-ASR's reference post-processing (and
+    /// mlx-qwen3-asr) does: a character repeated more than `threshold` times in a row
+    /// becomes one, and a pattern of up to `maximumPattern` characters repeated at least
+    /// `threshold` times in a row becomes one copy. Ordinary text is left alone.
+    static func collapsingRepetitions(_ text: String, threshold: Int = 20, maximumPattern: Int = 20) -> String {
+        let input = Array(text)
+        var characters: [Character] = []
+        characters.reserveCapacity(input.count)
+        var index = 0
+        while index < input.count {
+            var end = index + 1
+            while end < input.count && input[end] == input[index] { end += 1 }
+            if end - index > threshold {
+                characters.append(input[index])
+            } else {
+                characters.append(contentsOf: input[index..<end])
+            }
+            index = end
+        }
+
+        let count = characters.count
+        var output: [Character] = []
+        output.reserveCapacity(count)
+        index = 0
+        scan: while index < count {
+            guard count - index >= threshold * 2 else {
+                output.append(contentsOf: characters[index...])
+                break
+            }
+            for length in 1...maximumPattern {
+                guard index + length * threshold <= count else { break }
+                let pattern = characters[index..<(index + length)]
+                let repeated = (1..<threshold).allSatisfy { copy in
+                    characters[(index + copy * length)..<(index + copy * length + length)] == pattern
+                }
+                guard repeated else { continue }
+                var end = index + threshold * length
+                while end + length <= count && characters[end..<(end + length)] == pattern { end += length }
+                output.append(contentsOf: pattern)
+                index = end
+                continue scan
+            }
+            output.append(characters[index])
+            index += 1
+        }
+        return String(output)
+    }
+}
+
 struct LineReader {
     enum Line: Equatable {
         case bytes(Data)

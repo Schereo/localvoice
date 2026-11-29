@@ -10,6 +10,7 @@ enum ProtocolTests {
         try testLanguages()
         try testQwenRequests()
         try testQwenFrames()
+        testQwenRepetitions()
         try await testSession()
         print("Engine protocol tests passed")
     }
@@ -201,6 +202,23 @@ enum ProtocolTests {
         try expect(reader.next() == .oversized, "oversized Qwen frame accepted")
         try expect(reader.next() == .bytes(Data(#"{"command":"finish"}"#.utf8)), "lost line after an oversized Qwen frame")
         try expect(reader.next() == nil, "expected EOF after Qwen frames")
+    }
+
+    static func testQwenRepetitions() {
+        let collapse = { QwenText.collapsingRepetitions($0) }
+        let plain = "Eins, zwei, drei, eins, zwei, drei. Bitte prüfe das Update für LocalVoice!!!"
+        expect(collapse(plain) == plain, "ordinary text changed")
+        expect(collapse("") == "" && collapse("ja") == "ja", "short text changed")
+        expect(collapse("Hallo" + String(repeating: "o", count: 25) + " Welt") == "Hallo Welt",
+               "character run not collapsed")
+        expect(collapse("Na" + String(repeating: "a", count: 19) + " gut") == "Na" + String(repeating: "a", count: 19) + " gut",
+               "a run of 20 must stay")
+        expect(collapse("Gut. " + String(repeating: "danke ", count: 25) + "und tschüss") == "Gut. danke und tschüss",
+               "pattern loop not collapsed")
+        expect(collapse(String(repeating: "ha ", count: 19) + "x" + String(repeating: " ", count: 40))
+               == String(repeating: "ha ", count: 19) + "x ", "fewer than 20 repetitions must stay")
+        expect(collapse("Start " + String(repeating: "ab", count: 30) + " Mitte " + String(repeating: "xyz", count: 21) + " Ende")
+               == "Start ab Mitte xyz Ende", "later loops not collapsed")
     }
 
     static func testLanguages() throws {
