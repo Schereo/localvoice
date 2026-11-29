@@ -9,3 +9,6 @@ __pycache__/
 *.pyc
 # Alpino is licensed for web embedding, not redistribution in this repo.
 /site/assets/fonts/alpino-*.woff2
+
+# Local scratch: plans, benchmarks, notes. Never committed.
+/tmp/
