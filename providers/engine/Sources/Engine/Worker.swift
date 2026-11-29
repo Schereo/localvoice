@@ -56,11 +56,7 @@ enum Worker {
         let version: AsrModelVersion
         switch variant {
         case "ultra": version = .ultra
-        case "redux":
-            guard #available(macOS 15, *) else {
-                throw WorkerError.message("Parakeet Redux requires macOS 15 or later")
-            }
-            version = .redux
+        case "redux": version = .redux
         default:
             throw WorkerError.message("Unknown ASR variant; expected ultra, redux, or nemotron-unified")
         }

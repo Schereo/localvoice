@@ -28,15 +28,15 @@ PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -m unittest discover -v -s tests
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   echo "Building macOS UI (no launch)"
   for product in ctrlspeak-icon ctrlspeak-overlay ctrlspeak-mic; do
-    xcrun swiftc -target arm64-apple-macosx13.0 \
+    xcrun swiftc -target arm64-apple-macosx15.0 \
       -module-cache-path "$BUILD/module-cache" \
       "src/$product.swift" -o "$BUILD/$product"
   done
-  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx13.0 \
+  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/LocalVoice"
   # The app build scripts compile in the default (Swift 5) language mode; check that too.
-  xcrun swiftc -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx13.0 \
+  xcrun swiftc -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/LocalVoice-swift5"
   # The release build links Sparkle (the in-app updater); without it the updater compiles
@@ -51,20 +51,20 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   else
     echo "Skipping the Sparkle build: run scripts/fetch-sparkle.sh first"
   fi
-  xcrun swiftc -parse-as-library -target arm64-apple-macosx13.0 \
+  xcrun swiftc -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D MODEL_LIBRARY_PREVIEW \
     src/localvoice-model-library.swift -o "$BUILD/model-library"
-  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx13.0 \
+  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D PERMISSIONS_PREVIEW \
     src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/permissions-preview"
-  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx13.0 \
+  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D SETTINGS_PREVIEW \
     src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/settings-preview"
-  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx13.0 \
+  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-model-library.swift tests/model_library_smoke.swift -o "$BUILD/model-library-smoke"
   "$BUILD/model-library-smoke" "$BUILD" "$PYTHON"
-  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx13.0 \
+  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
   "$BUILD/shortcuts-smoke"

@@ -366,7 +366,7 @@ def verify(app):
             "Unexpected build manifest schema, status, or upstream.")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     minimum = manifest["min_macos"]
-    require(macos_version(minimum) >= (13, 0, 0), "Invalid minimum version in the build manifest.")
+    require(macos_version(minimum) >= (15, 0, 0), "Invalid minimum version in the build manifest.")
     require(info["LSMinimumSystemVersion"] == minimum
             and info["CFBundleIdentifier"] == SERVICE_ID
             and info["CFBundleExecutable"] == "LocalVoice"
@@ -395,10 +395,9 @@ def verify(app):
     else:
         require(vad is None and vad_record is None, "Unexpected Silero artifact.")
     if engine:
-        require(macos_version(minimum) >= (14, 0, 0)
-                and os.access(app / ENGINE_HELPER, os.X_OK)
+        require(os.access(app / ENGINE_HELPER, os.X_OK)
                 and f"{RESOURCES}/Legal/FluidAudio-LICENSE" in records,
-                "The engine requires macOS 14+, its executable and the FluidAudio license.")
+                "The engine requires its executable and the FluidAudio license.")
     else:
         require(ENGINE_HELPER not in records, "Unconfigured engine helper.")
     require(os.access(app / RESOURCES / "run-ctrlspeak", os.X_OK), "Wrapper is not executable.")
@@ -413,10 +412,9 @@ def stage(args):
     require(sys.platform == "darwin" and os.uname().machine == "arm64",
             "Staging requires native Apple Silicon macOS and the Apple CLT or Xcode.")
     minimum = args.min_macos
-    require(macos_version(minimum) >= (13, 0, 0), "LocalVoice requires at least macOS 13.0.")
+    require(macos_version(minimum) >= (15, 0, 0), "LocalVoice requires at least macOS 15.0.")
     engine = getattr(args, "engine", None)
     if engine:
-        require(macos_version(minimum) >= (14, 0, 0), "The engine helper requires macOS 14.0 or later.")
         require(engine.is_file() and os.access(engine, os.X_OK),
                 "The engine helper must be an executable file.")
         require(args.engine_license.is_file() and args.engine_license.stat().st_size,
@@ -571,7 +569,7 @@ Inputs (not acquired by this script):
    --vad-artifact: optional Silero VAD v6.2.1 silero_vad.jit
                   (SHA-256 {VAD_SHA256});
                    supply its upstream license with --vad-license.
-   --engine: executable built from providers/engine with a macOS 14+
+   --engine: executable built from providers/engine with a macOS 15
                       deployment target. Also pass --engine-license and any
                       FluidAudio_FluidAudio.bundle via --engine-resources.
                       A ThirdPartyLicenses/ directory beside the license is copied.

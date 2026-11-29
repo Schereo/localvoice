@@ -6,7 +6,7 @@ Run `./scripts/check.sh` after a change. It checks shell and Python syntax, runs
 
 ```sh
 out="$(mktemp -d)"
-xcrun swiftc -parse-as-library -target arm64-apple-macosx13.0 \
+xcrun swiftc -parse-as-library -target arm64-apple-macosx15.0 \
   -D MODEL_LIBRARY_PREVIEW src/localvoice-model-library.swift -o "$out/model-library"
 "$out/model-library"
 ```
@@ -17,7 +17,7 @@ The preview simulates model actions without using your installed models.
 
 ```sh
 out="$(mktemp -d)"
-xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx13.0 \
+xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
   -D SETTINGS_PREVIEW -D OVERLAY_EMBEDDED src/ctrlspeak-launcher.swift src/localvoice-model-library.swift \
   src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift \
   src/ctrlspeak-overlay.swift -o "$out/settings-preview"
@@ -46,7 +46,7 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 
 ## NVIDIA Providers
 
-Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --engine ... --engine-license ...` and include the package resource bundle if produced. Parakeet Ultra and Nemotron Unified need macOS 14+; Redux needs macOS 15+. The app's actual minimum is the highest deployment target of its bundled native components.
+Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --engine ... --engine-license ...` and include the package resource bundle if produced. The app and every bundled native component target macOS 15.
 
 Run `scripts/check-nvidia.sh --download /path/to/localvoice-engine` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the helper, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-engine` to skip the downloads.
 

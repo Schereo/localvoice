@@ -1,6 +1,6 @@
 # LocalVoice Engine
 
-Optional Apple Silicon executable for offline Parakeet and Nemotron Unified inference with FluidAudio 0.18.4. Requires Swift 6.2 or later to build. Run Ultra and Nemotron Unified on macOS 14 or later; Redux requires macOS 15 or later.
+Optional Apple Silicon executable for offline Parakeet and Nemotron Unified inference with FluidAudio 0.18.4. Requires Swift 6.2 or later to build. Runs on macOS 15 or later.
 
 ## Build
 

@@ -1568,7 +1568,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     }
 
     private func backToApp() {
-        if #available(macOS 14.0, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+        NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
         closeGuide()
