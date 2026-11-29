@@ -9,7 +9,7 @@ enum ProtocolTests {
         try testMaximumDuration()
         try testLanguages()
         try await testSession()
-        print("Parakeet protocol tests passed")
+        print("Engine protocol tests passed")
     }
 
     static func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) rethrows {

@@ -65,7 +65,7 @@ class ManagedStartupTests(unittest.TestCase):
             hotkey_listener=None,
         )
         self.whisper = Mock(side_effect=self._whisper)
-        self.parakeet_worker = Mock(return_value=temp / "localvoice-parakeet")
+        self.engine = Mock(return_value=temp / "localvoice-engine")
         self.worker = Mock(side_effect=self._worker)
         self.app_control = stub(
             "app_control", enabled=lambda: os.environ.get("LOCALVOICE_HOTKEYS") == "app",
@@ -104,7 +104,7 @@ class ManagedStartupTests(unittest.TestCase):
                             is_recording=Mock(),
                             cancel_recording=Mock(), finish_recording=Mock()),
             "localvoice_models": stub("localvoice_models", resolve_model=self.resolve_model,
-                                      parakeet_worker_path=self.parakeet_worker),
+                                      engine_path=self.engine),
             "models.whisper_mlx": stub("models.whisper_mlx", WhisperMLXModel=self.whisper),
         }))
         load_patch("model_loader")
@@ -170,7 +170,7 @@ class ManagedStartupTests(unittest.TestCase):
         class ParakeetFixture:
             def __init__(self, model_id, model_path, worker):
                 test.assertEqual((model_id, model_path, worker), (
-                    "parakeet-ultra", test.model_path, test.parakeet_worker.return_value,
+                    "parakeet-ultra", test.model_path, test.engine.return_value,
                 ))
                 self.closed = False
 
@@ -180,7 +180,7 @@ class ManagedStartupTests(unittest.TestCase):
         os.environ["LOCALVOICE_MODEL_ID"] = "parakeet-ultra"
         with patch("models.parakeet_coreml.ParakeetCoreMLModel", ParakeetFixture):
             self.assertIsNone(self.app.main())
-        self.parakeet_worker.assert_called_once_with("parakeet-ultra")
+        self.engine.assert_called_once_with("parakeet-ultra")
         self.whisper.assert_not_called()
         self.assertEqual((self.state.source_lang, self.state.target_lang), ("auto", "auto"))
         self.assertEqual(self.ready.read_text(), f"{os.getpid()}\n")

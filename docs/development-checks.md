@@ -46,15 +46,15 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 
 ## NVIDIA Providers
 
-Build the Core ML worker with `scripts/build-parakeet.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --parakeet-worker ... --parakeet-license ...` and include the package resource bundle if produced. Parakeet Ultra and Nemotron Unified need macOS 14+; Redux needs macOS 15+. The app's actual minimum is the highest deployment target of its bundled native components.
+Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --engine ... --engine-license ...` and include the package resource bundle if produced. Parakeet Ultra and Nemotron Unified need macOS 14+; Redux needs macOS 15+. The app's actual minimum is the highest deployment target of its bundled native components.
 
-Run `scripts/check-nvidia.sh --download /path/to/localvoice-parakeet` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the worker, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-parakeet` to skip the downloads.
+Run `scripts/check-nvidia.sh --download /path/to/localvoice-engine` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the helper, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-engine` to skip the downloads.
 
-To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_PARAKEET_WORKER` to the built worker. Request `download parakeet-ultra` (or `parakeet-redux` / `nemotron-unified-0.6b`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
+To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_ENGINE` to the built helper. Request `download parakeet-ultra` (or `parakeet-redux` / `nemotron-unified-0.6b`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
 
 ```sh
 python3 -I -B scripts/smoke-parakeet.py parakeet-ultra \
-  --worker "$LOCALVOICE_PARAKEET_WORKER" --wav speech-16k-mono.wav --expect "Guten Morgen"
+  --worker "$LOCALVOICE_ENGINE" --wav speech-16k-mono.wav --expect "Guten Morgen"
 ```
 
 Run with network access blocked to verify the offline path. The test uses the app's store and worker bridge, not the microphone or pasteboard. The picker uses automatic language selection when Parakeet is active. To test Nemotron Unified, request `download nemotron-unified-0.6b` and use that ID in the same smoke test, optionally with `--language de|en|auto`; each language runs in its own worker.

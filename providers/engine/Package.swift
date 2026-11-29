@@ -2,9 +2,9 @@
 import PackageDescription
 
 let package = Package(
-    name: "LocalVoiceParakeet",
+    name: "LocalVoiceEngine",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "localvoice-parakeet", targets: ["ParakeetWorker"])],
+    products: [.executable(name: "localvoice-engine", targets: ["Engine"])],
     dependencies: [
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
@@ -14,7 +14,7 @@ let package = Package(
     ],
     targets: [
         .executableTarget(
-            name: "ParakeetWorker",
+            name: "Engine",
             dependencies: [.product(name: "FluidAudio", package: "FluidAudio")]
         ),
     ]

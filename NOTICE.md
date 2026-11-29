@@ -6,7 +6,7 @@ ctrlSPEAK is Copyright (c) Nav Patel and distributed under the MIT License. The 
 
 ## Parakeet
 
-The optional Core ML worker uses [FluidAudio](https://github.com/FluidInference/FluidAudio). See the staged FluidAudio license for the worker's library terms.
+The engine helper (`localvoice-engine`) uses [FluidAudio](https://github.com/FluidInference/FluidAudio). See the staged FluidAudio license for its library terms.
 
 [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) is by NVIDIA under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) and [Parakeet Redux](https://huggingface.co/moondream/parakeet-redux) are adaptations by Moondream under the same license. LocalVoice fetches the converted Core ML assets from Fluid Inference, not the original training checkpoints. Models are installed separately on request, not included in the app download.
 

@@ -1,4 +1,4 @@
-"""Verified local Parakeet inference over a private, persistent Core ML worker."""
+"""Verified local Parakeet inference over the private, persistent engine helper."""
 
 import base64
 import json
@@ -31,7 +31,7 @@ class ParakeetCoreMLModel:
     def __init__(self, model_id, model_path, worker=None):
         self.variant = VARIANTS[model_id]
         self.model_path = Path(model_path)
-        self.worker = Path(worker or os.environ.get("LOCALVOICE_PARAKEET_WORKER", ""))
+        self.worker = Path(worker or os.environ.get("LOCALVOICE_ENGINE", ""))
         self.process = None
         self._binary = False
         self._pending = bytearray()
@@ -49,7 +49,7 @@ class ParakeetCoreMLModel:
             self._binary = False
             self._pending.clear()
             if not self.worker.is_absolute() or not self.worker.is_file() or not os.access(self.worker, os.X_OK):
-                raise RuntimeError("The bundled Parakeet worker is unavailable.")
+                raise RuntimeError("The bundled engine helper is unavailable.")
             if not self.model_path.is_absolute() or not self.model_path.is_dir():
                 raise RuntimeError("The verified Parakeet directory is unavailable.")
             process = subprocess.Popen(
@@ -66,7 +66,7 @@ class ParakeetCoreMLModel:
             os.set_blocking(process.stdin.fileno(), False)
             ready = self._read(process, time.monotonic() + 110)
             if ready.get("event") != "ready":
-                raise RuntimeError("The Parakeet worker could not load the model.")
+                raise RuntimeError("The engine helper could not load the model.")
             self._binary = bool(ready.get("binary"))
         except BaseException:
             self._discard()
@@ -80,7 +80,7 @@ class ParakeetCoreMLModel:
         remaining = max(0, deadline - time.monotonic())
         r, w, _ = select.select([] if write else [fd], [fd] if write else [], [], remaining)
         if not (w if write else r):
-            raise TimeoutError("The Parakeet worker timed out.")
+            raise TimeoutError("The engine helper timed out.")
 
     def _read(self, process, deadline):
         fd = process.stdout.fileno()
@@ -88,25 +88,25 @@ class ParakeetCoreMLModel:
             end = self._pending.find(b"\n")
             if end >= 0:
                 if end > MAX_REPLY:
-                    raise RuntimeError("The Parakeet worker returned an oversized reply.")
+                    raise RuntimeError("The engine helper returned an oversized reply.")
                 line = self._pending[:end]
                 del self._pending[:end + 1]
                 message = json.loads(line)
                 if not isinstance(message, dict):
-                    raise RuntimeError("The Parakeet worker returned an invalid reply.")
+                    raise RuntimeError("The engine helper returned an invalid reply.")
                 return message
             if len(self._pending) > MAX_REPLY:
-                raise RuntimeError("The Parakeet worker returned an oversized reply.")
+                raise RuntimeError("The engine helper returned an oversized reply.")
             self._wait(fd, deadline)
             chunk = os.read(fd, 65536)
             if not chunk:
-                raise RuntimeError("The Parakeet worker exited unexpectedly.")
+                raise RuntimeError("The engine helper exited unexpectedly.")
             self._pending.extend(chunk)
 
     @staticmethod
     def _raw_pcm(samples):
         if samples.ndim != 1 or len(samples) > MAX_SAMPLES:
-            raise ValueError("The Core ML worker expects at most 30 seconds of mono PCM.")
+            raise ValueError("The engine helper expects at most 30 seconds of mono PCM.")
         return samples.astype("<f4", copy=False).tobytes()
 
     @classmethod
@@ -121,7 +121,7 @@ class ParakeetCoreMLModel:
             self.load_model()
             process = self.process
             if process is None:
-                raise RuntimeError("The Core ML worker is unavailable.")
+                raise RuntimeError("The engine helper is unavailable.")
         return process
 
     def _exchange_bytes(self, payload):
@@ -142,7 +142,7 @@ class ParakeetCoreMLModel:
             self._discard()
             raise
         if reply.get("event") != "result" or not isinstance(reply.get("text"), str):
-            raise RuntimeError("The Core ML worker could not complete the audio request.")
+            raise RuntimeError("The engine helper could not complete the audio request.")
         return reply["text"].strip()
 
     def _exchange(self, request):
@@ -176,7 +176,7 @@ class ParakeetCoreMLModel:
             self._reap(process)
 
     def unload_model(self):
-        """Release the Core ML worker process to free memory while idle."""
+        """Release the engine helper process to free memory while idle."""
         self._discard()
 
     def close(self):

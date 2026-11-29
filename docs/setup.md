@@ -5,7 +5,7 @@
 The private build keeps the upstream Python code, runtime and native helpers in `LocalVoice.app`. It does not install a Homebrew formula, patch another app, or write a LaunchAgent. To build it:
 
 1. Use [`scripts/build-runtime.sh --help`](../scripts/build-runtime.sh) to prepare the relocatable ARM64 runtime archive from local, checksum-pinned inputs. `--check-inputs` checks the archives, wheel lock and license inputs without executing the runtime.
-2. Build the [NVIDIA Core ML worker](development-checks.md#nvidia-providers) with `scripts/build-parakeet.sh`. Pass its executable and license to `scripts/build-app.sh`, along with the produced runtime archive and digest, the pinned ctrlSPEAK source archive and a deployment target.
+2. Build the [engine helper](development-checks.md#nvidia-providers) with `scripts/build-engine.sh`. Pass its executable and license to `scripts/build-app.sh`, along with the produced runtime archive and digest, the pinned ctrlSPEAK source archive and a deployment target.
 3. Run `scripts/build-app.sh --verify /path/to/LocalVoice.app` on the staged bundle. Signing, notarization and a run on the oldest supported macOS are separate release checks.
 
 The build commands do not fetch inputs.
@@ -33,7 +33,7 @@ python3 -B scripts/build-dev-app.py
 open build/dev/LocalVoice.app
 ```
 
-The build downloads development dependencies and pinned upstream source, not model weights. It uses an isolated virtual environment and ad-hoc signing; no Developer ID or Homebrew installer is needed. Keep the app and `build/dev/venv` where the build put them. Add `--worker /path/to/localvoice-parakeet` to reuse an existing worker. This is a local test build, not a redistributable app.
+The build downloads development dependencies and pinned upstream source, not model weights. It uses an isolated virtual environment and ad-hoc signing; no Developer ID or Homebrew installer is needed. Keep the app and `build/dev/venv` where the build put them. Add `--engine /path/to/localvoice-engine` to reuse an existing engine build. This is a local test build, not a redistributable app.
 
 Add `--portable` to embed a pinned standalone CPython (python-build-standalone) in the app instead of referencing `build/dev/venv`. The bundle can then be moved, zipped and run on another Apple Silicon Mac. `--version` and `--build-number` set the bundle version. Python dependencies other than `mlx-whisper` are not pinned, so two portable builds can differ.
 

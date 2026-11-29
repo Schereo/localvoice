@@ -21,7 +21,7 @@ enum Worker {
             let arguments = CommandLine.arguments
             guard (3...4).contains(arguments.count), arguments[2].hasPrefix("/") else {
                 throw WorkerError.message(
-                    "Usage: localvoice-parakeet <ultra|redux|nemotron-unified> <absolute model directory> [de|en|auto]"
+                    "Usage: localvoice-engine <ultra|redux|nemotron-unified> <absolute model directory> [de|en|auto]"
                 )
             }
             let variant = arguments[1]

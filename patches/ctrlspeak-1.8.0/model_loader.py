@@ -44,13 +44,13 @@ def get_model(*, managed_model_path=None):
         )
 
         if state.model_type in VARIANTS:
-            from localvoice_models import parakeet_worker_path
+            from localvoice_models import engine_path
 
             model_class = (
                 NemotronUnifiedCoreMLModel if state.model_type == NEMOTRON_UNIFIED else ParakeetCoreMLModel
             )
             state.stt_model = model_class(
-                state.model_type, managed_model_path, worker=parakeet_worker_path(state.model_type)
+                state.model_type, managed_model_path, worker=engine_path(state.model_type)
             )
         elif state.model_type.startswith("qwen3-asr-"):
             from models.qwen3_asr_mlx import Qwen3ASRMLXModel

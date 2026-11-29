@@ -152,19 +152,19 @@ class NativeTests(unittest.TestCase):
             app.rename(target)
             self.assertEqual(manifest, build.verify(target))
 
-            helper = target / build.PARAKEET_HELPER
+            helper = target / build.ENGINE_HELPER
             shutil.copy2(executable, helper)
             relocated_resources = target / build.RESOURCES
-            write(relocated_resources / "launch.conf", build.LAUNCH_CONFIG + build.PARAKEET_CONFIG)
+            write(relocated_resources / "launch.conf", build.LAUNCH_CONFIG + build.ENGINE_CONFIG)
             write(relocated_resources / "Legal/FluidAudio-LICENSE")
             provider_records = build.inventory(target)
             provider_manifest = dict(
-                manifest, parakeet_coreml=True, files=provider_records,
+                manifest, engine=True, files=provider_records,
                 native_arm64_min_macos=build.verify_native(target, provider_records, minimum),
             )
             write(target / build.MANIFEST, json.dumps(provider_manifest))
             self.assertEqual(provider_manifest, build.verify(target))
-            self.assertEqual(provider_manifest["native_arm64_min_macos"][build.PARAKEET_HELPER], minimum)
+            self.assertEqual(provider_manifest["native_arm64_min_macos"][build.ENGINE_HELPER], minimum)
 
             build.run("xcrun", "clang", "-target", "arm64-apple-macosx15.1",
                       str(source), "-o", str(target / build.ENTRYPOINTS[-1]))

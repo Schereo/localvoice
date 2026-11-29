@@ -136,7 +136,7 @@ class ModelStoreTests(unittest.TestCase):
         self.worker = self.root / "Parakeet Worker"
         self.worker.write_text("#!/bin/sh\n")
         self.worker.chmod(0o700)
-        os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(self.worker)
+        os.environ["LOCALVOICE_ENGINE"] = str(self.worker)
 
     def test_parakeet_manifest_revisions_components_and_weights(self):
         expected = {
@@ -168,7 +168,7 @@ class ModelStoreTests(unittest.TestCase):
         self.use_worker_model()
         self.assertTrue(self.status_row()["available"])
         self.assertEqual(self.status_row()["availability_reason"], "")
-        self.assertEqual(store.parakeet_worker_path(self.model.id), self.worker)
+        self.assertEqual(store.engine_path(self.model.id), self.worker)
         with patch.object(store, "_open_https", side_effect=AssertionError("network")):
             for reason, machine, version, worker in (
                 ("Apple Silicon", "x86_64", "15.0", self.worker),
@@ -179,7 +179,7 @@ class ModelStoreTests(unittest.TestCase):
                 with self.subTest(reason=reason):
                     self.machine.return_value = machine
                     self.mac_ver.return_value = (version, (), machine)
-                    os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(worker)
+                    os.environ["LOCALVOICE_ENGINE"] = str(worker)
                     row = self.status_row()
                     self.assertFalse(row["available"])
                     self.assertIn(reason, row["availability_reason"])
@@ -193,9 +193,9 @@ class ModelStoreTests(unittest.TestCase):
             self.assertEqual(self.status_row()["status"], "installed")
             self.assertFalse(self.status_row()["available"])
             self.mac_ver.return_value = ("14.7", (), "arm64")
-            os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(self.worker)
-            self.assertEqual(store.parakeet_worker_path("parakeet-ultra"), self.worker)
-            self.assertEqual(store.parakeet_worker_path("nemotron-unified-0.6b"), self.worker)
+            os.environ["LOCALVOICE_ENGINE"] = str(self.worker)
+            self.assertEqual(store.engine_path("parakeet-ultra"), self.worker)
+            self.assertEqual(store.engine_path("nemotron-unified-0.6b"), self.worker)
 
     def test_nemotron_unified_manifest_is_the_offline_int8_set(self):
         model = store.MODELS["nemotron-unified-0.6b"]
@@ -239,8 +239,8 @@ class ModelStoreTests(unittest.TestCase):
             self.assertFalse(self.app.exists())
         self.mac_ver.return_value = ("14.0", (), "arm64")
         self.assertTrue(self.status_row()["available"])
-        self.assertEqual(store.coreml_worker_path(self.model.id), self.worker)
-        self.assertEqual(store.parakeet_worker_path(self.model.id), self.worker)
+        self.assertEqual(store.engine_path(self.model.id), self.worker)
+        self.assertEqual(store.engine_path(self.model.id), self.worker)
         *progress, success = self.install()
         self.assertEqual(progress[-1]["downloaded_bytes"], self.model.size)
         root = self.app / self.model.id
@@ -261,7 +261,7 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_nemotron_hf_cache_accepts_a_verified_snapshot_without_worker(self):
         self.use_worker_model("nemotron-unified-0.6b")
-        del os.environ["LOCALVOICE_PARAKEET_WORKER"]
+        del os.environ["LOCALVOICE_ENGINE"]
         with patch.object(store, "_open_https", side_effect=AssertionError("network")):
             self.assertEqual(self.status_row()["status"], "not-installed")
             with self.assertRaisesRegex(store.ModelStoreError, "not installed"):
@@ -326,7 +326,7 @@ class ModelStoreTests(unittest.TestCase):
             self.assertEqual(self.cli("download", self.model.id)[0], 0)
         self.assertEqual(store.resolve_model(self.model.id), destination)
         self.assert_no_staging()
-        del os.environ["LOCALVOICE_PARAKEET_WORKER"]
+        del os.environ["LOCALVOICE_ENGINE"]
         self.assertTrue(self.cli("remove", self.model.id)[1][0]["removed"])
         self.assertFalse(destination.exists())
 
