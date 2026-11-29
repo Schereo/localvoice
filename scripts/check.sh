@@ -68,6 +68,11 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
   "$BUILD/shortcuts-smoke"
+  # The engine helper's line protocol and framing; the helper itself is built by scripts/build-engine.sh.
+  xcrun swiftc -swift-version 6 -target arm64-apple-macosx15.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    providers/engine/Sources/Engine/Protocol.swift providers/engine/Tests/ProtocolTests.swift -o "$BUILD/engine-protocol-tests"
+  "$BUILD/engine-protocol-tests"
 else
   echo "Skipping native builds: Apple Silicon macOS required"
 fi

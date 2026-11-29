@@ -19,6 +19,13 @@ enum PCMRequest {
     static let maximumBase64Bytes = ((maximumPCMBytes + 2) / 3) * 4
     static let maximumLineBytes = maximumBase64Bytes + 1024
     static let binaryPCMTag: UInt8 = 0x01
+    static let binaryQwenTag: UInt8 = 0x03
+    static let binaryTags: Set<UInt8> = [binaryPCMTag, binaryQwenTag]
+
+    /// The largest payload a binary frame with this tag may carry.
+    static func maximumFrameBytes(tag: UInt8) -> Int {
+        tag == binaryQwenTag ? QwenRequest.maximumFrameBytes : maximumPCMBytes
+    }
 
     private struct Payload: Decodable {
         let pcm: String
@@ -68,7 +75,7 @@ enum PCMRequest {
     }
 }
 
-/// The dictation languages LocalVoice offers; Nemotron Unified takes one per worker.
+/// The dictation languages LocalVoice offers; Nemotron Unified takes one per helper.
 enum DictationLanguage: String, Equatable {
     case de, en, auto
 
@@ -77,6 +84,86 @@ enum DictationLanguage: String, Equatable {
             throw WorkerError.message("Language must be de, en, or auto")
         }
         self = language
+    }
+}
+
+/// One Qwen3-ASR utterance: PCM plus the language and the context prompt (the vocabulary).
+struct QwenRequest: Equatable {
+    enum Language: String, Decodable {
+        case de, en, auto
+
+        /// The name Qwen3-ASR expects after "language"; nil lets the model detect it.
+        var name: String? {
+            switch self {
+            case .de: "German"
+            case .en: "English"
+            case .auto: nil
+            }
+        }
+    }
+
+    static let maximumContextBytes = 16 * 1024
+    static let maximumHeaderBytes = maximumContextBytes + 1024
+    static let maximumFrameBytes = 4 + maximumHeaderBytes + PCMRequest.maximumPCMBytes
+    static let maximumLineBytes = PCMRequest.maximumLineBytes + maximumHeaderBytes
+
+    let samples: [Float]
+    let language: Language
+    let context: String
+
+    private struct Header: Decodable {
+        let language: Language?
+        let context: String?
+    }
+
+    private struct Payload: Decodable {
+        let pcm: String?
+        let language: Language?
+        let context: String?
+    }
+
+    /// Binary: tag 0x03, then a uint32 LE header length, the JSON header
+    /// `{"language":…,"context":…}` and raw float32 PCM. JSON: `{"pcm":…,"language":…,"context":…}`.
+    static func decode(_ line: Data) throws -> Self {
+        if line.first == PCMRequest.binaryQwenTag {
+            let body = line.dropFirst()
+            guard body.count >= 4 else {
+                throw WorkerError.message("Qwen frame is missing its header")
+            }
+            let start = body.startIndex
+            let length = Int(UInt32(body[start])
+                | (UInt32(body[start + 1]) << 8)
+                | (UInt32(body[start + 2]) << 16)
+                | (UInt32(body[start + 3]) << 24))
+            guard length <= maximumHeaderBytes, length <= body.count - 4,
+                  let header = try? JSONDecoder().decode(Header.self, from: body[(start + 4)..<(start + 4 + length)]) else {
+                throw WorkerError.message("Expected a Qwen header with language de, en, or auto")
+            }
+            let samples = try PCMRequest.decodeRawPCM(body[(start + 4 + length)...])
+            return try make(samples, header.language, header.context)
+        }
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: line) else {
+            throw WorkerError.message("Expected a Qwen request with PCM and language de, en, or auto")
+        }
+        return try make(PCMRequest.decodeBase64(payload.pcm), payload.language, payload.context)
+    }
+
+    private static func make(_ samples: [Float], _ language: Language?, _ context: String?) throws -> Self {
+        guard let language else {
+            throw WorkerError.message("Qwen requests require language de, en, or auto")
+        }
+        let context = context ?? ""
+        guard context.utf8.count <= maximumContextBytes else {
+            throw WorkerError.message("Qwen context exceeds \(maximumContextBytes) bytes")
+        }
+        return QwenRequest(samples: samples, language: language, context: context)
+    }
+
+    /// The decoder's token cap, as mlx-qwen3-asr computes it: 12 tokens per second
+    /// plus 32, clamped to 128...512. A greedy loop on noise ends there.
+    var maximumTokens: Int {
+        let seconds = Double(samples.count) / 16_000
+        return min(512, max(128, Int((12 * seconds).rounded(.up)) + 32))
     }
 }
 
@@ -114,7 +201,7 @@ struct LineReader {
             | (UInt32(chunk[start + 4]) << 24))
         chunk = chunk[(start + 5)...]
 
-        let maxBytes = min(limit, PCMRequest.maximumPCMBytes)
+        let maxBytes = min(limit, PCMRequest.maximumFrameBytes(tag: tag))
         if length > maxBytes {
             var remaining = length
             while remaining > 0 {
@@ -151,7 +238,7 @@ struct LineReader {
             chunk = try nextChunk()
             if chunk.isEmpty { return nil }
         }
-        if let first = chunk.first, first == PCMRequest.binaryPCMTag {
+        if let first = chunk.first, PCMRequest.binaryTags.contains(first) {
             return try nextBinaryFrame(tag: first)
         }
 
