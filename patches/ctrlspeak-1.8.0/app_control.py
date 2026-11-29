@@ -7,7 +7,13 @@ own. Its stdin is one end of a Unix socket pair, carrying a line protocol in
 both directions (see docs/how-it-works.md):
 
     app -> service   toggle | start | stop | cancel | finish | discard | quit
+                     set <key> <value>
     service -> app   ready | recording 1 | recording 0 | idle
+
+"set" carries one setting change (see localvoice_config.py); the value is
+the rest of the line, UTF-8, and an empty value restores the default. After
+"ready" the app sends every setting once, so a change made while the
+service was loading is not lost.
 
 "ready" is sent once the service accepts commands; the app drops gestures
 made before it, so a tap while the model loads does not start a recording
@@ -52,15 +58,22 @@ def publish_recording(active):
 
 
 def handle(line, commands):
-    """Run the handler for one received line; return the command name or None."""
-    name = line.strip().decode("ascii", "replace")
+    """Run the handler for one received line; return the command name or None.
+
+    A command with an argument ("set <key> <value>") gets the rest of the line.
+    """
+    text = line.decode("utf-8", "replace").strip()
+    name, _, argument = text.partition(" ")
     handler = commands.get(name)
     if handler is None:
         if name:
             logger.debug("Ignoring unknown app command %r.", name)
         return None
     try:
-        handler()
+        if argument:
+            handler(argument)
+        else:
+            handler()
     except Exception:
         logger.exception("App command '%s' failed.", name)
     return name

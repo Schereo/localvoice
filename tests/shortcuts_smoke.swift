@@ -4,7 +4,7 @@ import Foundation
 // needs no keyboard: the config parser, tap counting and the service channel.
 
 nonisolated(unsafe) var config: [String: String] = [:]
-func readConfigValue(_ key: String) -> String? { config[key] }
+func readSetting(_ key: String) -> String? { config[key] }
 
 func check(_ condition: Bool, _ message: String, line: Int = #line) {
     if !condition {

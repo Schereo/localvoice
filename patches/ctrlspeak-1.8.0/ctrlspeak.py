@@ -28,7 +28,6 @@ from environment import save_environment_variables, restore_environment_variable
 logger = logging.getLogger("ctrlspeak")
 MANAGED_MODEL_UNAVAILABLE = 78
 _shutdown_event = threading.Event()
-_config_watcher_kq = None
 
 
 def find_cached_models():
@@ -94,159 +93,97 @@ def _acquire_single_instance_lock():
     return True
 
 
-def _start_config_watcher():
-    """Apply edits to the LocalVoice config file to the running service.
+_settings_changed = threading.Event()
+_settings_applier = None
+_settings_applier_lock = threading.Lock()
 
-    The config opens in a plain text editor (Cmd+, while the pill is up), so
-    the natural flow is edit, save, speak — a restart requirement would turn
-    that into edit, save, wonder why nothing changed. Uses macOS kqueue on the
-    config directory for 0 wakeups/s while idle, falling back to polling only
-    if kqueue is unavailable.
+
+def _change_setting(argument):
+    """Apply a "set <key> <value>" command from the app.
+
+    The value is stored at once. Applying it can wait on the capture lock, so
+    that runs on one applier thread, off the command reader, which must stay
+    free to hear the app go. A burst of changes (the app sends every setting
+    after "ready") is applied once.
     """
-    import select
+    global _settings_applier
+    key, _, value = argument.partition(" ")
+    from utils import localvoice_config
+
+    localvoice_config.update(key, value)
+    _settings_changed.set()
+    with _settings_applier_lock:
+        if _settings_applier is None:
+            _settings_applier = threading.Thread(
+                target=_apply_changed_settings, name="apply-settings", daemon=True)
+            _settings_applier.start()
+
+
+def _apply_changed_settings():
+    while True:
+        _settings_changed.wait()
+        _settings_changed.clear()
+        try:
+            _apply_settings()
+        except Exception as exc:
+            logger.warning(f"Could not apply a changed setting: {exc}")
+
+
+def _apply_settings():
+    """Bring the running service in line with the current settings."""
     import hotkeys
     from utils import localvoice_config
     from utils.keyboard_shortcuts import load_hotkey_config
 
-    def _stat_key():
-        try:
-            st = localvoice_config.CONFIG_FILE.stat()
-            return (st.st_ino, st.st_mtime_ns, st.st_size)
-        except OSError:
-            return None
+    # With the app owning the shortcuts there is no listener here; the
+    # app follows hotkey edits itself.
+    manager = state.keyboard_manager
+    modifier, taps = load_hotkey_config()
+    if manager is not None and (modifier, taps) != (manager.tap_modifier, manager.tap_count_required):
+        manager.tap_modifier = modifier
+        manager.tap_count_required = taps
+        logger.info(f"Hotkey changed to: {manager.hotkey_description}")
 
-    def _apply_changes():
-        # With the app owning the shortcuts there is no listener here; the
-        # app follows hotkey edits itself.
-        manager = state.keyboard_manager
-        modifier, taps = load_hotkey_config()
-        if manager is not None and (modifier, taps) != (manager.tap_modifier, manager.tap_count_required):
-            manager.tap_modifier = modifier
-            manager.tap_count_required = taps
-            logger.info(f"Hotkey changed to: {manager.hotkey_description}")
+    if not os.environ.get("LOCALVOICE_MODEL_ID"):
+        language = localvoice_config.language()
+        if language != state.source_lang:
+            hotkeys._apply_language(language)
 
-        if not os.environ.get("LOCALVOICE_MODEL_ID"):
-            language = localvoice_config.language()
-            if language != state.source_lang:
-                hotkeys._apply_language(language, persist=False)
+    from utils.audio import resolve_input_device
 
-        from utils.audio import resolve_input_device
-
-        device = resolve_input_device(localvoice_config.effective("microphone"))
-        standby = localvoice_config.as_bool("mic-standby")
-        audio = state.audio_manager
-        with audio.input_stream_lock:
-            # Make the "idle" decision and stream action atomic with Stop,
-            # Esc, and opening a new recording.
-            if device != audio.input_device:
-                logger.info(f"Capture device changed to: {device or 'system default'}")
-                if audio.is_collecting or not state.mic_standby:
-                    audio.input_device = device
-                else:
-                    try:
-                        audio.restart_input_stream(device)
-                    except Exception as exc:
-                        logger.warning(f"Could not switch the capture device: {exc}")
-
-            if standby != state.mic_standby:
-                state.mic_standby = standby
-                logger.info(f"Microphone standby: {'on' if standby else 'off (on-demand)'}")
+    device = resolve_input_device(localvoice_config.effective("microphone"))
+    standby = localvoice_config.as_bool("mic-standby")
+    audio = state.audio_manager
+    with audio.input_stream_lock:
+        # Make the "idle" decision and stream action atomic with Stop,
+        # Esc, and opening a new recording.
+        if device != audio.input_device:
+            logger.info(f"Capture device changed to: {device or 'system default'}")
+            if audio.is_collecting or not state.mic_standby:
+                audio.input_device = device
+            else:
                 try:
-                    if standby:
-                        audio.discard_standby_mic()
-                        audio.open_input_stream()
-                    elif not audio.is_collecting:
-                        audio.close_input_stream()
-                        audio.prewarm_input_stream()
+                    audio.restart_input_stream(device)
                 except Exception as exc:
-                    logger.warning(f"Could not apply the microphone standby change: {exc}")
+                    logger.warning(f"Could not switch the capture device: {exc}")
 
-        # Wake the transcription worker so updated idle-unload timeouts take
-        # effect immediately without restarting the service.
-        if state.transcription_worker_thread and state.transcription_worker_thread.is_alive():
-            state.transcription_queue.put(state.TranscriptionJob(-1, "idle-check"))
-
-    def _watch():
-        global _config_watcher_kq
-        last_key = _stat_key()
-
-        if hasattr(select, "kqueue"):
-            kq = None
-            dir_fd = -1
+        if standby != state.mic_standby:
+            state.mic_standby = standby
+            logger.info(f"Microphone standby: {'on' if standby else 'off (on-demand)'}")
             try:
-                config_dir = localvoice_config.CONFIG_DIR
-                config_dir.mkdir(parents=True, exist_ok=True)
-                o_evtonly = getattr(os, "O_EVTONLY", os.O_RDONLY)
-                dir_fd = os.open(str(config_dir), o_evtonly)
-                kq = select.kqueue()
-                _config_watcher_kq = kq
-                fflags = (
-                    select.KQ_NOTE_WRITE
-                    | select.KQ_NOTE_RENAME
-                    | select.KQ_NOTE_EXTEND
-                    | select.KQ_NOTE_ATTRIB
-                    | select.KQ_NOTE_DELETE
-                )
-                events = [
-                    select.kevent(
-                        dir_fd,
-                        filter=select.KQ_FILTER_VNODE,
-                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                        fflags=fflags,
-                    ),
-                    select.kevent(
-                        1,
-                        filter=select.KQ_FILTER_USER,
-                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                    ),
-                ]
-                kq.control(events, 0)
-                while state.main_loop_active:
-                    fired = kq.control(None, 4)
-                    if not state.main_loop_active:
-                        break
-                    if any(ev.filter == select.KQ_FILTER_USER for ev in fired):
-                        break
-                    key = _stat_key()
-                    if key is None or key == last_key:
-                        continue
-                    last_key = key
-                    try:
-                        _apply_changes()
-                    except Exception as exc:
-                        logger.warning(f"Could not apply the edited configuration: {exc}")
-                return
-            except OSError:
-                pass
-            finally:
-                _config_watcher_kq = None
-                if kq is not None:
-                    try:
-                        kq.close()
-                    except OSError:
-                        pass
-                if dir_fd >= 0:
-                    try:
-                        os.close(dir_fd)
-                    except OSError:
-                        pass
-
-        while state.main_loop_active:
-            _shutdown_event.wait(timeout=2.0)
-            if not state.main_loop_active:
-                break
-            key = _stat_key()
-            if key is None or key == last_key:
-                continue
-            last_key = key
-            try:
-                _apply_changes()
+                if standby:
+                    audio.discard_standby_mic()
+                    audio.open_input_stream()
+                elif not audio.is_collecting:
+                    audio.close_input_stream()
+                    audio.prewarm_input_stream()
             except Exception as exc:
-                logger.warning(f"Could not apply the edited configuration: {exc}")
+                logger.warning(f"Could not apply the microphone standby change: {exc}")
 
-    threading.Thread(
-        target=_watch, name="localvoice-config-watcher", daemon=True
-    ).start()
+    # Wake the transcription worker so updated idle-unload timeouts take
+    # effect immediately without restarting the service.
+    if state.transcription_worker_thread and state.transcription_worker_thread.is_alive():
+        state.transcription_queue.put(state.TranscriptionJob(-1, "idle-check"))
 
 
 def _hide_from_dock():
@@ -537,13 +474,8 @@ def run_app(args):
         state.target_lang = args.target_lang
         from utils import localvoice_config
 
-        # The config file is the user's control surface; make sure it exists
-        # (the first run folds the pre-1.2 preference files in). Language
-        # preferences still apply to legacy installs, not to the managed app.
-        try:
-            localvoice_config.ensure_config_file()
-        except OSError as exc:
-            logger.warning(f"Could not create the configuration file: {exc}")
+        # Settings come from the app (LOCALVOICE_SETTINGS). The managed app
+        # keeps a language per model; "language" is for a service run by hand.
         state.source_lang = localvoice_config.model_language(model_id) if managed else localvoice_config.language()
         state.target_lang = state.source_lang
 
@@ -600,7 +532,6 @@ def run_app(args):
             is_recording,
             cancel_recording,
             finish_recording,
-            open_config,
         )
 
         # MLX streams are thread-local, so deferred models finish loading in
@@ -663,7 +594,6 @@ def run_app(args):
                 is_recording=is_recording,
                 on_cancel=cancel_recording,
                 on_finish=finish_recording,
-                on_open_config=None if managed else open_config,
             )
             state.keyboard_manager.register_shortcut('<alt>+<esc>', exit_app)
 
@@ -686,6 +616,7 @@ def run_app(args):
                         "cancel": release_to_discard,
                         "finish": finish_recording,
                         "discard": cancel_recording,
+                        "set": _change_setting,
                         # Off the reader thread: stopping a recording can
                         # wait on the capture lock, and the reader must stay
                         # free to hear the app go.
@@ -706,7 +637,6 @@ def run_app(args):
                     logger.error("Hotkey listener did not become ready.")
                     return 1
 
-            _start_config_watcher()
             threading.Thread(target=_prepare_fast_start, name="fast-start", daemon=True).start()
             if ready_file:
                 if not state.main_loop_active:
@@ -851,16 +781,6 @@ def exit_app():
     logger.info("Signaling main loop to exit...")
     state.main_loop_active = False
     _shutdown_event.set()
-    kq = _config_watcher_kq
-    if kq is not None:
-        try:
-            import select
-            kq.control(
-                [select.kevent(1, filter=select.KQ_FILTER_USER, fflags=select.KQ_NOTE_TRIGGER)],
-                0,
-            )
-        except OSError:
-            pass
 
     logger.info("Exit_app finished signaling components.")
 

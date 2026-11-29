@@ -87,7 +87,7 @@ class ManagedStartupTests(unittest.TestCase):
                                    setup_logging_for_mode=lambda _: None),
             "permissions": stub("permissions", check_permissions=self.permissions),
             "utils": stub("utils", __path__=[], localvoice_config=SimpleNamespace(
-                 ensure_config_file=Mock(), language=lambda: "de", model_language=lambda _: "auto",
+                language=lambda: "de", model_language=lambda _: "auto",
                 effective=lambda _: "system", as_bool=lambda _: False,
             )),
             "utils.config": stub("utils.config", is_first_run=Mock(), mark_first_run_complete=Mock(),
@@ -102,7 +102,7 @@ class ManagedStartupTests(unittest.TestCase):
             "app_control": self.app_control,
             "hotkeys": stub("hotkeys", on_activate=Mock(), press_to_talk=Mock(), release_to_insert=Mock(), release_to_discard=Mock(),
                             is_recording=Mock(),
-                            cancel_recording=Mock(), finish_recording=Mock(), open_config=Mock()),
+                            cancel_recording=Mock(), finish_recording=Mock()),
             "localvoice_models": stub("localvoice_models", resolve_model=self.resolve_model,
                                       parakeet_worker_path=self.parakeet_worker),
             "models.whisper_mlx": stub("models.whisper_mlx", WhisperMLXModel=self.whisper),
@@ -112,11 +112,6 @@ class ManagedStartupTests(unittest.TestCase):
         self.app._acquire_single_instance_lock = lambda: True
         self.app._hide_from_dock = Mock()
 
-        def start_watcher():
-            # End the (normally indefinite) headless loop after readiness.
-            self.events.append("watcher")
-
-        self.app._start_config_watcher = start_watcher
         original_write = self.app._write_ready_file
 
         def write_ready(path):
@@ -157,7 +152,7 @@ class ManagedStartupTests(unittest.TestCase):
         with patch.object(sys.stdout, "isatty", return_value=True):
             self.assertIsNone(self.app.main())
         self.assertEqual(self.events, [
-            "verify", "create", "load", "permissions", "hotkeys", "event tap", "watcher", "ready",
+            "verify", "create", "load", "permissions", "hotkeys", "event tap", "ready",
         ])
         self.resolve_model.assert_called_once_with("whisper-turbo-q4")
         self.whisper.assert_called_once_with(model_name=str(self.model_path), verbose=False)
@@ -248,12 +243,12 @@ class ManagedStartupTests(unittest.TestCase):
         # EOF is heard from before the model loads, commands only once ready.
         self.assertEqual(self.events[0], "app listen")
         self.assertEqual(self.events[1:], [
-            "verify", "create", "load", "permissions", "app channel", "watcher", "ready",
+            "verify", "create", "load", "permissions", "app channel", "ready",
         ])
         keyboard_manager.assert_not_called()
         self.assertIsNone(self.state.keyboard_manager)
         commands = self.app_control.start.call_args.args[0]
-        self.assertEqual(set(commands), {"toggle", "start", "stop", "cancel", "finish", "discard", "quit"})
+        self.assertEqual(set(commands), {"toggle", "start", "stop", "cancel", "finish", "discard", "set", "quit"})
         self.assertIs(self.audio.on_collecting_changed, self.app_control.publish_recording)
         self.assertTrue(self.ready.is_file())
 
@@ -265,7 +260,8 @@ class ManagedStartupTests(unittest.TestCase):
 
     def test_ready_file_is_optional(self):
         os.environ.pop("LOCALVOICE_READY_FILE")
-        self.app._start_config_watcher = lambda: setattr(self.state, "main_loop_active", False)
+        # Without a ready file nothing ends the headless loop; the fast-start thread does here.
+        self.app._prepare_fast_start = lambda: setattr(self.state, "main_loop_active", False)
         self.assertIsNone(self.app.main())
         self.start_listening.assert_called_once()
         self.assertFalse(self.ready.exists())

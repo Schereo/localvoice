@@ -500,12 +500,8 @@ def set_overlay_transcript(final=None, partial=None):
             _overlay_session.set_partial_text(partial)
 
 
-def _apply_language(language, persist=True):
-    """Apply a language edited in the config.
-
-    persist=False is for changes that already come *from* the config file;
-    writing them back would touch its mtime and ping the watcher again.
-    """
+def _apply_language(language):
+    """Apply a language changed in the settings."""
     if getattr(state.stt_model, "supports_forced_language", True) is False:
         return
     language = language.lower()
@@ -523,38 +519,7 @@ def _apply_language(language, persist=True):
             state.app_state_ref.source_lang = language
             state.app_state_ref.target_lang = language
 
-        if persist:
-            try:
-                localvoice_config.set_value("language", language)
-            except OSError as exc:
-                logger.warning(f"Could not persist language preference: {exc}")
-
     logger.info(f"Forced transcription language changed to: {language}")
-
-
-def open_config():
-    """Queue opening the config file in a text editor (Cmd+, while recording)."""
-    return _dispatch("open-config", _perform_open_config)
-
-
-def _perform_open_config():
-    """Open the LocalVoice configuration in the default text editor.
-
-    The recording keeps running: the shortcut is a door to the settings, not
-    a verdict on the current dictation — Esc discards, Enter inserts, as ever.
-    """
-    try:
-        config_path = localvoice_config.ensure_config_file()
-        subprocess.Popen(
-            ["/usr/bin/open", "-t", str(config_path)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        logger.info(f"Opened the configuration file: {config_path}")
-    except OSError as exc:
-        logger.warning(f"Could not open the configuration file: {exc}")
 
 
 # --- Live transcript preview ----------------------------------------------
@@ -644,7 +609,7 @@ def _segment_ticker(manager, recording_id):
 
 
 def _start_live_preview():
-    """Start the segment ticker; the pill shows previews if the config asks."""
+    """Start the segment ticker; the pill shows previews if the settings ask."""
     state.live_preview_active = localvoice_config.as_bool("live-preview")
     threading.Thread(
         target=_segment_ticker,

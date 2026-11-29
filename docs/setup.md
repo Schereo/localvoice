@@ -100,4 +100,4 @@ brew uninstall ctrlspeak   # or: brew reinstall ctrlspeak, to keep an unpatched 
 tccutil reset All com.localvoice.app
 ```
 
-Then install the app (see the [README](../README.md)). `~/.config/localvoice/config` is kept and read by the app; the Hugging Face model cache is reused. The app chooses the dictation language per model, so a forced `language = en` from the old install does not carry over: pick it again under **Settings › Models**.
+Then install the app (see the [README](../README.md)). The app does not read the old `~/.config/localvoice/config`; set your choices again in **Settings**. The Hugging Face model cache is reused. The app chooses the dictation language per model, so a forced `language = en` from the old install does not carry over: pick it again under **Settings › Models**.

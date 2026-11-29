@@ -25,6 +25,7 @@ The service's stdin is the channel: one end of a Unix socket pair, so it carries
 | app → service | `start` / `stop` / `cancel` | Hold to talk: press starts, release stops and inserts, or discards when another key came in between |
 | app → service | `finish` / `discard` | Enter / Esc during a recording |
 | app → service | `quit` | Option+Esc: stop the service |
+| app → service | `set <key> <value>` | A setting changed in Settings (UTF-8, the rest of the line; no value restores the default) |
 | service → app | `ready` | Commands are accepted from now on |
 | service → app | `recording 1` / `recording 0` | A recording started collecting audio / stopped |
 | service → app | `idle` | A `start` left no recording (the microphone failed to open) |
@@ -32,6 +33,8 @@ The service's stdin is the channel: one end of a Unix socket pair, so it carries
 Shortcuts are stored as key codes plus modifiers (`dictate = alt+space`, letters by their US-keyboard position) and shown through `UCKeyTranslate` in the active layout, so ⌘Y on a German keyboard reads ⌘Z where the key says Z. While the recorder in Settings is open (Return saves, Esc closes), the app unregisters its hotkey and ignores the tap, so pressing the current shortcut records it rather than starting dictation.
 
 Hold to talk needs the release as well: Carbon reports a hotkey's release (`kEventHotKeyReleased`), and the tap sees modifiers go up. `stop` is not `finish`: `finish` checks for a running recording when it arrives and does nothing otherwise, which would drop a release that comes before the microphone has opened. `stop` queues behind the `start` on the service's single worker, so it always ends the recording its press began; `cancel` does the same for a discard. Hybrid is decided in the app: a release within 0.35 s of the press latches, and the next press sends `stop`. The app ties `recording 1` and `idle` to the press that sent the `start`, so a failed start leaves no latch behind, and a hold whose release can no longer be seen (the shortcut changes, the recorder opens, the tap loses events) is ended there and then.
+
+The settings themselves live in the app's user defaults (`com.localvoice.app`). The app passes the ones the service reads in `LOCALVOICE_SETTINGS`, a JSON object, when it starts it, sends `set` for each change, and sends every one of them again after `ready`, so a change made while the model loaded is not lost. The service keeps them in memory only.
 
 Unknown lines are ignored on both sides, so either can learn a new command first. The app drops gestures until `ready`: a tap while the model loads must not start a recording seconds later. The recording state comes from the audio manager's `is_collecting` flag, whatever ended the recording (Esc, the watchdog, a failed start), so the app never keeps Enter after the recording is gone; if the service dies, the hotkeys are released with the channel. When the event tap cannot be created, the app starts the service without the channel and it falls back to its pynput listener, as it does when run on its own.
 

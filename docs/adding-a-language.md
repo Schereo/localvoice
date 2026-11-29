@@ -19,8 +19,7 @@ This single set gates transcription *and* defines the candidate pool for
 
 ## 2. The runtime validation — `patches/ctrlspeak-1.8.0/utils/localvoice_config.py`
 
-Extend the one set every consumer (the config file, the Settings window)
-validates against:
+Extend the one set the service validates every language setting against:
 
 ```python
 VALID_LANGUAGES = {"de", "en", "es", "auto"}

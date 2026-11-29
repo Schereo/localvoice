@@ -55,7 +55,7 @@ def _list_input_devices():
 
 
 def resolve_input_device(setting):
-    """Map the config's microphone setting to a capture device.
+    """Map the microphone setting to a capture device.
 
     Returns the full CoreAudio device *name* rather than a PortAudio index:
     indices shift whenever a Bluetooth device comes or goes, while the name is
