@@ -30,11 +30,12 @@ staging = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(staging)
 
 
-# Runtime dependencies of mlx-whisper==0.4.3 and mlx-qwen3-asr==0.4.4 excluding
+# Runtime dependencies of mlx-whisper==0.4.3 excluding
 # torch (offline weight converter), scipy/numba/llvmlite (word_timestamps), and
 # huggingface-hub/hf-xet (LocalVoice downloads models via stdlib localvoice_models.py).
 # Audio capture uses native ctrlspeak-mic, beeps use NSSound, and the service runs
 # headless — so sounddevice, soundfile, textual, pygments, and rich are omitted too.
+# Qwen3-ASR runs in the native engine helper and needs no Python package.
 MLX_RUNTIME_DEPS = [
     "mlx>=0.18.0", "numpy", "regex", "tqdm", "more-itertools", "tiktoken", "certifi",
 ]
@@ -46,7 +47,6 @@ DEPENDENCIES = [
 ]
 NO_DEPS_PACKAGES = [
     f"mlx-whisper=={staging.PINNED_PACKAGES['mlx-whisper']}",
-    f"mlx-qwen3-asr=={staging.PINNED_PACKAGES['mlx-qwen3-asr']}",
 ]
 # Relocatable CPython for --portable (astral-sh/python-build-standalone).
 STANDALONE_PYTHON = (

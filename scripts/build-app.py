@@ -51,12 +51,12 @@ ENTRYPOINTS = (
     f"{RUNTIME}/bin/ffmpeg",
 )
 REQUIRED_PACKAGES = {
-    "certifi", "mlx", "mlx-qwen3-asr", "mlx-whisper", "numpy", "pynput",
+    "certifi", "mlx", "mlx-whisper", "numpy", "pynput",
     "pyobjc-core", "pyobjc-framework-applicationservices", "pyobjc-framework-cocoa",
     "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip", "tqdm",
 }
-# The backends rely on these exact releases' loading and decoding behavior.
-PINNED_PACKAGES = {"mlx-whisper": "0.4.3", "mlx-qwen3-asr": "0.4.4"}
+# The Whisper backend relies on this exact release's loading and decoding behavior.
+PINNED_PACKAGES = {"mlx-whisper": "0.4.3"}
 MACH_MAGICS = set(bytes.fromhex(x) for x in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca",
     "cafebabf", "bfbafeca",

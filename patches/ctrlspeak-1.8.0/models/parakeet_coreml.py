@@ -27,9 +27,12 @@ class ParakeetCoreMLModel:
     supports_streaming = False
     supports_forced_language = False
     deferred_load = True
+    # The helper's first argument; subclasses for other engine models set it.
+    variant = None
 
     def __init__(self, model_id, model_path, worker=None):
-        self.variant = VARIANTS[model_id]
+        if self.variant is None:
+            self.variant = VARIANTS[model_id]
         self.model_path = Path(model_path)
         self.worker = Path(worker or os.environ.get("LOCALVOICE_ENGINE", ""))
         self.process = None

@@ -75,6 +75,8 @@ class Model:
     repo: str
     revision: str
     assets: tuple[Asset, ...]
+    # Set for the models localvoice-engine runs (not MLX in Python): the macOS
+    # they need. Such a model is only available with a configured engine.
     minimum_macos: int | None = None
     allow_matching_hf_revisions: bool = True
 
@@ -210,9 +212,11 @@ MODELS = {
             ),
             minimum_macos=14,
         ),
-        # mlx-qwen3-asr 0.4.4 loads every *.safetensors in the directory and
-        # reads config.json plus the Qwen2 BPE files; it ignores the rest of
-        # the repo (index, chat template, preprocessor and generation config).
+        # localvoice-engine (speech-swift 0.0.30) loads every *.safetensors in
+        # the directory and the Qwen2 BPE files; a single weights file needs no
+        # index. It ignores the rest of the repo (chat template, preprocessor
+        # and generation config). The weights are byte-identical to
+        # aufklarer/Qwen3-ASR-1.7B-MLX-8bit, which speech-swift is built for.
         Model(
             "qwen3-asr-1.7b", "Qwen3-ASR 1.7B (8-bit)",
             "mlx-community/Qwen3-ASR-1.7B-8bit",
@@ -229,6 +233,7 @@ MODELS = {
                 Asset("tokenizer_config.json", 12487,
                       "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"),
             ),
+            minimum_macos=15,
         ),
     )
 }
@@ -342,7 +347,7 @@ def _verified(directory, model, blobs=None):
         elif model.minimum_macos is None:
             shadowing = {"model.safetensors", "weights.safetensors", "weights.npz"}
         if model.id.startswith("qwen3-asr-"):
-            # mlx-qwen3-asr merges every *.safetensors file in the directory.
+            # The engine merges every *.safetensors file in the directory.
             shadowing |= {path.name for path in directory.glob("*.safetensors")}
         for name in shadowing - tree.keys():
             unverified = directory / name
