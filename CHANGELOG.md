@@ -28,8 +28,28 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   LocalVoice window and the recording pill.
 - **Nemotron Unified 0.6B** (626 MB), NVIDIA's newest small model for 25
   European languages and the successor to Parakeet TDT 0.6B v3 and Nemotron 3.5
-  ASR Streaming. It runs offline on the Neural Engine in the Core ML worker and,
+  ASR Streaming. It runs offline on the Neural Engine in the engine helper and,
   unlike Parakeet, takes Deutsch, English or automatic as its language.
+
+### Changed
+
+- Qwen3-ASR runs natively: the helper that ran Parakeet and Nemotron is now
+  one engine helper, `localvoice-engine` (was `localvoice-parakeet`), and runs
+  Qwen3-ASR 1.7B (8-bit) on the GPU with
+  [speech-swift](https://github.com/soniqo/speech-swift) 0.0.30 and MLX
+  Swift, from the same model files. Speed and text match the Python backend;
+  the first dictation after loading is no longer about a second slower. The
+  Python package `mlx-qwen3-asr` is no longer in the runtime, and unloading
+  the model ends the helper and frees its memory.
+- LocalVoice requires macOS 15 (speech-swift needs it); the native helpers
+  were built for macOS 13 and 14 before.
+- Builds compile MLX's Metal kernels (`mlx.metallib`, next to the helper),
+  which needs Xcode's Metal toolchain (`xcodebuild -downloadComponent
+  MetalToolchain`). `build-app.sh` takes `--engine`, `--engine-license`,
+  `--engine-resources`, `--mlx-metallib` and `--engine-notices`
+  (`--parakeet-*` before); `build-dev-app.py --engine` replaces `--worker`;
+  `scripts/build-engine.sh` replaces `build-parakeet.sh`. The launch.conf key
+  is `engine` and the service reads `LOCALVOICE_ENGINE`.
 
 ### Removed
 

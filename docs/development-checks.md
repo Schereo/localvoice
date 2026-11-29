@@ -44,9 +44,9 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 - Check start/stop, cancellation, insertion and a successful and failed model switch. With networking disabled, restart and dictate using the installed model.
 - Check signing and notarization separately. Passing the staging verifier is not a release attestation.
 
-## NVIDIA Providers
+## Engine Helper (NVIDIA and Qwen3-ASR)
 
-Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --engine ... --engine-license ...` and include the package resource bundle if produced. The app and every bundled native component target macOS 15.
+Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`; it also compiles MLX's `mlx.metallib` and needs Xcode's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). SwiftPM fetches the pinned build dependencies, not the speech models. The script stages the helper, `mlx.metallib` and the licenses in `build/engine/dist`; package them with `build-app.sh --engine ... --mlx-metallib ... --engine-license ... --engine-notices ...` and include the package resource bundle if produced. The app and every bundled native component target macOS 15. To check Qwen3-ASR through the helper, run `providers/engine/smoke-worker.rb` with the `qwen` variant and the installed `qwen3-asr-1.7b` directory (see [providers/engine](../providers/engine/README.md#offline-smoke-test)).
 
 Run `scripts/check-nvidia.sh --download /path/to/localvoice-engine` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the helper, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-engine` to skip the downloads.
 

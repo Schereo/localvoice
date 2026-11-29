@@ -50,7 +50,13 @@ With `live-preview` on, the recording pill shows the transcript as it forms. The
 
 The guess costs extra decodes, so it is built to never compete with the real pipeline: about once a second, and only while the transcription queue is idle, a snapshot of the still-open segment (at most its last 15 s) is queued as a preview job for the same worker thread the real segments use — MLX streams are thread-local, so there is exactly one decoding thread. Each snapshot is stamped with the segment counter; once the audio manager finalizes that audio into a real segment, the stamp no longer matches and the stale guess is dropped instead of racing the confirmed line. The inserted result is byte-for-byte the same with the preview on or off.
 
-Whisper and Qwen3-ASR receive mono PCM directly from the queue for both preview and final jobs; they do not write temporary audio files.
+Every backend receives mono PCM directly from the queue for both preview and final jobs; none writes temporary audio files.
+
+## The engine helper
+
+Whisper runs in the Python service on MLX. Parakeet, Nemotron and Qwen3-ASR run in `Contents/Helpers/localvoice-engine`, one native helper: FluidAudio (Core ML) for the NVIDIA models, speech-swift's Qwen3ASR on MLX Swift for Qwen. The service starts it with the model's verified directory (`localvoice-engine qwen <dir>`), on the transcription worker when the model is first needed, and keeps that one process for the session. Requests are PCM in a small binary frame (a tag byte and a length, or one JSON line), for Qwen with the language and the vocabulary as its context prompt; the reply is one JSON line. A helper that crashed is replaced on the next request, and unloading the model, on a model switch or after the idle timeout, ends the process, which hands its memory back at once.
+
+MLX needs its Metal kernels at run time: `mlx.metallib`, compiled at build time from the pinned MLX sources, sits next to the helper. Before reporting ready the helper decodes a second of silence, so the first dictation does not wait about a second for those kernels to compile; it clears MLX's buffer cache after every request. The prompt-echo filter for the vocabulary still runs in Python. Details of the protocol: [providers/engine](../providers/engine/README.md).
 
 ## First Launch and Downloads
 
