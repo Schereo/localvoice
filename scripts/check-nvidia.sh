@@ -26,6 +26,19 @@ WORKER_DIR="$(cd "$(dirname "$WORKER")" && pwd)"
 HELPERS="$WORK/Moved LocalVoice.app/Contents/Helpers"
 mkdir -p "$HELPERS"
 cp "$WORKER" "$HELPERS/localvoice-engine"
+# What the helper loads from beside itself, as the app bundles it: the Span runtime
+# macOS 15 does not have (a newer system's own copy would hide a missing one) and the
+# MLX kernels.
+for companion in libswiftCompatibilitySpan.dylib mlx.metallib; do
+  if [[ -f "$WORKER_DIR/$companion" ]]; then
+    cp "$WORKER_DIR/$companion" "$HELPERS/"
+  fi
+done
+if otool -L "$WORKER" | grep -q '@rpath/libswiftCompatibilitySpan.dylib' &&
+   [[ ! -f "$HELPERS/libswiftCompatibilitySpan.dylib" ]]; then
+  echo "The engine loads libswiftCompatibilitySpan.dylib; it must be beside $WORKER." >&2
+  exit 2
+fi
 if [[ -d "$WORKER_DIR/FluidAudio_FluidAudio.bundle" ]]; then
   cp -R "$WORKER_DIR/FluidAudio_FluidAudio.bundle" "$HELPERS/"
 fi
@@ -59,8 +72,12 @@ for lang in de en; do
 done
 
 for model in "${MODELS[@]}"; do
+  # On its own line: a failing command substitution inside an argument list does not
+  # stop the script, and the check would run on an empty path.
+  model_dir="$("$WORK/localvoice-models" resolve "$model")"
+  [[ "$model_dir" == /* && -d "$model_dir" ]] || { echo "$model is not installed and verified." >&2; exit 1; }
   sandbox-exec -p '(version 1) (allow default) (deny network*)' \
     "$WORK/localvoice-transcribe" "$model" \
-    --engine "$LOCALVOICE_ENGINE" --model-dir "$("$WORK/localvoice-models" resolve "$model")" \
+    --engine "$LOCALVOICE_ENGINE" --model-dir "$model_dir" \
     --wav "$WORK/de.wav" --expect 'Guten Morgen' --wav "$WORK/en.wav" --expect 'Good morning'
 done
