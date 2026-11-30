@@ -122,8 +122,8 @@ struct SegmenterTests {
             }),
             ("a failing VAD falls back to the level for good, with one warning", {
                 for broken in [true, false] {
-                    var warnings: [String] = []
-                    DictationLog.shared.sink = { level, message in if level == .warning { warnings.append(message) } }
+                    let warnings = Shared<[String]>([])
+                    DictationLog.shared.sink = { level, message in if level == .warning { warnings.mutate { $0.append(message) } } }
                     defer { DictationLog.shared.sink = nil }
                     let vad = LevelVAD()
                     vad.failProbability = true
@@ -132,7 +132,7 @@ struct SegmenterTests {
                     segmenter.startRecording()
                     for _ in 0..<3 { segmenter.collect(chunk(0.1)) }
                     try expect(!segmenter.usesVAD, "VAD off")
-                    try expectEqual(warnings.count, 1, "warnings (broken asset: \(broken))")
+                    try expectEqual(warnings.value.count, 1, "warnings (broken asset: \(broken))")
                     try expect(!drain(queue).isEmpty, "level-detected speech was queued")
                     try expect(segmenter.audioBuffer.count < 2, "segments are cut")
                     if !broken { try expectEqual(vad.calls, 1, "the VAD is not asked again") }
@@ -164,8 +164,9 @@ struct SegmenterTests {
             }),
             ("streaming hands fixed chunks and the tail; a discard drops it", {
                 let (segmenter, _) = make()
-                var chunks: [(Int, Bool)] = []
-                segmenter.startStreaming(chunkMilliseconds: 64) { samples, final in chunks.append((samples.count, final)) }
+                let shared = Shared<[(Int, Bool)]>([])
+                segmenter.startStreaming(chunkMilliseconds: 64) { samples, final in shared.mutate { $0.append((samples.count, final)) } }
+                var chunks: [(Int, Bool)] { shared.value }
                 segmenter.collect(chunk(0.2, 1500))
                 try expectEqual(chunks.count, 1)
                 try expectEqual(chunks[0].0, 1024)
@@ -173,7 +174,7 @@ struct SegmenterTests {
                 segmenter.finishStreaming()
                 try expectEqual(chunks.count, 2)
                 try expect(chunks[1] == (476, true), "the tail is final")
-                segmenter.startStreaming(chunkMilliseconds: 1120) { _, _ in chunks.append((0, false)) }
+                segmenter.startStreaming(chunkMilliseconds: 1120) { _, _ in shared.mutate { $0.append((0, false)) } }
                 segmenter.collect(chunk(0.2))
                 try expectEqual(segmenter.streamingBufferedSamples, 1024)
                 segmenter.freeze(discard: true)
@@ -183,13 +184,13 @@ struct SegmenterTests {
             }),
             ("recording state changes are reported once each", {
                 let (segmenter, _) = make()
-                var changes: [Bool] = []
-                segmenter.onCollectingChanged = { changes.append($0) }
+                let changes = Shared<[Bool]>([])
+                segmenter.onCollectingChanged = { value in changes.mutate { $0.append(value) } }
                 segmenter.startRecording()
                 segmenter.freeze(discard: true)
                 segmenter.discardRecording()
                 try expect(!segmenter.freeze(), "a second freeze is a no-op")
-                try expectEqual(changes, [true, false])
+                try expectEqual(changes.value, [true, false])
             }),
         ])
     }

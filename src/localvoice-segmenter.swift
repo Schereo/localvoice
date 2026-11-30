@@ -74,7 +74,7 @@ final class AudioSegmenter: @unchecked Sendable {
 
     /// Called whenever `isCollecting` flips (with the lock held): the app keeps Return
     /// and Esc only while a recording collects.
-    var onCollectingChanged: ((Bool) -> Void)?
+    var onCollectingChanged: (@Sendable (Bool) -> Void)?
 
     private(set) var isCollecting = false
     private(set) var recordingID = 0
@@ -97,7 +97,7 @@ final class AudioSegmenter: @unchecked Sendable {
     private var streaming = false
     private var streamingChunkSamples = 0
     private var streamingBuffer: [Float] = []
-    private var onStreamingChunk: (([Float], Bool) -> Void)?
+    private var onStreamingChunk: (@Sendable ([Float], Bool) -> Void)?
     var fallbackSegmentSeconds = AudioSegmenter.fallbackSegmentSeconds
 
     init(queue: JobQueue<TranscriptionJob>, vad: VoiceActivityDetector?) {
@@ -384,7 +384,7 @@ final class AudioSegmenter: @unchecked Sendable {
 
     // MARK: Streaming
 
-    func startStreaming(chunkMilliseconds: Int, onChunk: @escaping ([Float], Bool) -> Void) {
+    func startStreaming(chunkMilliseconds: Int, onChunk: @escaping @Sendable ([Float], Bool) -> Void) {
         lock.withLock {
             guard !isCollecting else { return }
             streaming = true

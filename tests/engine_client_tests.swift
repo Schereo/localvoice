@@ -463,8 +463,8 @@ struct EngineClientTests {
                                 "a single vocabulary word can be real dictation")
             }),
             ("diagnostics never carry words", {
-                var logged: [String] = []
-                DictationLog.shared.sink = { _, message in logged.append(message) }
+                let logged = Shared<[String]>([])
+                DictationLog.shared.sink = { _, message in logged.mutate { $0.append(message) } }
                 defer { DictationLog.shared.sink = nil }
                 let fixture = EngineFixture()
                 vocabulary = ["vocabulary-private"] + (0..<2000).map { "another-private\($0)" }
@@ -473,7 +473,7 @@ struct EngineClientTests {
                 defer { backend.close() }
                 try expectEqual(try backend.transcribe(full(40 * 16_000, 0), language: "auto"),
                                 "loop-private", "eight repeats over two parts collapse")
-                try expect(!logged.joined(separator: "\n").contains("-private"), "a word reached the log")
+                try expect(!logged.value.joined(separator: "\n").contains("-private"), "a word reached the log")
                 try expect((fixture.requests()[0]["prompt"] as? String ?? "").hasSuffix("another-private1999"),
                            "the newest words reach the prompt")
             }),

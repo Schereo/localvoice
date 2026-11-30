@@ -94,7 +94,7 @@ final class DictationLog: @unchecked Sendable {
     private var written = 0
     private let system = Logger(subsystem: "com.localvoice.app", category: "dictation")
     /// Tests capture lines here.
-    var sink: ((Level, String) -> Void)?
+    var sink: (@Sendable (Level, String) -> Void)?
 
     init(file: URL?, limit: Int = 512_000) {
         self.file = file
@@ -172,13 +172,14 @@ final class ChildProcess: @unchecked Sendable {
     let errorOutput: Int32
     private let lock = NSLock()
     private var status: Int32?
-    private var closed = false
+    private var open: Set<Int32> = []
 
     private init(pid: pid_t, input: Int32, output: Int32, errorOutput: Int32) {
         self.pid = pid
         self.input = input
         self.output = output
         self.errorOutput = errorOutput
+        open = Set([input, output, errorOutput].filter { $0 >= 0 })
     }
 
     static func spawn(_ path: String, _ arguments: [String],
@@ -288,20 +289,26 @@ final class ChildProcess: @unchecked Sendable {
     }
 
     /// SIGKILL: the kernel releases whatever the child held (the microphone) at once.
-    func kill() {
+    /// `closing: false` leaves the pipes to the threads reading them, which close their
+    /// own end at EOF (a descriptor closed under a reader could be reused meanwhile).
+    func kill(closing: Bool = true) {
         if isRunning {
             Darwin.kill(pid, SIGKILL)
             wait(timeout: 2)
         }
-        closePipes()
+        if closing { closePipes() } else { close(input) }
     }
 
     func closePipes() {
+        for fd in [input, output, errorOutput] { close(fd) }
+    }
+
+    /// Closes one of the pipes once.
+    func close(_ fd: Int32) {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed else { return }
-        closed = true
-        for fd in [input, output, errorOutput] where fd >= 0 { Darwin.close(fd) }
+        guard fd >= 0, open.remove(fd) != nil else { return }
+        Darwin.close(fd)
     }
 
     /// Writes everything or throws; `deadline` bounds a helper that stopped reading.
