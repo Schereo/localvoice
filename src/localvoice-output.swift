@@ -20,6 +20,8 @@ enum DeliveryOutcome: Equatable {
     case typed
     /// Neither: nothing could take it.
     case failed
+    /// Dictation stopped while the transcript was on its way; nothing was pasted.
+    case abandoned
 }
 
 /// The system services insertion uses; the tests replace them.
@@ -36,11 +38,9 @@ protocol InsertionSystem: AnyObject {
     func restoreClipboard(_ snapshot: ClipboardSnapshot, after delay: TimeInterval)
 }
 
-/// The clipboard's items before the transcript replaced them, and the change count the
-/// transcript's write produced (a later change means someone else wrote it).
+/// The clipboard's items before a transcript replaced them.
 final class ClipboardSnapshot: @unchecked Sendable {
     let items: [[NSPasteboard.PasteboardType: Data]]
-    var changeCountAfterWrite = -1
 
     init(items: [[NSPasteboard.PasteboardType: Data]]) {
         self.items = items
@@ -56,18 +56,32 @@ enum Insertion {
     /// gives the clipboard its previous contents back. Never sends ⌘V unless the new
     /// transcript reached the clipboard; if no field can take it, it stays there. If the
     /// clipboard fails, the transcript is typed instead.
-    static func deliver(_ text: String, using system: InsertionSystem) -> DeliveryOutcome {
+    /// `wanted` is asked again before every keystroke goes out: a service that was
+    /// stopped while the pasteboard stalled must not paste into whatever has the focus
+    /// by then. The previous clipboard still comes back.
+    static func deliver(_ text: String, using system: InsertionSystem,
+                        while wanted: () -> Bool = { true }) -> DeliveryOutcome {
         let saved = system.saveClipboard()
+        guard wanted() else { return .abandoned }
         if system.copy(text) {
+            guard wanted() else {
+                if let saved { system.restoreClipboard(saved, after: 0) }
+                return .abandoned
+            }
             guard system.focusedElementAcceptsText() else {
                 dictationLog.info("The focused element does not accept text; the transcript stays on the clipboard.")
                 return .copied
+            }
+            guard wanted() else {
+                if let saved { system.restoreClipboard(saved, after: 0) }
+                return .abandoned
             }
             system.sendPaste()
             if let saved { system.restoreClipboard(saved, after: restoreDelay) }
             return .pasted
         }
-        if system.focusedElementAcceptsText(), system.type(text) {
+        guard wanted() else { return .abandoned }
+        if system.focusedElementAcceptsText(), wanted(), system.type(text) {
             dictationLog.info("Typed the transcript directly.")
             return .typed
         }
@@ -78,29 +92,40 @@ enum Insertion {
 /// The real thing: NSPasteboard, the Accessibility API and synthetic key events.
 final class SystemInsertion: InsertionSystem, @unchecked Sendable {
     /// A wedged pasteboard server must cost a failed copy, never a hung dictation.
-    static let pasteboardTimeout: TimeInterval = 5
+    var pasteboardTimeout: TimeInterval = 5
     private static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
-    private let pasteboardQueue = DispatchQueue(label: "com.localvoice.pasteboard")
-    private let lastWrite = NSLock()
-    private var changeCount = -1
+    /// Everything that touches the pasteboard runs here, one after the other.
+    let pasteboardQueue = DispatchQueue(label: "com.localvoice.pasteboard")
     private let pasteboardName: NSPasteboard.Name
+    // The restore still to come, only touched on the pasteboard queue: what the user had
+    // on the clipboard before LocalVoice wrote to it, and the change count of
+    // LocalVoice's last write. While the pasteboard still has that count, it holds a
+    // transcript, and the next paste carries this original forward instead of saving
+    // the transcript as "the previous clipboard".
+    private var original: ClipboardSnapshot?
+    private var lastWriteCount = -1
+    private var restoreSerial = 0
 
     /// `pasteboard`: the general one; the tests use a private one.
     init(pasteboard: NSPasteboard.Name = .general) {
         pasteboardName = pasteboard
     }
 
-
-    /// Runs `body` on the pasteboard queue; nil if it did not finish in time.
+    /// Runs `body` on the pasteboard queue; nil if it did not finish in time. A body that
+    /// had not started by then is skipped: the caller has moved on (typed the text, given
+    /// up), and a write that ran later would overwrite what the user copied since.
     private func bounded<T>(_ body: @escaping @Sendable () -> T) -> T? {
         let done = DispatchSemaphore(value: 0)
         let result = Shared<T?>(nil)
+        let expired = Shared(false)
         pasteboardQueue.async {
+            guard !expired.value else { return }
             result.value = body()
             done.signal()
         }
-        guard done.wait(timeout: .now() + Self.pasteboardTimeout) == .success else {
-            dictationLog.error("The pasteboard did not answer within \(Int(Self.pasteboardTimeout)) s; "
+        guard done.wait(timeout: .now() + pasteboardTimeout) == .success else {
+            expired.value = true
+            dictationLog.error("The pasteboard did not answer within \(Int(pasteboardTimeout)) s; "
                 + "restarting it usually helps: killall pboard")
             return nil
         }
@@ -109,8 +134,11 @@ final class SystemInsertion: InsertionSystem, @unchecked Sendable {
 
     func saveClipboard() -> ClipboardSnapshot? {
         let name = pasteboardName
-        return bounded {
+        return bounded { [self] in
             let pasteboard = NSPasteboard(name: name)
+            // A paste right after another: the pasteboard still holds the last
+            // transcript, and what the user had before it is already saved.
+            if let original, pasteboard.changeCount == lastWriteCount { return original }
             let items = (pasteboard.pasteboardItems ?? []).map { item in
                 Dictionary(item.types.compactMap { type in item.data(forType: type).map { (type, $0) } },
                            uniquingKeysWith: { first, _ in first })
@@ -121,31 +149,39 @@ final class SystemInsertion: InsertionSystem, @unchecked Sendable {
 
     func copy(_ text: String) -> Bool {
         let name = pasteboardName
-        let written: Int? = bounded {
+        let written: Bool? = bounded { [self] in
             let pasteboard = NSPasteboard(name: name)
             pasteboard.clearContents()
-            guard pasteboard.setString(text, forType: .string) else { return nil }
-            return pasteboard.changeCount
-        } ?? nil
-        guard let written else { return false }
-        lastWrite.withLock { changeCount = written }
-        return true
+            guard pasteboard.setString(text, forType: .string) else { return false }
+            lastWriteCount = pasteboard.changeCount
+            return true
+        }
+        return written == true
     }
 
     func restoreClipboard(_ snapshot: ClipboardSnapshot, after delay: TimeInterval) {
-        let expected = lastWrite.withLock { changeCount }
         let name = pasteboardName
-        pasteboardQueue.asyncAfter(deadline: .now() + delay) {
-            let pasteboard = NSPasteboard(name: name)
-            // Someone copied something meanwhile (or the next transcript did): theirs stays.
-            guard pasteboard.changeCount == expected else { return }
-            pasteboard.clearContents()
-            let items = snapshot.items.map { entries -> NSPasteboardItem in
-                let item = NSPasteboardItem()
-                for (type, data) in entries { item.setData(data, forType: type) }
-                return item
+        pasteboardQueue.async { [self] in
+            // One transaction across consecutive pastes: the newest restore is the one
+            // that counts, and it carries the original clipboard.
+            original = snapshot
+            restoreSerial += 1
+            let serial = restoreSerial
+            let expected = lastWriteCount
+            pasteboardQueue.asyncAfter(deadline: .now() + delay) { [self] in
+                guard serial == restoreSerial else { return }
+                original = nil
+                let pasteboard = NSPasteboard(name: name)
+                // Someone copied something meanwhile: theirs stays.
+                guard pasteboard.changeCount == expected else { return }
+                pasteboard.clearContents()
+                let items = snapshot.items.map { entries -> NSPasteboardItem in
+                    let item = NSPasteboardItem()
+                    for (type, data) in entries { item.setData(data, forType: type) }
+                    return item
+                }
+                if !items.isEmpty { pasteboard.writeObjects(items) }
             }
-            if !items.isEmpty { pasteboard.writeObjects(items) }
         }
     }
 
