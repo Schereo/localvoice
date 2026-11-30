@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Sign LocalVoice.app with a Developer ID so Apple can notarize it.
 
-`codesign --deep` is not enough: every Mach-O file in the bundle (the embedded
-Python, each .so/.dylib from the wheels, the helpers) needs its own signature
-with the hardened runtime and a secure timestamp, signed inside-out before the
-bundle itself. The embedded Python's executables get the entitlements from
-scripts/entitlements/python.plist; the app gets scripts/entitlements/app.plist.
+`codesign --deep` is not enough: every Mach-O file in the bundle (the helpers,
+the libraries beside them) needs its own signature with the hardened runtime and
+a secure timestamp, signed inside-out before the bundle itself. The microphone
+helper gets scripts/entitlements/mic.plist; the app gets
+scripts/entitlements/app.plist.
 
 Bundles nested in Contents/Frameworks (Sparkle.framework and the Updater.app
 inside it) are signed as bundles after their loose Mach-O files, innermost
@@ -28,7 +28,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTITLEMENTS = ROOT / "scripts/entitlements"
-RUNTIME = Path("Contents/Resources/runtime")
 
 THIN_MAGICS = {
     b"\xfe\xed\xfa\xce": ">", b"\xce\xfa\xed\xfe": "<",  # 32-bit
@@ -108,9 +107,8 @@ def plan(app):
                 skipped.append(path)  # object files and debug symbols carry no signature
                 continue
             relative = path.relative_to(app)
-            python = kind == MH_EXECUTE and RUNTIME in relative.parents
             mic = kind == MH_EXECUTE and relative == Path("Contents/Helpers/ctrlspeak-mic")
-            entitlement = ENTITLEMENTS / "python.plist" if python else (ENTITLEMENTS / "mic.plist" if mic else None)
+            entitlement = ENTITLEMENTS / "mic.plist" if mic else None
             nested.append((path, entitlement))
     # A bundle's own executable is signed with the bundle.
     covered = {main_executable(bundle).resolve() for bundle in bundles if main_executable(bundle)}
@@ -152,8 +150,7 @@ def main():
         parser.error(f"Not an app bundle: {app}")
 
     nested, skipped, bundles, bundle = plan(app)
-    python = sum(1 for _, entitlements in nested if entitlements)
-    print(f"Signing {len(nested)} nested Mach-O files ({python} with Python entitlements), "
+    print(f"Signing {len(nested)} nested Mach-O files, "
           f"{len(bundles)} nested bundles, then the app…", flush=True)
     for path in skipped:
         print(f"  not signable, left as is: {path.relative_to(app)}")

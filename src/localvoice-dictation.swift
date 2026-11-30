@@ -19,11 +19,6 @@ import Foundation
 // - A command that makes no progress for 90 s is a wedge (the pasteboard, Apple Events):
 //   the watchdog shows a pill and reports it, and the app starts a fresh service.
 
-/// What happens to a recording, as ShortcutController asks for it.
-enum DictationCommand: String, Equatable, Sendable {
-    case toggle, start, stop, cancel, finish, discard, quit
-}
-
 /// Microphone capture as dictation uses it; MicCapture in the app.
 protocol AudioInput: AnyObject {
     var streamLock: NSRecursiveLock { get }

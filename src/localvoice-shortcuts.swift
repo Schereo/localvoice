@@ -4,13 +4,10 @@ import CoreGraphics
 import Foundation
 import OSLog
 
-// Global shortcuts, owned by the app rather than the Python service.
-//
-// The service used to watch the keyboard itself through pynput, which can only
-// observe: Esc and Enter pressed to end a recording also reached the frontmost
-// app (Enter sent the half-written Slack message). The app now detects the
-// shortcuts and sends commands to the service over its stdin, a Unix socket
-// pair (see docs/how-it-works.md):
+// Global shortcuts. ctrlSPEAK watched the keyboard through pynput, which can only
+// observe: Esc and Enter pressed to end a recording also reached the frontmost app
+// (Enter sent the half-written Slack message). The app detects the shortcuts itself
+// and hands dictation (DictationService) its commands directly:
 //
 //   * a modifier-tap gesture (Control three times) comes from a listen-only
 //     CGEventTap on a thread of its own, so a busy main thread never delays or
@@ -21,8 +18,8 @@ import OSLog
 //     registered only while a recording runs, so they are swallowed then and
 //     untouched the rest of the time.
 //
-// If the tap cannot be created, the service is started without the channel
-// and falls back to its own pynput listener.
+// If the tap cannot be created (no Input Monitoring), key combinations still work
+// through Carbon; tap gestures and modifier chords do not.
 
 private let shortcutLog = Logger(subsystem: "com.localvoice.app", category: "shortcuts")
 
@@ -719,106 +716,18 @@ final class CarbonHotkeys {
     }
 }
 
-// MARK: - Channel to the service
-
-/// The app's end of the service's stdin: a Unix socket pair carrying one command
-/// per line each way. While the app holds it the service keeps running; when the
-/// app quits or crashes the kernel closes it and the service reads EOF.
-@MainActor
-final class ServiceChannel {
-    /// Pass as the child's standardInput; closed in the app once the child runs.
-    let childEnd: FileHandle
-    private let descriptor: Int32
-    private var source: DispatchSourceRead?
-    private var buffer = Data()
-    private var onLine: ((String) -> Void)?
-    private var onClose: (() -> Void)?
-
-    init?(onLine: @escaping (String) -> Void, onClose: @escaping () -> Void) {
-        var pair: [Int32] = [-1, -1]
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return nil }
-        for fd in pair { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
-        var on: Int32 = 1
-        // A write to a dead child must fail, not kill the app with SIGPIPE.
-        _ = setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        // Never block the main thread on a service that stopped reading.
-        _ = fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK)
-        descriptor = pair[0]
-        childEnd = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
-        self.onLine = onLine
-        self.onClose = onClose
-        let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: .main)
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.readAvailable() }
-        }
-        source.setCancelHandler { [descriptor] in _ = Darwin.close(descriptor) }
-        self.source = source
-        source.resume()
-    }
-
-    /// The child holds its own copy now; drop ours so its exit reads as EOF here.
-    func childStarted() {
-        try? childEnd.close()
-    }
-
-    func send(_ command: String) {
-        guard source != nil else { return }
-        let line = Array((command + "\n").utf8)
-        let written = line.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
-        if written != line.count {
-            shortcutLog.error("Could not send '\(command, privacy: .public)' to the service")
-        }
-    }
-
-    func close() {
-        guard let source else { return }
-        self.source = nil
-        source.cancel()
-        try? childEnd.close()
-        onLine = nil
-        let closed = onClose
-        onClose = nil
-        closed?()
-    }
-
-    private func readAvailable() {
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let count = chunk.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
-            if count > 0 {
-                buffer.append(contentsOf: chunk[..<count])
-                continue
-            }
-            if count < 0 && (errno == EAGAIN || errno == EINTR) { break }
-            // EOF or a hard error: the service is gone.
-            deliverLines()
-            close()
-            return
-        }
-        deliverLines()
-    }
-
-    private func deliverLines() {
-        while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
-            let line = String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self)
-            buffer.removeSubrange(buffer.startIndex...newline)
-            onLine?(line.trimmingCharacters(in: .whitespaces))
-        }
-    }
-}
-
 // MARK: - Press handling
 
 /// What a press and release of the dictation shortcut mean in each mode, as the
-/// service commands to send. Toggle sends `toggle` per press. Hold sends `start`
+/// commands for dictation (DictationService). Toggle sends `toggle` per press. Hold sends `start`
 /// on the press and `stop` on the release. Hybrid starts on the press; a release
 /// within `holdThreshold` latches (the next press sends `stop`), a later one stops.
 /// A release that was not clean (⌃⌘ held, then Q) discards what the press began.
 struct DictationPress {
     static let holdThreshold: TimeInterval = 0.35
 
-    // `confirmed`: the service reported the recording this press started
-    // ("recording 1"). Until then a "recording 0" belongs to an earlier one.
+    // `confirmed`: dictation reported the recording this press started (recording
+    // started). Until then a "recording stopped" belongs to an earlier one.
     private enum State: Equatable {
         case idle
         /// A press started a recording; its release decides how it ends.
@@ -839,13 +748,13 @@ struct DictationPress {
 
     /// `deferStop`: the shortcut is a modifier chord, whose press may still turn
     /// out to be part of another shortcut.
-    mutating func pressed(at time: TimeInterval, deferStop: Bool = false) -> String? {
+    mutating func pressed(at time: TimeInterval, deferStop: Bool = false) -> DictationCommand? {
         switch mode {
         case .toggle:
-            return "toggle"
+            return .toggle
         case .hold:
             state = .holding(since: time, confirmed: false)
-            return "start"
+            return .start
         case .hybrid:
             if case let .latched(confirmed) = state {
                 if deferStop {
@@ -853,33 +762,33 @@ struct DictationPress {
                     return nil
                 }
                 state = .ending
-                return "stop"
+                return .stop
             }
             state = .holding(since: time, confirmed: false)
-            return "start"
+            return .start
         }
     }
 
     /// `clean`: false when another key, click or modifier came while it was held.
-    mutating func released(at time: TimeInterval, clean: Bool) -> String? {
+    mutating func released(at time: TimeInterval, clean: Bool) -> DictationCommand? {
         switch state {
         case let .holding(since, confirmed):
             if !clean {
                 state = .idle
                 // Queued behind the start, so it also ends a recording whose
                 // microphone was still opening.
-                return "cancel"
+                return .cancel
             }
             if mode == .hybrid && time - since < Self.holdThreshold {
                 state = .latched(confirmed: confirmed)
                 return nil
             }
             state = .idle
-            return "stop"
+            return .stop
         case let .closing(confirmed):
             if clean {
                 state = .idle
-                return "stop"
+                return .stop
             }
             state = .latched(confirmed: confirmed)
             return nil
@@ -891,7 +800,7 @@ struct DictationPress {
         }
     }
 
-    /// "recording 1": the recording the current press started is live.
+    /// The recording the current press started is live.
     mutating func recordingStarted() {
         switch state {
         case let .holding(since, _): state = .holding(since: since, confirmed: true)
@@ -901,7 +810,7 @@ struct DictationPress {
         }
     }
 
-    /// "recording 0": Return, Esc or the pill ended it; a latch no longer applies.
+    /// Return, Esc or a stop ended the recording; a latch no longer applies.
     mutating func recordingEnded() {
         switch state {
         case .latched(confirmed: true), .closing(confirmed: true): state = .idle
@@ -911,7 +820,7 @@ struct DictationPress {
         }
     }
 
-    /// "idle": a start came to nothing (the microphone failed to open).
+    /// A start came to nothing (the microphone failed to open).
     mutating func startFailed() {
         switch state {
         case .holding(_, confirmed: false), .latched(confirmed: false), .closing(confirmed: false): state = .idle
@@ -921,11 +830,11 @@ struct DictationPress {
 
     /// The press is cut off from its release (the shortcut changes, a recorder
     /// opens): what ends it now. A latched recording keeps running.
-    mutating func settle() -> String? {
+    mutating func settle() -> DictationCommand? {
         switch state {
         case .holding, .closing:
             state = .idle
-            return "stop"
+            return .stop
         case let .latched(confirmed):
             state = .latched(confirmed: confirmed)
             return nil
@@ -938,17 +847,17 @@ struct DictationPress {
 
 // MARK: - Controller
 
-/// Owns the shortcuts and turns them into service commands.
+/// Owns the shortcuts and turns them into dictation commands.
 @MainActor
 final class ShortcutController {
     private enum HotkeyID: UInt32 {
         case discard = 1, finish, dictate = 10
 
-        var command: String {
+        var command: DictationCommand {
             switch self {
-            case .discard: "discard"
-            case .finish: "finish"
-            case .dictate: "toggle"
+            case .discard: .discard
+            case .finish: .finish
+            case .dictate: .toggle
             }
         }
     }
@@ -964,10 +873,9 @@ final class ShortcutController {
             MainActor.assumeIsolated { self?.handle(event) }
         }
     }
-    private var channel: ServiceChannel?
+    /// Runs each command; DictationService.handle in the app.
+    var perform: ((DictationCommand) -> Void)?
     private var serviceReady = false
-    /// Runs when the service says "ready"; the app sends it every setting then.
-    var onServiceReady: (() -> Void)?
     private var recording = false
     // A shortcut recorder is open: its keys must reach it, not start dictation.
     private var paused = false
@@ -989,28 +897,12 @@ final class ShortcutController {
         registerDictate()
     }
 
-    /// A channel for a service about to start, or nil if the app cannot watch
-    /// the keyboard; the service then runs its own listener.
-    func connectService() -> ServiceChannel? {
-        disconnectService()
-        guard tap.start() else { return nil }
-        var opened: ServiceChannel?
-        opened = ServiceChannel(
-            onLine: { [weak self] line in self?.serviceSaid(line) },
-            onClose: { [weak self] in
-                guard let self, self.channel === opened else { return }
-                self.channel = nil
-                self.serviceReady = false
-                self.setRecording(false)
-                self.registerDictate()
-            }
-        )
-        channel = opened
-        return opened
-    }
-
-    func disconnectService() {
-        channel?.close()
+    /// Starts watching the keyboard; false without Input Monitoring.
+    @discardableResult
+    func startWatching() -> Bool {
+        let started = tap.start()
+        if !started { shortcutLog.error("The keyboard tap is unavailable; tap gestures and chords will not work") }
+        return started
     }
 
     /// Follows edits of the shortcut in the config file.
@@ -1044,36 +936,38 @@ final class ShortcutController {
         }
     }
 
-    private func serviceSaid(_ line: String) {
-        switch line {
-        case "ready":
+    /// What dictation reports; delivered on the main thread.
+    func dictation(_ event: DictationEvent) {
+        switch event {
+        case .ready:
             serviceReady = true
             registerDictate()
-            onServiceReady?()
-        case "recording 1":
+        case .stopped:
+            serviceReady = false
+            setRecording(false)
+            registerDictate()
+        case .recording(true):
             press.recordingStarted()
             setRecording(true)
-        case "recording 0":
+        case .recording(false):
             press.recordingEnded()
             setRecording(false)
-        case "idle":
+        case .idle:
             press.startFailed()
-        default: break  // newer service, older app: ignore
         }
     }
 
-    private func send(_ command: String) {
-        // Before "ready" the service is still loading; a buffered toggle would start
-        // a recording long after the gesture.
-        guard serviceReady, !paused else { return }
-        channel?.send(command)
+    /// The dictation shortcut went down or up, as Carbon or the tap would report it
+    /// (the smoke test drives the controller through this).
+    func dictationShortcut(pressed: Bool, clean: Bool = true) {
+        if pressed { dictatePressed() } else { dictateReleased(clean: clean) }
     }
 
-    /// A line for the service that is not a gesture (a setting): sent even while a
-    /// recorder is open, dropped before "ready" like any other.
-    func sendToService(_ command: String) {
-        guard serviceReady else { return }
-        channel?.send(command)
+    private func send(_ command: DictationCommand) {
+        // Before ready the model is still loading; a buffered toggle would start a
+        // recording long after the gesture.
+        guard serviceReady, !paused else { return }
+        perform?(command)
     }
 
     private func setPaused(_ value: Bool) {
@@ -1158,7 +1052,7 @@ final class ShortcutController {
         guard !paused else { return }
         switch event {
         case .gesture:
-            send("toggle")
+            send(.toggle)
         case .chord(.pressed):
             if mode != .toggle { dictatePressed() }
         case let .chord(.released(clean)):
@@ -1170,8 +1064,8 @@ final class ShortcutController {
         case let .key(keyCode, rawFlags, down):
             let modifiers = KeyModifiers(cgFlags: CGEventFlags(rawValue: rawFlags))
             if down && keyCode == ShortcutKey.escape && modifiers == .option {
-                // Option+Esc stops the service, as it always has; observed, not swallowed.
-                send("quit")
+                // Option+Esc stops dictation, as it always has; observed, not swallowed.
+                send(.quit)
                 return
             }
             if !down {
@@ -1195,9 +1089,9 @@ final class ShortcutController {
             // with the service's own listener, but reach the app as well.
             guard recording, !modifiers.isEmpty, combo != dictate.combo else { return }
             if keyCode == discard.keyCode {
-                send("discard")
+                send(.discard)
             } else if keyCode == insert.keyCode {
-                send("finish")
+                send(.finish)
             }
         }
     }

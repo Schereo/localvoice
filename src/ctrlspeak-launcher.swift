@@ -23,18 +23,16 @@ import ServiceManagement
 // inherits it as the responsible process.
 //
 // Modes:
-//   (default)        the app: menu bar, Settings, Models, and the dictation
-//                    service as a child process
+//   (default)        the app: menu bar, Settings, Models, and dictation
+//                    (DictationService, in this process)
 //   --setup          the permission window on its own: it requests all three
 //                    permissions so macOS pre-lists the app in the privacy
 //                    panes; the user only confirms, never hunts for a path
 //
-// It deliberately spawns the wrapper as a child rather than exec'ing it:
-// exec would replace this image, and the responsible process would become the
-// shell again. For the same reason it holds no configuration of its own —
-// paths are read from Resources/launch.conf so the binary stays byte-identical
-// across machines and keeps its code signature, and with it its permissions,
-// stable between installs.
+// Its helpers (the engine, the microphone) are its children and inherit it as the
+// responsible process. It holds no configuration of its own: their paths are read
+// from Resources/launch.conf, so the binary stays byte-identical across machines and
+// keeps its code signature, and with it its permissions, stable between installs.
 
 func fail(_ message: String, code: Int32) -> Never {
     FileHandle.standardError.write(Data("LocalVoice: \(message)\n".utf8))
@@ -55,7 +53,7 @@ func loadConfig() -> [String: String] {
         config[String(entry[..<separator])] = String(entry[entry.index(after: separator)...])
     }
     if let resources = Bundle.main.resourceURL {
-        for key in ["command", "overlay", "vad", "engine"] {
+        for key in ["vad", "engine", "mic"] {
             if let path = config[key], !path.hasPrefix("/") {
                 config[key] = resources.appendingPathComponent(path).standardizedFileURL.path
             }
@@ -1664,9 +1662,9 @@ private func runManagedSetup() -> Never {
 
 // Every user setting lives in the app's user defaults (com.localvoice.app), as a
 // string under its key: "dictate", "vocabulary", "language.<model>" and so on
-// (docs/configuration.md lists them). The app hands the service the ones it
-// needs when it starts it and sends each change over the command channel, so
-// the service never reads a file of its own.
+// (docs/configuration.md lists them). Dictation reads them where it uses them
+// (DictationSettings); a change to the microphone, standby or idle unload is applied
+// to the running dictation at once.
 
 /// Where settings are kept. The Settings preview points it at a scratch suite so
 /// it never touches the user's own.
@@ -1689,12 +1687,10 @@ func writeSetting(_ key: String, _ value: String) -> Bool {
     writeSettings([(key, value)])
 }
 
-/// Stores several keys at once and tells the running service. An empty value
-/// removes the key, so the default applies again.
+/// Stores several keys at once and tells the app. An empty value removes the key,
+/// so the default applies again.
 @discardableResult
 func writeSettings(_ values: [(String, String)]) -> Bool {
-    // A newline would end the line that carries the value to the service.
-    guard values.allSatisfy({ $0.1.rangeOfCharacter(from: .newlines) == nil }) else { return false }
     for (key, value) in values {
         let trimmed = value.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { settingsStore.removeObject(forKey: key) } else { settingsStore.set(trimmed, forKey: key) }
@@ -1703,35 +1699,8 @@ func writeSettings(_ values: [(String, String)]) -> Bool {
     return true
 }
 
-/// The settings the service reads. Everything else (the menu bar icon, the
-/// appearance, the dictation mode) is the app's alone.
-private let serviceSettingKeys: Set = ["language", "mic-standby", "microphone", "pause-media", "vocabulary",
-                                       "live-preview", "sounds", "idle-unload", "hotkey", "dictate"]
-
-func isServiceSetting(_ key: String) -> Bool {
-    serviceSettingKeys.contains(key) || key.hasPrefix("language.")
-}
-
-/// Every setting the service reads, unset ones as "" (the service's default).
-func serviceSettings() -> [String: String] {
-    var values = Dictionary(uniqueKeysWithValues: serviceSettingKeys.map { ($0, "") })
-    for key in settingsStore.dictionaryRepresentation().keys where isServiceSetting(key) {
-        values[key] = readSetting(key) ?? ""
-    }
-    return values
-}
-
-/// The service's settings as a JSON object for LOCALVOICE_SETTINGS.
-func serviceSettingsJSON() -> String {
-    let values = serviceSettings().filter { !$0.value.isEmpty }
-    let data = (try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])) ?? Data("{}".utf8)
-    return String(decoding: data, as: UTF8.self)
-}
-
-/// The command that carries one setting to the running service.
-func setCommand(_ key: String, _ value: String) -> String {
-    value.isEmpty ? "set \(key)" : "set \(key) \(value)"
-}
+/// The settings the running dictation applies at once; the rest it reads per recording.
+let liveDictationSettings: Set = ["microphone", "mic-standby", "idle-unload"]
 
 /// Light, dark or the system's appearance for every window of the app, the
 /// recording pill included (it runs in this process).
@@ -1767,69 +1736,7 @@ func applyAppearance() {
 // MARK: - Menu bar
 
 /// The names of every device CoreAudio will record from, in system order.
-/// These are the same names PortAudio shows the Python service, so writing
-/// one into the config selects the same physical microphone on both sides.
-func audioInputDeviceNames() -> [String] {
-    var listAddress = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDevices,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-
-    var listSize: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(
-        AudioObjectID(kAudioObjectSystemObject), &listAddress, 0, nil, &listSize
-    ) == noErr, listSize > 0 else { return [] }
-
-    var deviceIDs = [AudioDeviceID](
-        repeating: 0, count: Int(listSize) / MemoryLayout<AudioDeviceID>.size
-    )
-    guard AudioObjectGetPropertyData(
-        AudioObjectID(kAudioObjectSystemObject), &listAddress, 0, nil, &listSize, &deviceIDs
-    ) == noErr else { return [] }
-
-    var names: [String] = []
-    for deviceID in deviceIDs {
-        var configAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioObjectPropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var configSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &configAddress, 0, nil, &configSize) == noErr,
-              configSize > 0 else { continue }
-
-        let bufferList = UnsafeMutableRawPointer.allocate(
-            byteCount: Int(configSize), alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { bufferList.deallocate() }
-        guard AudioObjectGetPropertyData(
-            deviceID, &configAddress, 0, nil, &configSize,
-            bufferList.assumingMemoryBound(to: AudioBufferList.self)
-        ) == noErr else { continue }
-
-        let buffers = UnsafeMutableAudioBufferListPointer(
-            bufferList.assumingMemoryBound(to: AudioBufferList.self)
-        )
-        let inputChannels = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
-        guard inputChannels > 0 else { continue }
-
-        var nameAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var unmanagedName: Unmanaged<CFString>?
-        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        let status = withUnsafeMutablePointer(to: &unmanagedName) { pointer in
-            AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, pointer)
-        }
-        if status == noErr, let name = unmanagedName?.takeRetainedValue() {
-            names.append(name as String)
-        }
-    }
-    return names
-}
+func audioInputDeviceNames() -> [String] { InputDevices.names() }
 
 // MARK: - Ready screen
 
@@ -3746,168 +3653,41 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func toggleLogin() { toggleLaunchAtLogin() }
 }
 
-// MARK: - Embedded overlay server
+/// Runs `body` on the main thread, after what was queued there before.
+func onMainThread(_ body: @escaping @MainActor @Sendable () -> Void) {
+    DispatchQueue.main.async { MainActor.assumeIsolated(body) }
+}
 
-#if OVERLAY_EMBEDDED
-/// Hosts the recording HUD inside LocalVoice.app over a private Unix domain
-/// socket so the Python service never needs a second AppKit helper process
-/// (~35-42 MB RSS saved permanently, 0 ms process spawn).
-@MainActor
-private final class EmbeddedOverlayServer {
-    let socketPath: String
-    private var listenFD: Int32 = -1
-    private var acceptSource: DispatchSourceRead?
-    private var clientFD: Int32 = -1
-    private var clientSource: DispatchSourceRead?
-    private var clientBuffer = Data()
-    private var overlay: OverlayController?
+// MARK: - The recording pill
 
-    init?(directory: URL) {
-        let preferred = directory.appendingPathComponent("o.sock").path
-        let path = preferred.utf8.count < 100
-            ? preferred
-            : "/tmp/localvoice-overlay-\(getpid()).sock"
-        self.socketPath = path
+/// The recording pill for DictationService: one embedded OverlayController, driven by
+/// its line protocol on the main thread, in the order the commands were sent.
+final class AppOverlay: OverlaySink, @unchecked Sendable {
+    @MainActor private var controller: OverlayController?
 
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return nil }
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
-        unlink(path)
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(path.utf8)
-        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        guard bytes.count < maxLen else {
-            close(fd)
-            return nil
+    func send(_ command: String) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.pill().handleCommand(command) }
         }
-        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-            ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { dest in
-                for (index, byte) in bytes.enumerated() {
-                    dest[index] = byte
-                }
-                dest[bytes.count] = 0
-            }
-        }
-        let bound = withUnsafePointer(to: &addr) { ptr -> Int32 in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bound == 0 else {
-            close(fd)
-            return nil
-        }
-        chmod(path, mode_t(0o600))
-        guard Darwin.listen(fd, 4) == 0 else {
-            close(fd)
-            unlink(path)
-            return nil
-        }
-
-        self.listenFD = fd
-        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.acceptClient() }
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        self.acceptSource = source
     }
 
-    private func acceptClient() {
-        guard listenFD >= 0 else { return }
-        let accepted = Darwin.accept(listenFD, nil, nil)
-        guard accepted >= 0 else { return }
-        _ = fcntl(accepted, F_SETFD, FD_CLOEXEC)
-        _ = fcntl(accepted, F_SETFL, O_NONBLOCK)
-        var noSigPipe: Int32 = 1
-        _ = setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-
-        closeClient(hideOverlay: false)
-        clientFD = accepted
-        clientBuffer.removeAll(keepingCapacity: true)
-
-        let source = DispatchSource.makeReadSource(fileDescriptor: accepted, queue: .main)
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.readFromClient() }
+    func showStatus(_ mode: String, detail: String?) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { OverlayController.showStatus(mode, detail: detail) }
         }
-        source.setCancelHandler {
-            close(accepted)
-        }
-        source.resume()
-        clientSource = source
     }
 
-    private func ensureOverlay() -> OverlayController {
-        if let overlay { return overlay }
+    @MainActor
+    private func pill() -> OverlayController {
+        if let controller { return controller }
         let created = OverlayController(embedded: true)
-        overlay = created
+        controller = created
         return created
     }
 
-    private func readFromClient() {
-        guard clientFD >= 0 else { return }
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let count = Darwin.read(clientFD, &chunk, chunk.count)
-            if count > 0 {
-                clientBuffer.append(contentsOf: chunk[0..<count])
-            } else if count == 0 {
-                closeClient(hideOverlay: true)
-                return
-            } else {
-                if errno == EAGAIN || errno == EWOULDBLOCK { break }
-                if errno == EINTR { continue }
-                closeClient(hideOverlay: true)
-                return
-            }
-        }
-        while let newline = clientBuffer.firstIndex(of: 0x0A) {
-            let lineData = clientBuffer[..<newline]
-            clientBuffer.removeSubrange(...newline)
-            guard let line = String(data: lineData, encoding: .utf8) else { continue }
-            ensureOverlay().handleCommand(line)
-        }
-    }
-
-    private func closeClient(hideOverlay: Bool) {
-        if let source = clientSource {
-            clientSource = nil
-            clientFD = -1
-            source.cancel()
-        } else if clientFD >= 0 {
-            close(clientFD)
-            clientFD = -1
-        }
-        clientBuffer.removeAll(keepingCapacity: false)
-        if hideOverlay {
-            overlay?.hideNow()
-        }
-    }
-
-    func hide() {
-        overlay?.hideNow()
-    }
-
-    func stop() {
-        closeClient(hideOverlay: true)
-        if let source = acceptSource {
-            acceptSource = nil
-            listenFD = -1
-            source.cancel()
-        } else if listenFD >= 0 {
-            close(listenFD)
-            listenFD = -1
-        }
-        unlink(socketPath)
-    }
+    @MainActor
+    func hide() { controller?.hideNow() }
 }
-#endif
 
 // MARK: - Managed service
 
@@ -3923,7 +3703,6 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private static let defaultModel = "whisper-turbo"
     private let config: [String: String]
     private let arguments: [String]
-    private let scratch: URL
     private let selection: URL
     private let instanceLock: Int32
     private let menuBar = MenuBarController()
@@ -3936,13 +3715,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private var updater: AppUpdater?
     private var settingsWindow: NSWindow?
     private var settingsObserver: NSObjectProtocol?
-    private var child: Process?
+    // Dictation for the model being loaded or running, and that model.
+    private var service: DictationService?
     private var childModel: String?
     private var runningModel: String?
-    private var readyWatcher: DispatchSourceFileSystemObject?
-    private var readyTimer: Timer?
     private var readyTimeout: DispatchWorkItem?
-    private var gate: Int32 = -1
+    // Held by a recording until its text is inserted, and by a model switch.
+    private let gate = SessionGate()
+    private var holdsGate = false
+    private let overlay = AppOverlay()
     private var pending: Switch?
     private var nextModel: String?
     private var stopping = false
@@ -3955,17 +3736,11 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private static let readyShownKey = "onboarding.readyShown"
     private var waitingForPermissions = false
     private var mayRetry = true
-    // When the running child became ready, to re-arm crash recovery.
+    // When the running dictation became ready, to re-arm recovery from a wedge.
     private var readySince: TimeInterval?
-    // Write end of the child's stdin. The child exits on EOF, so it cannot
-    // outlive the app even if the app crashes or is force-quit. Only used when
-    // the shortcuts' event tap is unavailable; the command channel otherwise
-    // plays the same part.
-    private var lifeline: FileHandle?
-#if OVERLAY_EMBEDDED
-    private var overlayServer: EmbeddedOverlayServer?
-#endif
-    // Global shortcuts; they talk to the running child over its stdin.
+    // ⌥Esc stopped dictation: no error, just "Dictation is off" until Restart.
+    private var stoppedByUser = false
+    // Global shortcuts; they hand their commands to `service`.
     private let shortcuts = ShortcutController()
 
     init(config: [String: String], arguments: [String]) throws {
@@ -3991,13 +3766,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             throw POSIXError(.EWOULDBLOCK)
         }
         instanceLock = descriptor
-        scratch = files.temporaryDirectory.appendingPathComponent("localvoice-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        } catch {
-            close(descriptor)
-            throw error
-        }
+        // Dictation's log (never transcripts), where the service kept its own.
+        DictationLog.shared = DictationLog(file: data.appendingPathComponent("service.log"))
         super.init()
     }
 
@@ -4035,16 +3805,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         applyMenuVisibility()
         applyAppearance()
         observeSettings()
-        // A setting changed while the service loaded reached neither its start
-        // environment nor, before "ready", its command channel.
-        shortcuts.onServiceReady = { [weak self] in
-            for (key, value) in serviceSettings().sorted(by: { $0.key < $1.key }) {
-                self?.shortcuts.sendToService(setCommand(key, value))
-            }
-        }
-#if OVERLAY_EMBEDDED
-        overlayServer = EmbeddedOverlayServer(directory: scratch)
-#endif
+        shortcuts.perform = { [weak self] command in self?.service?.handle(command) }
+        shortcuts.startWatching()
         if permissionsGranted {
             startUpdater()
             start(savedModel ?? Self.defaultModel)
@@ -4060,8 +3822,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
     }
 
-    // System Settings' Quit & Reopen terminates through AppKit; stop the child first so
-    // the relaunched copy doesn't run beside an orphaned service.
+    // System Settings' Quit & Reopen terminates through AppKit; stop dictation first so
+    // the relaunched copy doesn't run beside an orphaned engine helper.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         quit()
         return .terminateLater
@@ -4092,11 +3854,16 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     }
 
     private var permissionsGranted: Bool {
-        microphoneState() == .granted && accessibilityState() == .granted && inputMonitoringState() == .granted
+#if LOCALVOICE_DEV_BUILD
+        // The file test needs neither the microphone nor the keyboard.
+        if DevPipelineTest.wav != nil { return true }
+#endif
+        return microphoneState() == .granted && accessibilityState() == .granted && inputMonitoringState() == .granted
     }
 
-    /// Settings written in this app apply at once. A `defaults write` from outside
-    /// applies at the next launch.
+    /// Settings written in this app apply at once (dictation reads most of them per
+    /// recording anyway). A `defaults write` of the microphone, standby or idle unload
+    /// from outside applies at the next launch.
     private func observeSettings() {
         settingsObserver = NotificationCenter.default.addObserver(
             forName: .localVoiceSettingsChanged, object: nil, queue: .main
@@ -4105,9 +3872,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 if keys.contains("menubar") { self?.applyMenuVisibility() }
                 if keys.contains(AppAppearance.key) { applyAppearance() }
-                for key in keys where isServiceSetting(key) {
-                    self?.shortcuts.sendToService(setCommand(key, readSetting(key) ?? ""))
-                }
+                if keys.contains(where: liveDictationSettings.contains) { self?.service?.settingsChanged() }
             }
         }
     }
@@ -4226,30 +3991,23 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         waitingForPermissions = false
         setupCompletedThisRun = true
         startUpdater()
-        if child == nil, let savedModel {
+        if service == nil, let savedModel {
             start(savedModel)
         }
     }
 
-    // The dictation service takes the same exclusive lock before starting a
-    // session and holds it through insertion or cancellation.
+    // A recording holds the gate until its text is inserted; a model switch waits for
+    // that, and a recording during a switch is refused.
     private func takeGate() -> Bool {
-        guard gate == -1 else { return false }
-        let path = scratch.appendingPathComponent("session.lock").path
-        let descriptor = open(path, O_CREAT | O_RDWR | O_CLOEXEC, mode_t(0o600))
-        guard descriptor >= 0 else { return false }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            close(descriptor)
-            return false
-        }
-        gate = descriptor
+        guard !holdsGate, gate.tryAcquire() else { return false }
+        holdsGate = true
         return true
     }
 
     private func releaseGate() {
-        if gate >= 0 {
-            close(gate)
-            gate = -1
+        if holdsGate {
+            holdsGate = false
+            gate.release()
         }
     }
 
@@ -4275,26 +4033,27 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     }
 
     private func replace(with id: String) {
-        if let child {
+        stoppedByUser = false
+        if service != nil {
             nextModel = id
-            terminate(child)
+            stopService()
         } else {
             start(id)
         }
     }
 
-    private func terminate(_ process: Process) {
-        if process.isRunning {
-            process.terminate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak process] in
-                // While quitting, the child may already be detached from
-                // `self.child`; it still has to go before the app exits.
-                guard let self, let process, process.isRunning,
-                      self.stopping || self.child === process else { return }
-                // Process starts the child in its own group; take the mic
-                // worker and overlay helpers down with it.
-                let pid = process.processIdentifier
-                if kill(-pid, SIGKILL) != 0 { kill(pid, SIGKILL) }
+    /// Ends the current dictation (off the main thread: it waits for the helpers to
+    /// go), then continues in `ended`.
+    private func stopService(wedged: Bool = false) {
+        guard let current = service, let model = childModel else { return }
+        current.onReady = nil
+        current.onFailed = nil
+        current.onWedged = nil
+        shortcuts.dictation(.stopped)
+        DispatchQueue.global(qos: .userInitiated).async {
+            current.stop()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self.ended(current, model: model, wedged: wedged) }
             }
         }
     }
@@ -4307,8 +4066,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             return
         }
         library?.setLoadingModel(model)
-        // The app verifies the model and finds its engine helper; the service gets both
-        // and never reads the model store itself.
+        // The app verifies the model and finds its engine helper before anything loads.
         let token = UUID()
         resolving = token
         let store = modelStore
@@ -4321,7 +4079,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                 case let .success((directory, engine)):
                     self.launch(model, directory: directory, engine: engine)
                 case let .failure(error):
-                    FileHandle.standardError.write(Data("LocalVoice: cannot start \(model): \(error.localizedDescription)\n".utf8))
+                    dictationLog.error("Cannot start \(model): \(error.localizedDescription)")
                     self.failedStart(model)
                 }
             }
@@ -4330,119 +4088,110 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
 
     private func launch(_ model: String, directory: URL, engine: URL) {
         guard !stopping else { return }
-        let ready = scratch.appendingPathComponent("ready")
-        try? FileManager.default.removeItem(at: ready)
-        guard let command = config["command"] else {
+        let settings = DictationSettings(read: readSetting)
+        guard let backend = SpeechBackends.make(model: model, directory: directory, helper: engine,
+                                                language: { settings.language(for: model) },
+                                                vocabulary: { settings.vocabulary }),
+              let mic = config["mic"] else {
             failedStart(model)
             return
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: command)
-        process.arguments = arguments
-        var environment = ProcessInfo.processInfo.environment
-        // Relative runtime paths are resolved by the bundle, not the user's shell.
-        environment["PATH"] = config["path"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
-        environment["CTRLSPEAK_OVERLAY_PATH"] = config["overlay"]
-#if OVERLAY_EMBEDDED
-        if let overlaySocket = overlayServer?.socketPath {
-            environment["LOCALVOICE_OVERLAY_SOCKET"] = overlaySocket
+        // Without the pinned weights the level fallback detects speech, as before.
+        let vad = config["vad"].flatMap { path -> SileroVAD? in
+            do { return try SileroVAD.load(contentsOf: URL(fileURLWithPath: path)) } catch {
+                dictationLog.warning("Could not load the Silero VAD (\(error)).")
+                return nil
+            }
+        }
+        dictationLog.info("Verified managed model \(model); starting dictation.")
+        var input: AudioInput = MicCapture(helper: URL(fileURLWithPath: mic))
+        var insertion: InsertionSystem = SystemInsertion()
+#if LOCALVOICE_DEV_BUILD
+        let testInput: WavInput? = DevPipelineTest.wav.flatMap { wav in
+            do { return WavInput(samples: try DevPipelineTest.samples(wav)) } catch {
+                dictationLog.error("The test file could not be read (\(error)).")
+                return nil
+            }
+        }
+        if let file = testInput {
+            input = file
+            insertion = FileInsertion(url: DevPipelineTest.result)
         }
 #endif
-        environment["LOCALVOICE_VAD_PATH"] = config["vad"]
-        environment["LOCALVOICE_ENGINE"] = engine.path
-        environment["LOCALVOICE_MODEL_ID"] = model
-        environment["LOCALVOICE_MODEL_DIR"] = directory.path
-        environment["LOCALVOICE_PERMISSIONS_PREFLIGHT"] = "1"
-        environment["LOCALVOICE_READY_FILE"] = ready.path
-        environment["LOCALVOICE_STATE_DIR"] = selection.deletingLastPathComponent().path
-        environment["LOCALVOICE_SESSION_LOCK"] = scratch.appendingPathComponent("session.lock").path
-        environment["LOCALVOICE_LIFELINE"] = "stdin"
-        environment["LOCALVOICE_SETTINGS"] = serviceSettingsJSON()
-        let channel = shortcuts.connectService()
-        let pipe = channel == nil ? Pipe() : nil
-        if let channel {
-            environment["LOCALVOICE_HOTKEYS"] = "app"
-            process.standardInput = channel.childEnd
-        } else {
-            process.standardInput = pipe?.fileHandleForReading
-        }
-        process.environment = environment
-        process.terminationHandler = { [weak self] finished in
-            DispatchQueue.main.async { [weak self] in
-                self?.ended(finished, model: model)
+        let dictation = DictationService(environment: DictationEnvironment(
+            model: model, backend: backend, input: input, vad: vad,
+            overlay: overlay, sounds: SystemSounds(directory: Bundle.main.resourceURL), media: AppleScriptMedia(),
+            insertion: insertion, settings: settings, gate: gate))
+        let shortcuts = self.shortcuts
+        let onMain = onMainThread
+        // The app delegate lives as long as the app; only the current dictation counts.
+        let token = ObjectIdentifier(dictation)
+        dictation.onRecordingChanged = { value in onMain { shortcuts.dictation(.recording(value)) } }
+#if LOCALVOICE_DEV_BUILD
+        // The file test must not take Return and Esc from the apps in front.
+        if testInput != nil { dictation.onRecordingChanged = nil }
+#endif
+        dictation.onIdle = { onMain { shortcuts.dictation(.idle) } }
+        dictation.onReady = { [self] in
+            onMain {
+                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                shortcuts.dictation(.ready)
+                self.becameReady(model)
+#if LOCALVOICE_DEV_BUILD
+                if let testInput, let current = self.service {
+                    DevPipelineTest.run(current, input: testInput) {
+                        if DevPipelineTest.quitsAfterwards { onMainThread { [self] in self.quit() } }
+                    }
+                }
+#endif
             }
         }
-        do {
-            try process.run()
-        } catch {
-            shortcuts.disconnectService()
-            failedStart(model)
-            return
+        dictation.onFailed = { [self] in
+            onMain {
+                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                self.stopService()
+            }
         }
-        channel?.childStarted()
-        try? pipe?.fileHandleForReading.close()
-        try? lifeline?.close()
-        lifeline = pipe?.fileHandleForWriting
-        child = process
+        dictation.onWedged = { [self] in
+            onMain {
+                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                self.stopService(wedged: true)
+            }
+        }
+        dictation.onQuit = { [self] in
+            onMain {
+                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                // ⌥Esc stops dictation, as it stopped the service; Restart brings it back.
+                self.stoppedByUser = true
+                self.stopService()
+            }
+        }
+        service = dictation
         childModel = model
         permissionChecklist?.serviceDidChange()
-        // Uptime does not advance while the Mac sleeps, so closing the lid
-        // during a model load does not count against the deadline.
-        let deadline = ProcessInfo.processInfo.systemUptime + 150
-        let checkReady: @MainActor () -> Void = { [weak self, weak process] in
-            guard let self, let process, self.child === process,
-                  self.nextModel == nil, !self.stopping else { return }
-            if process.isRunning,
-               (try? String(contentsOf: ready, encoding: .utf8)) == "\(process.processIdentifier)\n" {
-                self.becameReady(model)
-            } else if ProcessInfo.processInfo.systemUptime > deadline {
-                self.stopReadyWatch()
-                self.terminate(process)
+        dictation.start()
+        // A model that has not loaded after 150 s will not.
+        let timeout = DispatchWorkItem { [self] in
+            MainActor.assumeIsolated {
+                guard self.service.map(ObjectIdentifier.init) == token, self.runningModel == nil else { return }
+                dictationLog.error("\(model) did not become ready in time.")
+                self.stopService()
             }
         }
-        stopReadyWatch()
-        let dirFD = open(scratch.path, O_EVTONLY)
-        if dirFD >= 0 {
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: dirFD,
-                eventMask: [.write, .rename, .extend],
-                queue: .main
-            )
-            source.setEventHandler {
-                MainActor.assumeIsolated { checkReady() }
-            }
-            source.setCancelHandler { close(dirFD) }
-            source.resume()
-            readyWatcher = source
-            // Re-check periodically only for the uptime deadline (sleep-aware).
-            readyTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
-                MainActor.assumeIsolated { checkReady() }
-            }
-            checkReady()
-        } else {
-            readyTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
-                MainActor.assumeIsolated { checkReady() }
-            }
-        }
-    }
-
-    private func stopReadyWatch() {
-        readyWatcher?.cancel()
-        readyWatcher = nil
-        readyTimer?.invalidate()
-        readyTimer = nil
         readyTimeout?.cancel()
-        readyTimeout = nil
+        readyTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 150, execute: timeout)
     }
 
     private func becameReady(_ model: String) {
-        stopReadyWatch()
+        readyTimeout?.cancel()
+        readyTimeout = nil
         if let operation = pending, !operation.recovering {
             do {
                 try FileManager.default.createDirectory(at: selection.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data(model.utf8).write(to: selection, options: .atomic)
             } catch {
-                if let child { terminate(child) }
+                stopService()
                 return
             }
         }
@@ -4481,30 +4230,31 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         ready.present()
     }
 
-    private func ended(_ process: Process, model: String) {
-        guard child === process else { return }
+    /// Dictation for `model` has stopped: a switch continues, a wedge gets one fresh
+    /// start, ⌥Esc leaves dictation off, anything else is a failed start.
+    private func ended(_ stopped: DictationService, model: String, wedged: Bool) {
+        guard service === stopped else { return }
         let wasReady = runningModel == model
-        // A child that ran for a while before crashing earns a fresh retry;
-        // only back-to-back crashes give up.
+        // Dictation that ran for a while before wedging earns a fresh retry; only
+        // back-to-back wedges give up.
         if let readySince, ProcessInfo.processInfo.systemUptime - readySince > 300 { mayRetry = true }
         readySince = nil
-        child = nil
+        service = nil
         childModel = nil
-        stopReadyWatch()
+        readyTimeout?.cancel()
+        readyTimeout = nil
         runningModel = nil
-        try? lifeline?.close()
-        lifeline = nil
-#if OVERLAY_EMBEDDED
-        overlayServer?.hide()
-#endif
-        shortcuts.disconnectService()
+        overlay.hide()
         library?.setActiveModel(nil)
         if stopping {
             exitCleanly()
         } else if let replacement = nextModel {
             nextModel = nil
             start(replacement)
-        } else if wasReady, process.terminationStatus != 0, mayRetry {
+        } else if stoppedByUser {
+            library?.setLoadingModel(nil)
+            releaseGate()
+        } else if wasReady, wedged, mayRetry {
             mayRetry = false
             start(model)
         } else {
@@ -4537,20 +4287,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         settingsObserver.map(NotificationCenter.default.removeObserver)
         settingsObserver = nil
         library?.stop()
-        if let child {
-            terminate(child)
+        if service != nil {
+            stopService()
         } else {
             exitCleanly()
         }
     }
 
     private func exitCleanly() -> Never {
-#if OVERLAY_EMBEDDED
-        overlayServer?.stop()
-        overlayServer = nil
-#endif
         releaseGate()
-        try? FileManager.default.removeItem(at: scratch)
         close(instanceLock)
         exit(0)
     }

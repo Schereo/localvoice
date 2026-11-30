@@ -9,29 +9,16 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 
 ROOT = Path(__file__).resolve().parent.parent
-UPSTREAM_VERSION = "1.8.0"
-UPSTREAM_URL = "https://github.com/patelnav/ctrlspeak/archive/refs/tags/v1.8.0.tar.gz"
-# From the upstream Homebrew formula, not from the mutable installed libexec.
-UPSTREAM_SHA256 = "ca8aa0a33eba212fc1f9ab65fa77d121f8001d110854f984f6151edf059cd884"
-SOURCE_ROOT = f"ctrlspeak-{UPSTREAM_VERSION}"
 SERVICE_ID = "com.localvoice.app"
-SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-LAUNCH_CONFIG = (
-    "command=run-ctrlspeak\n"
-    "overlay=../Helpers/ctrlspeak-overlay\n"
-    "managed_models=1\n"
-    f"path={SYSTEM_PATH}\n"
-)
+# The bundle-relative paths of the helpers and data dictation uses.
+LAUNCH_CONFIG = "engine=../Helpers/localvoice-engine\nmic=../Helpers/ctrlspeak-mic\n"
 VAD_SHA256 = "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720"
 VAD_CONFIG = "vad=silero_vad.jit\n"
-ENGINE_CONFIG = "engine=../Helpers/localvoice-engine\n"
 ENGINE_HELPER = "Contents/Helpers/localvoice-engine"
 # MLX loads its kernels from mlx.metallib beside the executable (Qwen3-ASR).
 MLX_METALLIB = "Contents/Helpers/mlx.metallib"
@@ -41,22 +28,14 @@ ENGINE_NOTICES = ("FluidAudio-LICENSE", "speech-swift-LICENSE", "mlx-swift-LICEN
                   "whisper.cpp-LICENSE")
 MANIFEST = "Contents/Resources/build-manifest.json"
 RESOURCES = "Contents/Resources"
-RUNTIME = f"{RESOURCES}/runtime"
 ENTRYPOINTS = (
     "Contents/MacOS/LocalVoice",
-    "Contents/Helpers/ctrlspeak-overlay",
     "Contents/Helpers/ctrlspeak-mic",
-    f"{RUNTIME}/bin/python3.11",
-    f"{RUNTIME}/bin/ffmpeg",
+    ENGINE_HELPER,
 )
-# Every speech model runs in the engine helper; Python only orchestrates dictation.
-REQUIRED_PACKAGES = {
-    "numpy", "pynput",
-    "pyobjc-core", "pyobjc-framework-applicationservices", "pyobjc-framework-cocoa",
-    "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip",
-}
-# Packages LocalVoice needs at one exact release (none since Whisper left Python).
-PINNED_PACKAGES = {}
+# The start and stop sounds (from ctrlSPEAK 1.8.0, MIT).
+SOUNDS = ("on.wav", "off.wav")
+LEGAL = ("LocalVoice-LICENSE", "LocalVoice-NOTICE.md", "ctrlSPEAK-LICENSE")
 MACH_MAGICS = set(bytes.fromhex(x) for x in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca",
     "cafebabf", "bfbafeca",
@@ -81,6 +60,12 @@ def run(*args, capture=True, env=None):
     ).stdout
 
 
+def app_sources():
+    """The Swift sources of the app executable, from src/app-sources.txt."""
+    lines = (ROOT / "src/app-sources.txt").read_text().splitlines()
+    return [ROOT / "src" / line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+
 def install_app_icon(generator, work, resources):
     iconset = work / "LocalVoice.iconset"
     iconset.mkdir()
@@ -102,119 +87,11 @@ def macos_version(value):
     return tuple(int(n) for n in (value + ".0").split(".")[:3])
 
 
-def extract(archive, destination, allow_links=False):
-    """Never extract special files, absolute paths, or files through links."""
-    destination.mkdir()
-    links = []
-    seen = set()
-    with tarfile.open(archive, "r:*") as tar:
-        for member in tar:
-            archive_path = PurePosixPath(member.name)
-            parts = archive_path.parts
-            if not parts and member.isdir():
-                continue  # `tar -C DIR -cf FILE .`
-            require(parts and not archive_path.is_absolute() and ".." not in parts,
-                    f"Unsafe archive path: {member.name}")
-            relative = Path(*parts)
-            key = str(relative).casefold()
-            require(key not in seen, f"Duplicate archive path: {member.name}")
-            seen.add(key)
-            target = destination / relative
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with tar.extractfile(member) as source, target.open("xb") as out:
-                    shutil.copyfileobj(source, out)
-                target.chmod(0o755 if member.mode & 0o111 else 0o644)
-            elif allow_links and member.issym():
-                require(member.linkname and not PurePosixPath(member.linkname).is_absolute(),
-                        f"Non-relative link: {member.name}")
-                links.append((target, member.linkname))
-            else:
-                raise ValueError(f"Unsupported archive entry: {member.name}")
-    # No directory is created through a link: prepare all link parents before
-    # creating any link. A link occupying another entry's parent then fails.
-    for target, _ in links:
-        target.parent.mkdir(parents=True, exist_ok=True)
-    for target, link in links:
-        target.symlink_to(link)
-    for target, _ in links:
-        check_link(destination, target)
-
-
 def check_link(root, path):
     require(not Path(os.readlink(path)).is_absolute(), f"Absolute link: {path}")
     resolved = path.resolve(strict=True)
     require(resolved.is_relative_to(root) and not path.parent.is_relative_to(resolved),
             f"Escaping or recursive link: {path}")
-
-
-def copy_source(archive, workspace, target, notices, *, require_license=True):
-    destination = workspace / "source"
-    extract(archive, destination)
-    source = destination / SOURCE_ROOT
-    require(source.is_dir() and list(destination.iterdir()) == [source],
-            f"Expected one archive root: {SOURCE_ROOT}")
-    target.mkdir()
-    for item in sorted(source.iterdir()):
-        if item.suffix == ".py" and not item.name.startswith("test_"):
-            shutil.copy2(item, target / item.name)
-    for name in ("models", "ui", "utils"):
-        shutil.copytree(source / name, target / name, ignore=shutil.ignore_patterns(
-            "__pycache__", "*.pyc", ".DS_Store",
-        ))
-    for name in ("on.wav", "off.wav"):
-        shutil.copy2(source / name, target / name)
-    license_files = [p for p in source.iterdir()
-                     if p.is_file() and re.fullmatch(r"LICEN[CS]E(?:\..*)?", p.name, re.I)]
-    if require_license:
-        require(license_files, "Upstream license not found in the pinned source archive.")
-    for item in sorted(license_files):
-        shutil.copy2(item, notices / f"ctrlSPEAK-{item.name}")
-    patches = ROOT / "patches" / SOURCE_ROOT
-    for item in sorted(patches.rglob("*.py")):
-        relative = item.relative_to(patches)
-        require(relative.parent == Path(".") or (target / relative.parent).is_dir(),
-                f"Patch has no corresponding upstream directory: {relative}")
-        shutil.copy2(item, target / relative)
-
-
-def runtime_packages(runtime):
-    site = runtime / "lib/python3.11/site-packages"
-    for name in ("bin", "lib", "lib/python3.11", "lib/python3.11/site-packages", "licenses"):
-        path = runtime / name
-        require(path.is_dir() and not path.is_symlink(), f"Missing runtime directory: {name}")
-    for name in ("encodings/__init__.py", "os.py"):
-        require((site.parent / name).is_file(), f"Missing Python standard library file: {name}")
-    require(not any(runtime.rglob("pyvenv.cfg")), "Supply a private Python distribution, not a venv.")
-    require(not list(site.glob("*.egg-link")), "Editable Python package links are not portable.")
-    require(not list(site.glob("*.pth")), "Supply a flat site-packages without .pth startup hooks.")
-    for name in ("CPython", "FFmpeg"):
-        directory = runtime / "licenses" / name
-        require(directory.is_dir() and any(p.is_file() and p.stat().st_size
-                                           for p in directory.rglob("*")),
-                f"Provide legal material in runtime/licenses/{name}/.")
-    packages = {}
-    for metadata in sorted(site.glob("*.dist-info/METADATA")):
-        with metadata.open("rb") as source:
-            record = BytesParser().parse(source, headersonly=True)
-        name = re.sub(r"[-_.]+", "-", (record["Name"] or "").lower())
-        version = record["Version"]
-        require(re.fullmatch(r"[a-z0-9-]+", name) and version and name not in packages,
-                f"Invalid or duplicate distribution: {metadata.parent.name}")
-        candidates = list(metadata.parent.glob("[Ll][Ii][Cc][Ee][Nn][Ss]*"))
-        candidates += list(metadata.parent.glob("[Cc][Oo][Pp][Yy][Ii][Nn][Gg]*"))
-        candidates += list((metadata.parent / "licenses").rglob("*"))
-        candidates += list((runtime / "licenses" / name).rglob("*"))
-        require(any(p.is_file() and p.stat().st_size for p in candidates),
-                f"Missing license text for {name} (add it under runtime/licenses/{name}/).")
-        packages[name] = version
-    missing = REQUIRED_PACKAGES - packages.keys()
-    require(not missing, f"Missing runtime distributions: {', '.join(sorted(missing))}")
-    for name, version in PINNED_PACKAGES.items():
-        require(packages[name] == version, f"LocalVoice requires {name}=={version}.")
-    return packages
 
 
 def inventory(app):
@@ -253,8 +130,11 @@ def native_info(path):
                 values[pair[0]] = pair[1]
         command = values.get("cmd")
         if command == "LC_BUILD_VERSION":
-            require(values.get("platform", "").lower() in {"1", "macos"},
-                    f"Not a macOS Mach-O image: {path}")
+            platform = values.get("platform", "").lower()
+            # A zippered library (Swift's Span runtime) also carries Mac Catalyst (6).
+            if platform in {"6", "maccatalyst"}:
+                continue
+            require(platform in {"1", "macos"}, f"Not a macOS Mach-O image: {path}")
             versions.append(values["minos"])
         elif command == "LC_VERSION_MIN_MACOSX":
             versions.append(values["version"])
@@ -273,6 +153,8 @@ def system_location(path):
 
 
 def verify_native(app, records, minimum):
+    """Every Mach-O image is ARM64 for at most `minimum`, and every library an
+    executable loads resolves inside the bundle or to the system."""
     images = {}
     arm64 = {}
     for name, record in records.items():
@@ -289,17 +171,20 @@ def verify_native(app, records, minimum):
                 f"{name} needs macOS {target}, above declared macOS {minimum}.")
         images[path] = (loads, rpaths, filetype)
         arm64[name] = target
-        if name in ENTRYPOINTS[:3]:
+        if name in ENTRYPOINTS[:2]:
             require(versions == ["arm64"] and macos_version(target) == macos_version(minimum),
                     f"{name} must target exactly arm64-apple-macosx{minimum}.")
 
-    entrypoints = ENTRYPOINTS + ((ENGINE_HELPER,) if ENGINE_HELPER in records else ())
+    entrypoints = [name for name in ENTRYPOINTS if name in records]
+    require(set(ENTRYPOINTS[:2]) <= set(entrypoints), "Missing the app or microphone executable.")
     resolved_entries = [(app / name).resolve() for name in entrypoints]
     for name, path in zip(entrypoints, resolved_entries):
         require(path in images and images[path][2] == "EXECUTE" and os.access(path, os.X_OK),
                 f"Missing native executable: {name}")
 
     def expand(value, loader, executable):
+        if value in ("@loader_path", "@executable_path"):
+            value += "/."
         if value.startswith("@loader_path/"):
             path = loader.parent / value[len("@loader_path/"):]
         elif value.startswith("@executable_path/"):
@@ -312,19 +197,16 @@ def verify_native(app, records, minimum):
         return str(path)
 
     visited = set()
-    seen_images = set()
 
     def resolve_image(loader, executable, inherited, stack=()):
         if loader in stack:  # cycles in dylib graphs are valid
             return
         loads, rpaths, _ = images[loader]
-        search = tuple(dict.fromkeys([*(expand(p, loader, executable) for p in rpaths),
-                                      *inherited]))
+        search = tuple(dict.fromkeys([*(expand(p, loader, executable) for p in rpaths), *inherited]))
         key = (loader, executable, search)
         if key in visited:
             return
         visited.add(key)
-        seen_images.add(loader)
         for load in loads:
             if load.startswith("@rpath/"):
                 suffix = load[len("@rpath/"):]
@@ -345,15 +227,6 @@ def verify_native(app, records, minimum):
 
     for executable in resolved_entries:
         resolve_image(executable, executable, ())
-    # Native extensions loaded through Python are not in its initial Mach-O graph.
-    python = resolved_entries[ENTRYPOINTS.index(f"{RUNTIME}/bin/python3.11")]
-    python_rpaths = tuple(expand(p, python, python) for p in images[python][1])
-    for loader in images:
-        if loader not in seen_images:
-            if images[loader][2] == "EXECUTE":
-                resolve_image(loader, loader, ())
-            else:
-                resolve_image(loader, python, python_rpaths)
     return arm64
 
 
@@ -364,11 +237,9 @@ def verify(app):
     require(manifest_path.is_file() and not manifest_path.is_symlink()
             and manifest_path.resolve() == manifest_path, "Missing or linked build manifest.")
     manifest = json.loads(manifest_path.read_text())
-    require(manifest["schema"] == 1 and manifest["architecture"] == "arm64"
-            and manifest["upstream"]["sha256"] == UPSTREAM_SHA256
-            and manifest["upstream"]["version"] == UPSTREAM_VERSION
+    require(manifest["schema"] == 2 and manifest["architecture"] == "arm64"
             and manifest["status"] == "staged-unverified-for-distribution",
-            "Unexpected build manifest schema, status, or upstream.")
+            "Unexpected build manifest schema or status.")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     minimum = manifest["min_macos"]
     require(macos_version(minimum) >= (15, 0, 0), "Invalid minimum version in the build manifest.")
@@ -379,19 +250,15 @@ def verify(app):
             and info["CFBundleVersion"] == manifest["localvoice_version"],
             "Bundle identity, version, or minimum macOS does not match the manifest.")
     vad = manifest["silero_vad"]
-    engine = manifest.get("engine", False)
-    require(isinstance(engine, bool), "Invalid engine manifest field.")
-    expected_config = LAUNCH_CONFIG + (VAD_CONFIG if vad else "") + (ENGINE_CONFIG if engine else "")
+    expected_config = LAUNCH_CONFIG + (VAD_CONFIG if vad else "")
     require((app / RESOURCES / "launch.conf").read_text() == expected_config,
             "Expected the bundle-relative launcher configuration.")
     records = inventory(app)
     require(records == manifest["files"], "Bundle files, modes or hashes differ from the manifest.")
-    for name in ("ctrlspeak/ctrlspeak.py", "ctrlspeak/on.wav", "ctrlspeak/off.wav",
-                 "Legal/LocalVoice-LICENSE", "Legal/LocalVoice-NOTICE.md", "LocalVoice.icns",
-                 "run-ctrlspeak"):
+    for name in (*SOUNDS, *(f"Legal/{item}" for item in LEGAL), "LocalVoice.icns"):
         require(f"{RESOURCES}/{name}" in records, f"Missing staged asset: {name}")
-    require(any(p.startswith(f"{RESOURCES}/Legal/ctrlSPEAK-") for p in records),
-            "Missing upstream legal material.")
+    require(not any(name.endswith(".py") or "/python" in name for name in records),
+            "The bundle must not contain Python.")
     vad_record = records.get(f"{RESOURCES}/silero_vad.jit")
     if vad:
         require(vad == VAD_SHA256 and vad_record and vad_record.get("sha256") == VAD_SHA256
@@ -399,20 +266,13 @@ def verify(app):
                 "The optional Silero artifact or its legal material is invalid.")
     else:
         require(vad is None and vad_record is None, "Unexpected Silero artifact.")
-    if engine:
-        metallib = records.get(MLX_METALLIB, {})
-        require(os.access(app / ENGINE_HELPER, os.X_OK)
-                and all(f"{RESOURCES}/Legal/{name}" in records for name in ENGINE_NOTICES),
-                "The engine requires its executable and the FluidAudio, speech-swift, mlx-swift and whisper.cpp licenses.")
-        require(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("mlx_metallib")))
-                and metallib.get("sha256") == manifest["mlx_metallib"],
-                "The engine requires mlx.metallib beside it, as recorded in the manifest.")
-    else:
-        require(ENGINE_HELPER not in records and MLX_METALLIB not in records
-                and manifest.get("mlx_metallib") is None, "Unconfigured engine helper.")
-    require(os.access(app / RESOURCES / "run-ctrlspeak", os.X_OK), "Wrapper is not executable.")
-    require(runtime_packages(app / RUNTIME) == manifest["python_distributions"],
-            "Python distributions differ from the manifest.")
+    metallib = records.get(MLX_METALLIB, {})
+    require(os.access(app / ENGINE_HELPER, os.X_OK)
+            and all(f"{RESOURCES}/Legal/{name}" in records for name in ENGINE_NOTICES),
+            "The engine requires its executable and the FluidAudio, speech-swift, mlx-swift and whisper.cpp licenses.")
+    require(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("mlx_metallib")))
+            and metallib.get("sha256") == manifest["mlx_metallib"],
+            "The engine requires mlx.metallib beside it, as recorded in the manifest.")
     require(verify_native(app, records, minimum) == manifest["native_arm64_min_macos"],
             "Native deployment targets differ from the manifest.")
     return manifest
@@ -423,29 +283,21 @@ def stage(args):
             "Staging requires native Apple Silicon macOS and the Apple CLT or Xcode.")
     minimum = args.min_macos
     require(macos_version(minimum) >= (15, 0, 0), "LocalVoice requires at least macOS 15.0.")
-    engine = getattr(args, "engine", None)
-    if engine:
-        require(engine.is_file() and os.access(engine, os.X_OK),
-                "The engine helper must be an executable file.")
-        require(args.engine_license.is_file() and args.engine_license.stat().st_size,
-                "A non-empty FluidAudio license is required.")
-        require(args.mlx_metallib.is_file() and args.mlx_metallib.name == "mlx.metallib"
-                and args.mlx_metallib.open("rb").read(4) == b"MTLB",
-                "--mlx-metallib must be the mlx.metallib built by scripts/build-engine.sh.")
-        require(args.engine_notices.is_dir()
-                and all((args.engine_notices / name).is_file() and (args.engine_notices / name).stat().st_size
-                        for name in ENGINE_NOTICES[1:]),
-                "--engine-notices must hold the speech-swift, mlx-swift and whisper.cpp licenses.")
-    resource_bundle = getattr(args, "engine_resources", None)
+    engine = args.engine
+    require(engine.is_file() and os.access(engine, os.X_OK), "The engine helper must be an executable file.")
+    require(args.engine_license.is_file() and args.engine_license.stat().st_size,
+            "A non-empty FluidAudio license is required.")
+    require(args.mlx_metallib.is_file() and args.mlx_metallib.name == "mlx.metallib"
+            and args.mlx_metallib.open("rb").read(4) == b"MTLB",
+            "--mlx-metallib must be the mlx.metallib built by scripts/build-engine.sh.")
+    require(args.engine_notices.is_dir()
+            and all((args.engine_notices / name).is_file() and (args.engine_notices / name).stat().st_size
+                    for name in ENGINE_NOTICES[1:]),
+            "--engine-notices must hold the speech-swift, mlx-swift and whisper.cpp licenses.")
+    resource_bundle = args.engine_resources
     if resource_bundle:
-        require(engine and resource_bundle.is_dir() and resource_bundle.name == "FluidAudio_FluidAudio.bundle",
+        require(resource_bundle.is_dir() and resource_bundle.name == "FluidAudio_FluidAudio.bundle",
                 "Expected FluidAudio_FluidAudio.bundle from the engine build.")
-    require(re.fullmatch(r"[0-9a-f]{64}", args.runtime_sha256),
-            "--runtime-sha256 must be a lowercase SHA-256 digest.")
-    source = args.source.resolve(strict=True)
-    runtime = args.runtime.resolve(strict=True)
-    require(sha256(source) == UPSTREAM_SHA256, f"Upstream archive SHA-256 must be {UPSTREAM_SHA256}.")
-    require(sha256(runtime) == args.runtime_sha256, "Runtime archive SHA-256 mismatch.")
     if args.vad_artifact:
         require(sha256(args.vad_artifact) == VAD_SHA256, "Silero VAD artifact SHA-256 mismatch.")
         require(args.vad_license.is_file() and args.vad_license.stat().st_size,
@@ -467,41 +319,34 @@ def stage(args):
         notices.mkdir(parents=True)
         (app / "Contents/MacOS").mkdir()
         (app / "Contents/Helpers").mkdir()
-        copy_source(source, work, resources / "ctrlspeak", notices)
-        extract(runtime, app / RUNTIME, allow_links=True)
-        packages = runtime_packages(app / RUNTIME)
         for name in ("LICENSE", "NOTICE.md"):
             shutil.copy2(ROOT / name, notices / f"LocalVoice-{name}")
-        wrapper = resources / "run-ctrlspeak"
-        shutil.copyfile(ROOT / "scripts/run-bundled-ctrlspeak.sh", wrapper)
-        wrapper.chmod(0o755)
+        shutil.copy2(ROOT / "assets/licenses/ctrlSPEAK-LICENSE", notices / "ctrlSPEAK-LICENSE")
+        for name in SOUNDS:
+            shutil.copy2(ROOT / "assets/sounds" / name, resources / name)
         config = LAUNCH_CONFIG
         if args.vad_artifact:
             shutil.copyfile(args.vad_artifact, resources / "silero_vad.jit")
             require(sha256(resources / "silero_vad.jit") == VAD_SHA256, "Silero VAD input changed.")
             shutil.copyfile(args.vad_license, notices / "Silero-VAD-LICENSE")
             config += VAD_CONFIG
-        if engine:
-            shutil.copyfile(engine, app / ENGINE_HELPER)
-            (app / ENGINE_HELPER).chmod(0o755)
-            shutil.copyfile(args.mlx_metallib, app / MLX_METALLIB)
-            if f"@rpath/{SPAN_RUNTIME}" in run("xcrun", "otool", "-L", str(engine)):
-                span = engine.parent / SPAN_RUNTIME
-                require(span.is_file(), f"The engine loads {SPAN_RUNTIME}; put it beside the executable.")
-                shutil.copyfile(span, (app / ENGINE_HELPER).parent / SPAN_RUNTIME)
-            shutil.copyfile(args.engine_license, notices / "FluidAudio-LICENSE")
-            for item in sorted(args.engine_notices.iterdir()):
-                require(item.is_file() and not item.is_symlink() and item.name not in ENGINE_NOTICES[:1],
-                        f"Unexpected engine notice: {item.name}")
-                shutil.copyfile(item, notices / item.name)
-            dependency_notices = args.engine_license.parent / "ThirdPartyLicenses"
-            if dependency_notices.is_dir():
-                shutil.copytree(dependency_notices, notices / "FluidAudio-ThirdPartyLicenses",
-                                symlinks=True)
-            if resource_bundle:
-                shutil.copytree(resource_bundle, (app / ENGINE_HELPER).parent / resource_bundle.name,
-                                symlinks=True)
-            config += ENGINE_CONFIG
+        shutil.copyfile(engine, app / ENGINE_HELPER)
+        (app / ENGINE_HELPER).chmod(0o755)
+        shutil.copyfile(args.mlx_metallib, app / MLX_METALLIB)
+        if f"@rpath/{SPAN_RUNTIME}" in run("xcrun", "otool", "-L", str(engine)):
+            span = engine.parent / SPAN_RUNTIME
+            require(span.is_file(), f"The engine loads {SPAN_RUNTIME}; put it beside the executable.")
+            shutil.copyfile(span, (app / ENGINE_HELPER).parent / SPAN_RUNTIME)
+        shutil.copyfile(args.engine_license, notices / "FluidAudio-LICENSE")
+        for item in sorted(args.engine_notices.iterdir()):
+            require(item.is_file() and not item.is_symlink() and item.name not in ENGINE_NOTICES[:1],
+                    f"Unexpected engine notice: {item.name}")
+            shutil.copyfile(item, notices / item.name)
+        dependency_notices = args.engine_license.parent / "ThirdPartyLicenses"
+        if dependency_notices.is_dir():
+            shutil.copytree(dependency_notices, notices / "FluidAudio-ThirdPartyLicenses", symlinks=True)
+        if resource_bundle:
+            shutil.copytree(resource_bundle, (app / ENGINE_HELPER).parent / resource_bundle.name, symlinks=True)
         (resources / "launch.conf").write_text(config)
 
         sdk = run("xcrun", "--sdk", "macosx", "--show-sdk-path").strip()
@@ -509,24 +354,17 @@ def stage(args):
         compile_env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET=minimum, TMPDIR=str(work),
                            CLANG_MODULE_CACHE_PATH=str(work / "module-cache"))
 
-        def compile_swift(source_names, binary, *flags):
+        def compile_swift(sources, binary, *flags):
             run("xcrun", "--sdk", "macosx", "swiftc", "-O", "-target", f"arm64-apple-macosx{minimum}",
                 "-sdk", sdk, "-module-cache-path", str(work / "module-cache"), *flags,
-                *(str(ROOT / "src" / name) for name in source_names), "-o", str(binary),
+                *(str(path) for path in sources), "-o", str(binary),
                 capture=False, env=compile_env)
 
         # Without Sparkle on the search path the updater compiles to its stub: this app has none.
-        compile_swift(
-            ["ctrlspeak-launcher.swift", "localvoice-model-library.swift",
-             "localvoice-model-catalog.swift", "localvoice-model-store.swift",
-             "localvoice-updater.swift", "localvoice-shortcuts.swift",
-             "localvoice-shortcut-recorder.swift", "ctrlspeak-overlay.swift"],
-            app / ENTRYPOINTS[0], "-parse-as-library", "-D", "OVERLAY_EMBEDDED",
-        )
-        compile_swift(["ctrlspeak-overlay.swift"], app / ENTRYPOINTS[1])
-        compile_swift(["ctrlspeak-mic.swift"], app / ENTRYPOINTS[2])
+        compile_swift(app_sources(), app / ENTRYPOINTS[0], "-parse-as-library", "-D", "OVERLAY_EMBEDDED")
+        compile_swift([ROOT / "src/ctrlspeak-mic.swift"], app / ENTRYPOINTS[1])
         icon_generator = work / "ctrlspeak-icon"
-        compile_swift(["ctrlspeak-icon.swift"], icon_generator)
+        compile_swift([ROOT / "src/ctrlspeak-icon.swift"], icon_generator)
         install_app_icon(icon_generator, work, resources)
 
         info = {
@@ -547,14 +385,10 @@ def stage(args):
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         records = inventory(app)
         manifest = {
-            "schema": 1,
+            "schema": 2,
             "localvoice_version": version,
-            "upstream": {"version": UPSTREAM_VERSION, "url": UPSTREAM_URL, "sha256": UPSTREAM_SHA256},
-            "runtime_sha256": args.runtime_sha256,
             "silero_vad": VAD_SHA256 if args.vad_artifact else None,
-            "engine": bool(engine),
-            "mlx_metallib": sha256(app / MLX_METALLIB) if engine else None,
-            "python_distributions": packages,
+            "mlx_metallib": sha256(app / MLX_METALLIB),
             "architecture": "arm64",
             "min_macos": minimum,
             "build_sdk": run("xcrun", "--sdk", "macosx", "--show-sdk-version").strip(),
@@ -582,41 +416,30 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""\
 Inputs (not acquired by this script):
-  --source: {UPSTREAM_URL}
-            SHA-256 {UPSTREAM_SHA256}
-  --runtime: a tar archive rooted at bin/, lib/, and licenses/ (no enclosing
-             directory), prepared for relocation. Include bin/python3.11,
-             lib/python3.11/ and its complete site-packages, bin/ffmpeg, and all
-             native dependencies. No venv or external install paths. Use a
-             producer-verified archive digest. Preserve package license files
-             (or add them to licenses/<normalized-distribution-name>/), plus
-             licenses/CPython/ and licenses/FFmpeg/ and native dependency notices.
-             Keep provenance and applicable source offers with the runtime.
-   --vad-artifact: optional Silero VAD v6.2.1 silero_vad.jit
-                  (SHA-256 {VAD_SHA256});
-                   supply its upstream license with --vad-license.
    --engine: localvoice-engine from scripts/build-engine.sh (macOS 15
-                      deployment target); a libswiftCompatibilitySpan.dylib it
-                      loads is taken from beside it. Also pass --mlx-metallib,
-                      the FluidAudio license as --engine-license, the other
-                      licenses as --engine-notices, and any
-                      FluidAudio_FluidAudio.bundle via --engine-resources.
-                      A ThirdPartyLicenses/ directory beside the license is copied.
+             deployment target); a libswiftCompatibilitySpan.dylib it loads is
+             taken from beside it. Also pass --mlx-metallib, the FluidAudio
+             license as --engine-license, the other licenses as
+             --engine-notices, and any FluidAudio_FluidAudio.bundle via
+             --engine-resources. A ThirdPartyLicenses/ directory beside the
+             license is copied.
+   --vad-artifact: optional Silero VAD v6.2.1 silero_vad.jit
+                   (SHA-256 {VAD_SHA256});
+                   supply its upstream license with --vad-license.
 
-  ./scripts/build-app.sh --source ctrlspeak-1.8.0.tar.gz --runtime runtime.tar.gz \\
-      --runtime-sha256 <sha256> --min-macos 15.0
+  ./scripts/build-app.sh --engine build/engine/dist/localvoice-engine \\
+      --mlx-metallib build/engine/dist/mlx.metallib \\
+      --engine-license build/engine/dist/FluidAudio-LICENSE \\
+      --engine-notices build/engine/dist/licenses --min-macos 15.0
   ./scripts/build-app.sh --verify 'build/LocalVoice.app'
 
 --verify checks contents, links, ARM64 slices, deployment targets and linked
-libraries without launching the app or runtime. It is not a signature check,
-release attestation, functionality test, or test on the minimum macOS version.
-An appropriate private runtime, distribution signing, and notarization are
-separate steps. Speech models aren't bundled; they are installed by the model library.
+libraries without launching the app. It is not a signature check, release
+attestation, functionality test, or test on the minimum macOS version.
+Distribution signing and notarization are separate steps. Speech models aren't
+bundled; they are installed by the model library.
 """,
     )
-    parser.add_argument("--source", type=Path)
-    parser.add_argument("--runtime", type=Path)
-    parser.add_argument("--runtime-sha256")
     parser.add_argument("--vad-artifact", type=Path)
     parser.add_argument("--vad-license", type=Path)
     parser.add_argument("--engine", type=Path)
@@ -630,25 +453,21 @@ separate steps. Speech models aren't bundled; they are installed by the model li
     args = parser.parse_args()
     try:
         if args.verify is not None:
-            if any((args.source, args.runtime, args.runtime_sha256, args.min_macos, args.output,
-                     args.vad_artifact, args.vad_license, args.engine,
-                     args.engine_license, args.engine_resources, args.mlx_metallib,
-                     args.engine_notices)):
+            if any((args.min_macos, args.output, args.vad_artifact, args.vad_license, args.engine,
+                    args.engine_license, args.engine_resources, args.mlx_metallib, args.engine_notices)):
                 parser.error("--verify cannot be combined with build options")
             manifest = verify(args.verify)
             print(f"Verified staging layout: {args.verify} (arm64, macOS {manifest['min_macos']}+).")
         else:
-            if not all((args.source, args.runtime, args.runtime_sha256, args.min_macos)):
-                parser.error("building requires --source, --runtime, --runtime-sha256 and --min-macos")
+            if not all((args.engine, args.engine_license, args.mlx_metallib, args.engine_notices,
+                        args.min_macos)):
+                parser.error("building requires --engine, --engine-license, --mlx-metallib, "
+                             "--engine-notices and --min-macos")
             if bool(args.vad_artifact) != bool(args.vad_license):
                 parser.error("--vad-artifact and --vad-license must be supplied together")
-            if not (bool(args.engine) == bool(args.engine_license) == bool(args.mlx_metallib)
-                    == bool(args.engine_notices)):
-                parser.error("--engine, --engine-license, --mlx-metallib and --engine-notices "
-                             "must be supplied together")
             args.output = args.output or Path("build/LocalVoice.app")
             stage(args)
-    except (ValueError, KeyError, TypeError, RuntimeError, OSError, tarfile.TarError,
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError,
             subprocess.CalledProcessError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

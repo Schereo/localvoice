@@ -137,7 +137,7 @@ jobs:
           DISPLAY_NAME: ${{ steps.version.outputs.display_name }}
           FEED_URL: ${{ steps.version.outputs.feed_url }}
         run: |
-          python3 -B scripts/build-dev-app.py --portable \
+          python3 -B scripts/build-dev-app.py \
             --version "$VERSION_BASE" \
             --build-number "$BUILD_NUMBER" \
             --bundle-identifier "$BUNDLE_ID" \

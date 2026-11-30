@@ -27,6 +27,11 @@ PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -m unittest discover -v -s tests
 
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   echo "Building macOS UI (no launch)"
+  # The app's sources, as build-app.py and build-dev-app.py compile them.
+  app_sources=()
+  while read -r source; do
+    [[ -z "$source" || "$source" == \#* ]] || app_sources+=("src/$source")
+  done < src/app-sources.txt
   for product in ctrlspeak-icon ctrlspeak-overlay ctrlspeak-mic; do
     xcrun swiftc -target arm64-apple-macosx15.0 \
       -module-cache-path "$BUILD/module-cache" \
@@ -34,18 +39,18 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   done
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
-    src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/LocalVoice"
+    "${app_sources[@]}" -o "$BUILD/LocalVoice"
   # The app build scripts compile in the default (Swift 5) language mode; check that too.
-  xcrun swiftc -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
+  xcrun swiftc -parse-as-library -D OVERLAY_EMBEDDED -D LOCALVOICE_DEV_BUILD -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
-    src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/LocalVoice-swift5"
+    "${app_sources[@]}" -o "$BUILD/LocalVoice-swift5"
   # The release build links Sparkle (the in-app updater); without it the updater compiles
   # to a stub. Check the real one too once scripts/fetch-sparkle.sh has run (CI does).
   sparkle="build/sparkle/$(sed -nE 's/^SPARKLE_VERSION="([^"]+)"$/\1/p' scripts/fetch-sparkle.sh)"
   if [[ -f "$sparkle/.unpacked" ]]; then
     xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
       -module-cache-path "$BUILD/module-cache" -F "$sparkle" -framework Sparkle \
-      src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift \
+      "${app_sources[@]}" \
       -o "$BUILD/LocalVoice-sparkle"
     otool -L "$BUILD/LocalVoice-sparkle" | grep -q "@rpath/Sparkle.framework/"
   else
@@ -56,10 +61,10 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift -o "$BUILD/model-library"
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D PERMISSIONS_PREVIEW -D LOCALVOICE_DEV_BUILD \
-    src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/permissions-preview"
+    "${app_sources[@]}" -o "$BUILD/permissions-preview"
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D SETTINGS_PREVIEW \
-    src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/settings-preview"
+    "${app_sources[@]}" -o "$BUILD/settings-preview"
   xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift tests/model_library_smoke.swift -o "$BUILD/model-library-smoke"
@@ -79,7 +84,7 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   [[ ! -e "$BUILD/no-models" ]]
   xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
-    src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
+    src/localvoice-shortcuts.swift src/localvoice-dictation-commands.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
   "$BUILD/shortcuts-smoke"
   # The dictation pipeline, suite by suite: each compiles the sources it covers with the
   # shared test support and runs on its own (no microphone, keyboard or model).
@@ -99,7 +104,7 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   pipeline_suite capture-tests src/localvoice-pipeline-support.swift src/localvoice-capture.swift \
     tests/capture_tests.swift
   pipeline_suite output-tests src/localvoice-pipeline-support.swift src/localvoice-output.swift tests/output_tests.swift
-  pipeline=(src/localvoice-pipeline-support.swift src/localvoice-dictation-settings.swift src/localvoice-vad.swift
+  pipeline=(src/localvoice-pipeline-support.swift src/localvoice-dictation-commands.swift src/localvoice-dictation-settings.swift src/localvoice-vad.swift
             src/localvoice-segmenter.swift src/localvoice-engine-client.swift src/localvoice-capture.swift
             src/localvoice-output.swift src/localvoice-dictation.swift)
   pipeline_suite dictation-tests "${pipeline[@]}" tests/dictation_tests.swift
