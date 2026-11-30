@@ -969,8 +969,29 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
         onChange?()
     }
 
-    func stop() {
-        if case .download = operation { cancellation?.cancel() }
+    /// How long quitting waits for the store to let go of a download or a removal.
+    static let stopWait: TimeInterval = 5
+    private var settled: (() -> Void)?
+
+    /// The app is quitting: cancels a running download and calls `done` (on the main
+    /// thread) once the store has cleaned up after it, or after `stopWait`. The download
+    /// runs in this process; exiting under it would leave its staging directory, up to
+    /// a few GB, on disk. With nothing running, `done` is called at once.
+    func stop(then done: @escaping () -> Void = {}) {
+        switch operation {
+        case .download, .cancel, .remove:
+            cancellation?.cancel()
+            settled = done
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.stopWait) { [weak self] in self?.settle() }
+        case .status, .activate, nil:
+            done()
+        }
+    }
+
+    private func settle() {
+        let done = settled
+        settled = nil
+        done?()
     }
 
     func allows(_ action: ModelLibraryAction, modelID: String) -> Bool {
@@ -1084,6 +1105,12 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
             onChange?()
         case let .finished(success, models):
             cancellation = nil
+            if settled != nil {
+                // Quitting: the store is done, and nobody will read another status.
+                operation = nil
+                settle()
+                return
+            }
             switch operation {
             case let .status(previousError):
                 if let models {

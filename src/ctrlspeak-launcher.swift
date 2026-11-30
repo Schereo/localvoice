@@ -3731,6 +3731,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private var pending: Switch?
     private var nextModel: String?
     private var stopping = false
+    private var libraryStopped = false
     private var permissionChecklist: PermissionChecklist?
     private var readyWindow: ReadyWindowController?
     // Set when the permissions were completed in this run; the first ready model then
@@ -4284,7 +4285,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         overlay.hide()
         library?.setActiveModel(nil)
         if stopping {
-            exitCleanly()
+            exitIfDone()
         } else if let replacement = nextModel {
             nextModel = nil
             start(replacement)
@@ -4323,12 +4324,20 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         stopping = true
         settingsObserver.map(NotificationCenter.default.removeObserver)
         settingsObserver = nil
-        library?.stop()
-        if service != nil {
-            stopService()
-        } else {
-            exitCleanly()
+        // Two things must have let go before the app exits: dictation (its helpers) and
+        // the model store (a download's staging directory). Neither waits on the other.
+        libraryStopped = library == nil
+        library?.stop { [weak self] in
+            self?.libraryStopped = true
+            self?.exitIfDone()
         }
+        if service != nil { stopService() }
+        exitIfDone()
+    }
+
+    private func exitIfDone() {
+        guard stopping, libraryStopped, service == nil else { return }
+        exitCleanly()
     }
 
     private func exitCleanly() -> Never {
