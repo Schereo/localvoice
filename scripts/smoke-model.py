@@ -41,6 +41,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=["whisper-turbo", "whisper-turbo-q5"])
     parser.add_argument("--engine", type=Path, required=True, help="localvoice-engine from build-engine.sh")
+    parser.add_argument("--model-dir", type=Path, required=True,
+                        help="the verified model directory (localvoice-models resolve MODEL)")
     parser.add_argument(
         "--manifest", type=Path,
         help="JSON array of {path, language, reference} clips (16 kHz mono WAV, DE/EN, paths relative "
@@ -52,15 +54,13 @@ def main():
     patch_path = Path(__file__).resolve().parents[1] / "patches/ctrlspeak-1.8.0"
     sys.path.insert(0, str(patch_path))
     os.environ["LOCALVOICE_ENGINE"] = str(args.engine.resolve())
-    from localvoice_models import ModelStoreError, resolve_model
     from models.whisper_cpp import WhisperCppModel
     from utils import localvoice_config
     import numpy as np
 
-    try:
-        directory = resolve_model(args.model)
-    except ModelStoreError as error:
-        parser.exit(2, f"{error}\n")
+    if not args.model_dir.is_dir():
+        parser.exit(2, f"Not a model directory: {args.model_dir}\n")
+    directory = args.model_dir.resolve()
     # The smoke test never reads the user's settings.
     vocabulary = [word.strip() for word in args.vocabulary.split(",") if word.strip()]
     localvoice_config.vocabulary = lambda: list(vocabulary)

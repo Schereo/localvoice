@@ -35,8 +35,13 @@ class ManagedStartupTests(unittest.TestCase):
         self.model_path = temp / "verified"
         self.model_path.mkdir()
         self.ready = temp / "ready"
+        self.engine = temp / "localvoice-engine"
+        self.engine.write_text("#!/bin/sh\n")
+        self.engine.chmod(0o700)
         contexts.enter_context(patch.dict(os.environ, {
             "LOCALVOICE_MODEL_ID": "whisper-turbo-q5",
+            "LOCALVOICE_MODEL_DIR": str(self.model_path),
+            "LOCALVOICE_ENGINE": str(self.engine),
             "LOCALVOICE_READY_FILE": str(self.ready),
             "LOCALVOICE_PERMISSIONS_PREFLIGHT": "0",
             "HF_HUB_OFFLINE": "0",
@@ -53,7 +58,6 @@ class ManagedStartupTests(unittest.TestCase):
             audio_manager=None, keyboard_manager=None, transcription_worker_thread=None,
             transcribed_chunks=[], model_loaded=False, stt_model=None, main_loop_active=True,
         )
-        self.resolve_model = Mock(side_effect=self._resolve_model)
         self.permissions = Mock(side_effect=self._permissions)
         self.set_preferred_model = Mock()
         self.audio = Mock(is_collecting=False)
@@ -65,7 +69,6 @@ class ManagedStartupTests(unittest.TestCase):
             hotkey_listener=None,
         )
         self.whisper = Mock(side_effect=self._whisper)
-        self.engine = Mock(return_value=temp / "localvoice-engine")
         self.worker = Mock(side_effect=self._worker)
         self.app_control = stub(
             "app_control", enabled=lambda: os.environ.get("LOCALVOICE_HOTKEYS") == "app",
@@ -103,11 +106,19 @@ class ManagedStartupTests(unittest.TestCase):
             "hotkeys": stub("hotkeys", on_activate=Mock(), press_to_talk=Mock(), release_to_insert=Mock(), release_to_discard=Mock(),
                             is_recording=Mock(),
                             cancel_recording=Mock(), finish_recording=Mock()),
-            "localvoice_models": stub("localvoice_models", resolve_model=self.resolve_model,
-                                      engine_path=self.engine),
             "models.whisper_cpp": stub("models.whisper_cpp", WhisperCppModel=self.whisper),
         }))
-        load_patch("model_loader")
+        loader = load_patch("model_loader")
+        resolve = loader.resolve_managed_model
+
+        def verify(model_id):
+            self.events.append("verify")
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            self.assertIn(model_id, {"whisper-turbo", "whisper-turbo-q5", "parakeet-ultra"})
+            return resolve(model_id)
+
+        self.resolve_model = Mock(side_effect=verify)
+        loader.resolve_managed_model = self.resolve_model
         self.app = load_patch("ctrlspeak")
         self.app._acquire_single_instance_lock = lambda: True
         self.app._hide_from_dock = Mock()
@@ -120,12 +131,6 @@ class ManagedStartupTests(unittest.TestCase):
             self.state.main_loop_active = False
 
         self.app._write_ready_file = write_ready
-
-    def _resolve_model(self, model_id):
-        self.events.append("verify")
-        self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
-        self.assertIn(model_id, {"whisper-turbo", "whisper-turbo-q5", "parakeet-ultra"})
-        return self.model_path
 
     def _permissions(self):
         self.events.append("permissions")
@@ -155,13 +160,12 @@ class ManagedStartupTests(unittest.TestCase):
             "verify", "create", "load", "permissions", "hotkeys", "event tap", "ready",
         ])
         self.resolve_model.assert_called_once_with("whisper-turbo-q5")
-        self.whisper.assert_called_once_with(self.model_path, worker=self.engine.return_value)
-        self.engine.assert_called_once_with("whisper-turbo-q5")
+        self.whisper.assert_called_once_with(self.model_path, worker=self.engine)
         self.assertEqual(self.state.model_type, "whisper-turbo-q5")
         self.assertEqual((self.state.source_lang, self.state.target_lang), ("auto", "auto"))
         self.assertFalse(self.state.history_enabled)
         self.assertEqual(self.ready.read_text(), f"{os.getpid()}\n")
-        self.assertEqual(set(self.ready.parent.iterdir()), {self.model_path, self.ready})
+        self.assertEqual(set(self.ready.parent.iterdir()), {self.model_path, self.engine, self.ready})
         self.set_preferred_model.assert_not_called()
         self.audio.open_input_stream.assert_not_called()
 
@@ -171,7 +175,7 @@ class ManagedStartupTests(unittest.TestCase):
         class ParakeetFixture:
             def __init__(self, model_id, model_path, worker):
                 test.assertEqual((model_id, model_path, worker), (
-                    "parakeet-ultra", test.model_path, test.engine.return_value,
+                    "parakeet-ultra", test.model_path, test.engine,
                 ))
                 self.closed = False
 
@@ -181,25 +185,36 @@ class ManagedStartupTests(unittest.TestCase):
         os.environ["LOCALVOICE_MODEL_ID"] = "parakeet-ultra"
         with patch("models.parakeet_coreml.ParakeetCoreMLModel", ParakeetFixture):
             self.assertIsNone(self.app.main())
-        self.engine.assert_called_once_with("parakeet-ultra")
         self.whisper.assert_not_called()
         self.assertEqual((self.state.source_lang, self.state.target_lang), ("auto", "auto"))
         self.assertEqual(self.ready.read_text(), f"{os.getpid()}\n")
         self.assertTrue(self.state.stt_model.closed)
 
-    def test_invalid_store_result_is_permanent_and_never_opens_mic(self):
-        for result in (Path("relative"), self.ready, ValueError("invalid model ID")):
-            with self.subTest(result=result):
-                if isinstance(result, Exception):
-                    self.resolve_model.side_effect = result
+    def test_invalid_model_directory_is_permanent_and_never_opens_mic(self):
+        for directory in ("verified", str(self.ready), str(self.model_path / "missing"), "", None):
+            with self.subTest(directory=directory):
+                if directory is None:
+                    del os.environ["LOCALVOICE_MODEL_DIR"]
                 else:
-                    self.resolve_model.side_effect = None
-                    self.resolve_model.return_value = result
+                    os.environ["LOCALVOICE_MODEL_DIR"] = directory
                 self.assertEqual(self.app.main(), 78)
         self.whisper.assert_not_called()
         self.worker.assert_not_called()
         self.permissions.assert_not_called()
         self.start_listening.assert_not_called()
+        self.audio.open_input_stream.assert_not_called()
+        self.assertFalse(self.ready.exists())
+
+    def test_missing_engine_fails_before_the_mic(self):
+        for engine in (None, "relative-engine", str(self.model_path)):
+            with self.subTest(engine=engine):
+                if engine is None:
+                    os.environ.pop("LOCALVOICE_ENGINE", None)
+                else:
+                    os.environ["LOCALVOICE_ENGINE"] = engine
+                self.assertEqual(self.app.main(), 1)
+        self.whisper.assert_not_called()
+        self.permissions.assert_not_called()
         self.audio.open_input_stream.assert_not_called()
         self.assertFalse(self.ready.exists())
 

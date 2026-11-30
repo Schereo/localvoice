@@ -14,8 +14,6 @@ struct ModelLibraryEntry {
     var removable = true
     // Total download size, for "71 of 886 MB" while downloading.
     var bytes: Int64? = nil
-    // Found in the Hugging Face cache: used in place, never removed by LocalVoice.
-    var shared = false
 }
 
 enum DictationLanguage: String, CaseIterable {
@@ -634,7 +632,6 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
     private let germanCell = NSView()
     private let englishCell = NSView()
     private let size = modelLibraryLabel(size: 13, color: .secondaryLabelColor)
-    private let sizeNote = modelLibraryLabel("Shared cache", size: 11, color: .tertiaryLabelColor)
     private let primary = NSButton(title: "", target: nil, action: nil)
     private let remove = NSButton()
     private let inUse = NSStackView()
@@ -666,9 +663,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         }
         size.alignment = .right
         size.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
-        sizeNote.alignment = .right
-        sizeNote.toolTip = "Found in your Hugging Face cache. LocalVoice uses it in place and leaves it there."
-        let sizeStack = NSStackView(views: [size, sizeNote])
+        let sizeStack = NSStackView(views: [size])
         sizeStack.orientation = .vertical
         sizeStack.alignment = .trailing
         sizeStack.spacing = 1
@@ -743,7 +738,6 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             sizeStack.widthAnchor.constraint(equalToConstant: M.sizeWidth),
             sizeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             size.widthAnchor.constraint(equalTo: sizeStack.widthAnchor),
-            sizeNote.widthAnchor.constraint(equalTo: sizeStack.widthAnchor),
             englishCell.trailingAnchor.constraint(equalTo: sizeStack.leadingAnchor, constant: -M.gap),
             englishCell.widthAnchor.constraint(equalToConstant: M.ratingWidth),
             englishCell.topAnchor.constraint(equalTo: topAnchor),
@@ -785,7 +779,6 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         size.stringValue = model.size
         fill = nil
         alphaValue = 1
-        var installed = false
         let state: String
 
         switch model.state {
@@ -800,15 +793,12 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             state = byline.stringValue
         case .installed:
             show(.use, title: "Use")
-            installed = true
             state = "Downloaded"
         case .loading:
             show(nil, loading: true)
-            installed = true
             state = "Loading"
         case .active:
             show(nil, inUse: true)
-            installed = true
             state = "In use"
         case let .unavailable(reason):
             // The store may report this for an installed model too; offer no action.
@@ -820,7 +810,6 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             alphaValue = 0.45
             state = "Unavailable: \(reason)"
         }
-        sizeNote.isHidden = !(installed && model.shared)
         primary.isEnabled = primaryAction.map(allows) ?? false
         remove.isHidden = primaryAction != .use || !model.removable
         remove.isEnabled = allows(.remove)
@@ -832,7 +821,6 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             if let dots { parts.append("\(language) accuracy \(dots) of \(ModelLibraryRating.count)") }
         }
         parts.append(model.size)
-        if !sizeNote.isHidden { parts.append("shared cache") }
         setAccessibilityLabel(parts.joined(separator: ", "))
     }
 
@@ -868,6 +856,17 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
     }
 }
 
+/// What the Model Library needs from the model store (a fake in tests). Calls block;
+/// the library makes them off the main thread, one at a time.
+protocol ModelLibraryStore: Sendable {
+    func status() -> [ModelStatus]
+    func download(_ id: String, cancellation: ModelStoreCancellation,
+                  progress: @escaping @Sendable (Int64, Int64) -> Void) throws -> URL
+    func remove(_ id: String) throws -> Bool
+}
+
+extension ModelStore: ModelLibraryStore {}
+
 @MainActor
 final class StoreModelLibraryBackend: ModelLibraryBackend {
     private enum Operation {
@@ -878,52 +877,64 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
         case activate(UUID, String)
     }
 
-    private let python: URL
-    private let store: URL
-    private let engine: URL?
+    private enum Event: Sendable {
+        case progress(Double)
+        case finished(Bool, [ModelStatus]?)
+    }
+
+    private let store: any ModelLibraryStore
+    // Store calls run here in order, so a status never overlaps the download it follows.
+    private let work = DispatchQueue(label: "LocalVoice.ModelStore", qos: .userInitiated)
     private let activate: (String, @escaping (Bool) -> Void) -> Void
     private var selectedModel: String?
     private var loadingModel: String?
     private var selectionRevision = 0
-    private var catalog: [ModelStoreRecord] = []
+    private var catalog: [ModelStatus] = []
     private var statusIsCurrent = false
     private var operation: Operation?
-    private var command: ModelStoreCommand?
+    private var cancellation: ModelStoreCancellation?
     private var fraction = 0.0
     private(set) var message: String?
     var onChange: (() -> Void)?
 
-    // `store` is the installed localvoice_models.py script.
-    init(python: URL, store: URL, selectedModel: String?, engine: URL? = nil,
+    init(store: any ModelLibraryStore, selectedModel: String?,
          activate: @escaping (String, @escaping (Bool) -> Void) -> Void) {
-        self.python = python
         self.store = store
         self.selectedModel = selectedModel
-        self.engine = engine
         self.activate = activate
     }
 
     var models: [ModelLibraryEntry] {
         catalog.map { record in
             let state: ModelLibraryEntry.State
-            if record.available == false {
-                state = .unavailable(record.availabilityReason ?? "Unavailable")
+            if let reason = record.availabilityReason {
+                state = .unavailable(reason)
             } else if case let .download(id) = operation, id == record.id {
                 state = .downloading(fraction)
-            } else if record.status == .notInstalled {
+            } else if record.state != .installed {
                 state = .notInstalled
             } else if isLoading(record.id) {
                 state = .loading
             } else {
                 state = selectedModel == record.id ? .active : .installed
             }
-            let location = record.location == "hf-cache" ? " · Shared cache" : ""
             let capability = record.id.hasPrefix("parakeet-") ? " · Auto language" : ""
-            return ModelLibraryEntry(id: record.id, name: record.name, size: record.displaySize,
-                                     source: "\(record.source)\(location)\(capability)", state: state,
-                                     removable: record.canRemove, bytes: record.bytes,
-                                     shared: record.location == "hf-cache")
+            return ModelLibraryEntry(id: record.id, name: record.name, size: Self.displaySize(record.bytes),
+                                     source: "\(record.source)\(capability)", state: state,
+                                     removable: record.removable, bytes: record.bytes)
         }
+    }
+
+    private static func displaySize(_ bytes: Int64) -> String {
+        if bytes >= 1_000_000_000 {
+            let size = (Double(bytes) / 1e9).formatted(.number.precision(.fractionLength(0...2)))
+            return "\(size) GB"
+        }
+        if bytes >= 1_000_000 {
+            let size = (Double(bytes) / 1e6).formatted(.number.precision(.fractionLength(0)))
+            return "\(size) MB"
+        }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func isLoading(_ id: String) -> Bool {
@@ -959,7 +970,7 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
     }
 
     func stop() {
-        if case .download = operation { command?.cancel() }
+        if case .download = operation { cancellation?.cancel() }
     }
 
     func allows(_ action: ModelLibraryAction, modelID: String) -> Bool {
@@ -969,15 +980,16 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
         }
         guard operation == nil, statusIsCurrent,
               let record = catalog.first(where: { $0.id == modelID }),
-              record.available != false else { return false }
+              record.availabilityReason == nil else { return false }
         switch action {
         case .download:
-            return record.status == .notInstalled
+            // A partial copy is repaired by downloading it again.
+            return record.state != .installed
         case .use:
-            return record.status == .installed && selectedModel != modelID && loadingModel == nil
+            return record.state == .installed && selectedModel != modelID && loadingModel == nil
         case .remove:
-            return record.status == .installed && selectedModel != modelID &&
-                loadingModel != modelID && record.canRemove
+            return record.state == .installed && selectedModel != modelID &&
+                loadingModel != modelID && record.removable
         case .cancel:
             return false
         }
@@ -990,15 +1002,15 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
             fraction = 0
             operation = .download(modelID)
             message = nil
-            run("download", modelID: modelID)
+            download(modelID)
         case .cancel:
             operation = .cancel
             message = "Cancelling download…"
-            command?.cancel()
+            cancellation?.cancel()
         case .remove:
             operation = .remove
             message = "Removing model…"
-            run("remove", modelID: modelID)
+            remove(modelID)
         case .use:
             let token = UUID()
             let revision = selectionRevision
@@ -1022,27 +1034,56 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
         statusIsCurrent = false
         operation = .status(previousError: previousError)
         message = notice
-        run("status")
+        let store = store
+        work.async { [weak self] in
+            let rows = store.status()
+            DispatchQueue.main.async { self?.receive(.finished(true, rows)) }
+        }
         onChange?()
     }
 
-    private func run(_ verb: String, modelID: String? = nil) {
-        let command = ModelStoreCommand()
-        self.command = command
-        command.run(python: python, store: store, engine: engine,
-                    verb: verb, modelID: modelID) { [weak self] event in
-            DispatchQueue.main.async { self?.receive(event) }
+    private func download(_ id: String) {
+        let cancellation = ModelStoreCancellation()
+        self.cancellation = cancellation
+        let store = store
+        work.async { [weak self] in
+            var success = true
+            do {
+                _ = try store.download(id, cancellation: cancellation) { downloaded, total in
+                    guard total > 0 else { return }
+                    let value = Double(downloaded) / Double(total)
+                    DispatchQueue.main.async { self?.receive(.progress(min(max(value, 0), 1))) }
+                }
+            } catch {
+                success = false
+                if error as? ModelStoreError != .cancelled { logStoreError("download \(id)", error) }
+            }
+            DispatchQueue.main.async { self?.receive(.finished(success, nil)) }
         }
     }
 
-    private func receive(_ event: ModelStoreCommand.Event) {
+    private func remove(_ id: String) {
+        let store = store
+        work.async { [weak self] in
+            var success = true
+            do {
+                _ = try store.remove(id)
+            } catch {
+                success = false
+                logStoreError("remove \(id)", error)
+            }
+            DispatchQueue.main.async { self?.receive(.finished(success, nil)) }
+        }
+    }
+
+    private func receive(_ event: Event) {
         switch event {
         case let .progress(value):
             guard case .download = operation, value > fraction else { return }
             fraction = value
             onChange?()
         case let .finished(success, models):
-            command = nil
+            cancellation = nil
             switch operation {
             case let .status(previousError):
                 if let models {
@@ -1070,142 +1111,9 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
     }
 }
 
-private struct ModelStoreRecord: Decodable, Sendable {
-    enum Status: String, Decodable, Sendable {
-        case installed
-        case notInstalled = "not-installed"
-    }
-
-    let id: String
-    let name: String
-    let bytes: Int64
-    let source: String
-    let status: Status
-    let location: String?
-    let removable: Bool?
-    let available: Bool?
-    let availabilityReason: String?
-
-    var canRemove: Bool { removable == true }
-
-    var displaySize: String {
-        if bytes >= 1_000_000_000 {
-            let size = (Double(bytes) / 1e9).formatted(.number.precision(.fractionLength(0...2)))
-            return "\(size) GB"
-        }
-        if bytes >= 1_000_000 {
-            let size = (Double(bytes) / 1e6).formatted(.number.precision(.fractionLength(0)))
-            return "\(size) MB"
-        }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-}
-
-// All process launch, signalling, pipe reads, and JSON decoding stay off the main thread.
-private final class ModelStoreCommand: @unchecked Sendable {
-    enum Event: Sendable {
-        case progress(Double)
-        case finished(Bool, [ModelStoreRecord]?)
-    }
-
-    private struct Catalog: Decodable {
-        let models: [ModelStoreRecord]
-    }
-
-    private struct Update: Decodable {
-        let event: String?
-        let id: String?
-        let ok: Bool?
-        let downloadedBytes: Double?
-        let totalBytes: Double?
-        let fraction: Double?
-        let progress: Double?
-        let percent: Double?
-
-        var progressFraction: Double? {
-            if let downloadedBytes, let totalBytes, totalBytes > 0 { return downloadedBytes / totalBytes }
-            if let percent { return percent / 100 }
-            return fraction ?? progress
-        }
-    }
-
-    // Protects cancellation and the identity of the one child owned by this command.
-    private let lock = NSLock()
-    private var process: Process?
-    private var isCancelled = false
-
-    func cancel() {
-        lock.withLock {
-            isCancelled = true
-            if let process, process.isRunning { process.terminate() }
-        }
-    }
-
-    func run(python: URL, store: URL, engine: URL?, verb: String, modelID: String?,
-             report: @escaping @Sendable (Event) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let child = Process()
-            let output = Pipe()
-            child.executableURL = python
-            child.arguments = ["-I", "-B", "-u", store.path, verb] + (modelID.map { [$0] } ?? [])
-            var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
-            environment["LOCALVOICE_ENGINE"] = engine?.path
-            child.environment = environment
-            child.standardInput = FileHandle.nullDevice
-            child.standardOutput = output
-            child.standardError = FileHandle.nullDevice
-            let launched = self.lock.withLock {
-                guard !self.isCancelled, (try? child.run()) != nil else { return false }
-                self.process = child
-                return true
-            }
-            guard launched else {
-                report(.finished(false, nil))
-                return
-            }
-
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            var success = false
-            func handle(_ line: Data) {
-                guard let update = try? decoder.decode(Update.self, from: line),
-                      update.id == nil || update.id == modelID else { return }
-                if update.event == "success", update.ok == true { success = true }
-                if verb == "download", update.event == nil || update.event == "progress",
-                   let value = update.progressFraction, value.isFinite {
-                    report(.progress(min(max(value, 0), 1)))
-                }
-            }
-
-            // Keep draining malformed output so the child can still exit, but bound memory.
-            let limit = 1_048_576
-            var buffer = Data()
-            var overflow = false
-            while true {
-                let chunk = output.fileHandleForReading.availableData
-                if chunk.isEmpty { break }
-                guard !overflow else { continue }
-                buffer.append(chunk)
-                if verb != "status" {
-                    while let newline = buffer.firstIndex(of: 10) {
-                        handle(Data(buffer[..<newline]))
-                        buffer.removeSubrange(...newline)
-                    }
-                }
-                if buffer.count > limit {
-                    buffer.removeAll()
-                    overflow = true
-                }
-            }
-            if verb != "status", !buffer.isEmpty { handle(buffer) }
-            child.waitUntilExit()
-            self.lock.withLock { self.process = nil }
-            let cleanExit = child.terminationReason == .exit && child.terminationStatus == 0
-            let catalog = cleanExit && !overflow && verb == "status"
-                ? (try? decoder.decode(Catalog.self, from: buffer))?.models : nil
-            report(.finished(cleanExit && !overflow && success, catalog))
-        }
-    }
+// The library shows a short message; the reason goes to the app's log (stderr).
+private func logStoreError(_ operation: String, _ error: Error) {
+    FileHandle.standardError.write(Data("LocalVoice: model store: \(operation) failed: \(error.localizedDescription)\n".utf8))
 }
 
 #if MODEL_LIBRARY_PREVIEW || SETTINGS_PREVIEW
@@ -1214,7 +1122,7 @@ final class DemoModelLibraryBackend: NSObject, ModelLibraryBackend {
     private(set) var models = [
         ModelLibraryEntry(id: "whisper-turbo", name: "Whisper Large V3 Turbo", size: "874 MB",
                           source: "Hugging Face · ggerganov/whisper.cpp", state: .active,
-                          removable: false, bytes: 874_188_075, shared: true),
+                          removable: false, bytes: 874_188_075),
         ModelLibraryEntry(id: "whisper-turbo-q5", name: "Whisper Large V3 Turbo (Q5)", size: "574 MB",
                           source: "Hugging Face · ggerganov/whisper.cpp", state: .installed,
                           bytes: 574_041_195),

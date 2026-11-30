@@ -121,7 +121,7 @@ class NativeTests(unittest.TestCase):
                 info = runtime / "lib/python3.11/site-packages" / f"{package}-{version}.dist-info"
                 write(info / "METADATA", f"Name: {package}\nVersion: {version}\n")
                 write(info / "LICENSE")
-            for name in ("ctrlspeak/ctrlspeak.py", "ctrlspeak/localvoice_models.py",
+            for name in ("ctrlspeak/ctrlspeak.py",
                          "ctrlspeak/on.wav", "ctrlspeak/off.wav", "LocalVoice.icns",
                          "Legal/LocalVoice-LICENSE", "Legal/LocalVoice-NOTICE.md",
                          "Legal/ctrlSPEAK-LICENSE"):

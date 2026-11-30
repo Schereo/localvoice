@@ -67,6 +67,19 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   (`--parakeet-*` before); `build-dev-app.py --engine` replaces `--worker`;
   `scripts/build-engine.sh` replaces `build-parakeet.sh`. The launch.conf key
   is `engine` and the service reads `LOCALVOICE_ENGINE`.
+- The model store is native: the Model Library checks, downloads, verifies
+  and removes models in the app (Swift, URLSession and CryptoKit) instead of
+  running `localvoice_models.py`, so no Python process starts for it. The
+  catalogue, pinned revisions, SHA256s and the store location are the same.
+  Checking installed models hashes them on all cores and only once per app
+  run, and a download is not hashed again after it finished. The app
+  verifies the selected model before it starts the service and passes its
+  directory (`LOCALVOICE_MODEL_DIR`) and the engine helper; the service no
+  longer reads the store. A model directory that is incomplete or corrupt
+  shows **Download** again, which repairs it. For development,
+  `scripts/localvoice-models.swift` is the store on the command line;
+  `smoke-model.py` and `smoke-parakeet.py` take `--model-dir`.
+  `LOCALVOICE_MODELS_DIR` now only works in dev builds (and in that tool).
 
 ### Removed
 
@@ -78,6 +91,10 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
 - `mlx`, `mlx-whisper`, `tiktoken` and the packages only they needed
   (`regex`, `more-itertools`, `tqdm`) are no longer in the bundled runtime;
   no model runs in Python any more.
+- `localvoice_models.py` and its CLI, the launch.conf keys `model_python` and
+  `model_store`, and `certifi` in the runtime (only the store used it).
+  Models in the Hugging Face cache (`~/.cache/huggingface`) are no longer
+  found or used in place; download them in the Model Library.
 - The legacy Homebrew installer (`install.sh --legacy-homebrew`,
   `uninstall.sh`) and the scripts that only served it (`doctor.sh`,
   `restart.sh`, `setup-permissions.sh`), along with the launcher's

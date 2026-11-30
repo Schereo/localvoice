@@ -26,8 +26,6 @@ SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 LAUNCH_CONFIG = (
     "command=run-ctrlspeak\n"
     "overlay=../Helpers/ctrlspeak-overlay\n"
-    "model_python=runtime/bin/python3.11\n"
-    "model_store=ctrlspeak/localvoice_models.py\n"
     "managed_models=1\n"
     f"path={SYSTEM_PATH}\n"
 )
@@ -53,7 +51,7 @@ ENTRYPOINTS = (
 )
 # Every speech model runs in the engine helper; Python only orchestrates dictation.
 REQUIRED_PACKAGES = {
-    "certifi", "numpy", "pynput",
+    "numpy", "pynput",
     "pyobjc-core", "pyobjc-framework-applicationservices", "pyobjc-framework-cocoa",
     "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip",
 }
@@ -388,7 +386,7 @@ def verify(app):
             "Expected the bundle-relative launcher configuration.")
     records = inventory(app)
     require(records == manifest["files"], "Bundle files, modes or hashes differ from the manifest.")
-    for name in ("ctrlspeak/ctrlspeak.py", "ctrlspeak/localvoice_models.py", "ctrlspeak/on.wav", "ctrlspeak/off.wav",
+    for name in ("ctrlspeak/ctrlspeak.py", "ctrlspeak/on.wav", "ctrlspeak/off.wav",
                  "Legal/LocalVoice-LICENSE", "Legal/LocalVoice-NOTICE.md", "LocalVoice.icns",
                  "run-ctrlspeak"):
         require(f"{RESOURCES}/{name}" in records, f"Missing staged asset: {name}")
@@ -470,8 +468,6 @@ def stage(args):
         (app / "Contents/MacOS").mkdir()
         (app / "Contents/Helpers").mkdir()
         copy_source(source, work, resources / "ctrlspeak", notices)
-        require((resources / "ctrlspeak/localvoice_models.py").is_file(),
-                "The LocalVoice model store is missing from the patch set.")
         extract(runtime, app / RUNTIME, allow_links=True)
         packages = runtime_packages(app / RUNTIME)
         for name in ("LICENSE", "NOTICE.md"):
@@ -522,6 +518,7 @@ def stage(args):
         # Without Sparkle on the search path the updater compiles to its stub: this app has none.
         compile_swift(
             ["ctrlspeak-launcher.swift", "localvoice-model-library.swift",
+             "localvoice-model-catalog.swift", "localvoice-model-store.swift",
              "localvoice-updater.swift", "localvoice-shortcuts.swift",
              "localvoice-shortcut-recorder.swift", "ctrlspeak-overlay.swift"],
             app / ENTRYPOINTS[0], "-parse-as-library", "-D", "OVERLAY_EMBEDDED",

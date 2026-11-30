@@ -445,7 +445,7 @@ def run_app(args):
 
         if managed:
             # Set this before importing the backend or anything that uses Hub
-            # constants. The separately launched model library fetch is unaffected.
+            # constants. Models are downloaded and verified by the app.
             os.environ["HF_HUB_OFFLINE"] = "1"
             try:
                 managed_model_path = resolve_managed_model(model_id)

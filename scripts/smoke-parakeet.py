@@ -32,12 +32,13 @@ class Samples:
 def main():
     patch_dir = Path(__file__).resolve().parents[1] / "patches/ctrlspeak-1.8.0"
     sys.path.insert(0, str(patch_dir))
-    from localvoice_models import resolve_model
     from models.parakeet_coreml import NEMOTRON_UNIFIED, NemotronUnifiedCoreMLModel, ParakeetCoreMLModel, VARIANTS
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=list(VARIANTS))
     parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--model-dir", type=Path, required=True,
+                        help="the verified model directory (localvoice-models resolve MODEL)")
     parser.add_argument("--wav", type=Path, action="append", required=True, help="16 kHz mono PCM16 WAV (repeatable)")
     parser.add_argument("--expect", action="append", help="Expected phrase per WAV, case-insensitive")
     parser.add_argument("--language", action="append", choices=["auto", "de", "en"],
@@ -60,7 +61,9 @@ def main():
         clips.append(Samples(array.array("f", (i / 32768 for i in pcm))))
 
     provider = NemotronUnifiedCoreMLModel if args.model == NEMOTRON_UNIFIED else ParakeetCoreMLModel
-    decoder = provider(args.model, resolve_model(args.model), worker=args.worker.resolve())
+    if not args.model_dir.is_dir():
+        parser.error(f"not a directory: {args.model_dir}")
+    decoder = provider(args.model, args.model_dir.resolve(), worker=args.worker.resolve())
     if provider is NemotronUnifiedCoreMLModel:
         # Start in the first clip's language instead of reading the service state.
         decoder.language = (args.language or ["auto"])[0]
