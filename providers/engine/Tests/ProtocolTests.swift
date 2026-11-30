@@ -386,6 +386,36 @@ enum ProtocolTests {
         for index in 8_000..<9_600 { burst[index] = index % 2 == 0 ? 0.02 : -0.02 }
         expect(!WhisperRules.isSilent(burst), "one 100 ms frame at speech level must be decoded")
         expect(WhisperRules.isSilent([]), "no samples are silent")
+
+        // The same gate per segment. 40 s: speech level up to 38.2 s, then quiet.
+        func tone(_ seconds: Double, of total: Double) -> [Float] {
+            (0..<Int(total * 16_000)).map { $0 < Int(seconds * 16_000) ? ($0 % 2 == 0 ? 0.05 : -0.05) : 0 }
+        }
+        func segment(_ text: String, _ start: Int, _ end: Int) -> WhisperRules.Segment {
+            WhisperRules.Segment(text: text, start: start, end: end, noSpeechProb: 0)
+        }
+        let long = tone(38.2, of: 40)
+        let spoken = [segment(" Erster Satz.", 0, 2_800), segment(" Zweiter Satz.", 2_800, 3_800)]
+        // What Whisper reads into the quiet end: nothing at speech level in its span.
+        expect(WhisperRules.droppingUnvoiced(spoken + [segment(" Vielen Dank.", 3_900, 3_990)], samples: long) == spoken,
+               "a segment over silence must be dropped")
+        // A leftover that only holds the tail of the last word (0.2 s) is dropped too …
+        expect(WhisperRules.droppingUnvoiced(spoken + [segment(" Thank you.", 3_800, 3_900)], samples: long) == spoken,
+               "a leftover with 0.2 s at speech level must be dropped")
+        // … one with 0.3 s is a word, and so is anything before the last five seconds.
+        let word = spoken.dropLast() + [segment(" Zweiter", 2_800, 3_790), segment(" Satz.", 3_790, 3_900)]
+        expect(WhisperRules.droppingUnvoiced(Array(word), samples: long) == Array(word), "0.3 s at speech level is kept")
+        let early = [segment(" Ja.", 0, 20), segment(" Nein.", 3_000, 3_010), segment(" Ende.", 3_300, 3_820)]
+        expect(WhisperRules.droppingUnvoiced(early, samples: long) == early, "short segments outside a leftover are kept")
+        // Up to one window nothing but silence is dropped, and a segment without a span stays.
+        let quick = tone(9.1, of: 10)
+        let brief = [segment(" Hallo.", 0, 800), segment(" Ja.", 900, 990), segment(" Danke.", 950, 1_000),
+                     segment(" Ohne Zeit.", 1_000, 1_000), segment(" Zu spät.", 1_200, 1_300)]
+        expect(WhisperRules.droppingUnvoiced(brief, samples: quick).map(\.text) == [" Hallo.", " Ja.", " Ohne Zeit.", " Zu spät."],
+               "wrong gate for a short request")
+        let only = [segment(" Thank you.", 3_800, 3_900)]
+        expect(WhisperRules.droppingUnvoiced(only, samples: long) == only, "the only segment is not a leftover")
+        expect(WhisperRules.droppingUnvoiced([], samples: long).isEmpty, "no segments stay none")
     }
 
     static func testWhisperBPE() {
@@ -483,6 +513,21 @@ enum ProtocolTests {
                "the end of the span must be clamped")
         expect(WhisperRules.repairAudio(samples, start: 1_000, end: 1_100) == nil, "a span outside the audio has no samples")
         expect(WhisperRules.repairAudio(samples, start: 300, end: 300) == nil, "an empty span has no samples")
+
+        // What the repair returns is timed from its own audio; the silence gate reads the
+        // request. Speech at 20 s to 22 s of a quiet request, repaired, must survive it.
+        func piece(_ text: String, _ start: Int, _ end: Int) -> WhisperRules.Segment {
+            WhisperRules.Segment(text: text, start: start, end: end, noSpeechProb: 0)
+        }
+        var request = [Float](repeating: 0, count: 30 * 16_000)
+        for index in (20 * 16_000)..<(22 * 16_000) { request[index] = index % 2 == 0 ? 0.05 : -0.05 }
+        let looped = piece(" TN, TN, TN", 2_000, 2_200)
+        let retry = [piece(" Erster", 0, 90), piece(" Satz.", 90, 260)]
+        let placed = WhisperRules.placing(retry, in: looped)
+        expect(placed == [piece(" Erster", 2_000, 2_090), piece(" Satz.", 2_090, 2_200)],
+               "a repair must be timed in the request and end with its segment")
+        expect(WhisperRules.droppingUnvoiced(placed, samples: request) == placed, "a repaired segment was gated on other audio")
+        expect(WhisperRules.droppingUnvoiced(retry, samples: request).isEmpty, "the test does not tell the two timings apart")
     }
 
     static func testModelFile() throws {

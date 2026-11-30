@@ -449,23 +449,70 @@ enum WhisperRules {
         return audio
     }
 
+    /// The segments of a repair, whose times count from the start of the repaired
+    /// segment's audio, moved to where that audio lies in the request and kept inside it
+    /// (the padding of a short repair is not part of the request).
+    static func placing(_ retry: [Segment], in segment: Segment) -> [Segment] {
+        retry.map { piece in
+            var placed = piece
+            placed.start = min(segment.start + max(piece.start, 0), segment.end)
+            placed.end = min(segment.start + max(piece.end, 0), segment.end)
+            return placed
+        }
+    }
+
     /// The loudest 100 ms frame must reach this RMS (about -40 dBFS, the level LocalVoice's
     /// recorder treats as speech without its VAD) for a request to be decoded at all.
     static let silenceRMS: Float = 0.01
 
+    /// Whether at least `count` 100 ms frames reach speech level.
+    static func hasSpeech(_ samples: ArraySlice<Float>, frames count: Int = 1, frame: Int = 1_600) -> Bool {
+        var found = 0
+        var index = samples.startIndex
+        while index < samples.endIndex {
+            let end = min(index + frame, samples.endIndex)
+            var sum: Float = 0
+            for sample in samples[index..<end] { sum += sample * sample }
+            if (sum / Float(end - index)).squareRoot() >= silenceRMS {
+                found += 1
+                if found >= count { return true }
+            }
+            index = end
+        }
+        return false
+    }
+
     /// Whisper Large V3 Turbo never scores silence as non-speech (its no-speech probability
     /// stays near 1e-10, in mlx-whisper too) and reads "Vielen Dank." or "Thank you." into
     /// it. Audio without a single frame at speech level is therefore not decoded.
-    static func isSilent(_ samples: [Float], frame: Int = 1_600) -> Bool {
-        var index = 0
-        while index < samples.count {
-            let end = min(index + frame, samples.count)
-            var sum: Float = 0
-            for sample in samples[index..<end] { sum += sample * sample }
-            if (sum / Float(end - index)).squareRoot() >= silenceRMS { return false }
-            index = end
-        }
-        return true
+    static func isSilent(_ samples: [Float]) -> Bool {
+        !hasSpeech(samples[...])
+    }
+
+    /// `whisper_full` decodes what is left after a window's last timestamp as a window of
+    /// its own, and one shorter than this (centiseconds) without the prompt or the text so
+    /// far. When that leftover is the quiet end of a recording, Whisper writes "Thank you."
+    /// or "Vielen Dank." there.
+    static let leftoverWindow = 500
+    /// What a segment from such a leftover must hold to count: 0.3 s at speech level, more
+    /// than the tail of the previous word.
+    static let leftoverSpeechFrames = 3
+    /// Requests up to one window are decoded as they always were.
+    static let window = 3_000
+
+    /// The silence gate per segment: one whose own time span has no frame at speech level
+    /// is dropped, and in a request longer than one window so is one that starts in the
+    /// last five seconds, after other text, with less than 0.3 s at speech level. A segment
+    /// without a span is kept.
+    static func droppingUnvoiced(_ segments: [Segment], samples: [Float]) -> [Segment] {
+        let total = samples.count / 160
+        return segments.enumerated().filter { index, segment in
+            let start = min(max(segment.start, 0) * 160, samples.count)
+            let end = min(max(segment.end, 0) * 160, samples.count)
+            guard end > start else { return true }
+            let leftover = index > 0 && total > window && segment.start >= total - leftoverWindow
+            return hasSpeech(samples[start..<end], frames: leftover ? leftoverSpeechFrames : 1)
+        }.map(\.element)
     }
 }
 
