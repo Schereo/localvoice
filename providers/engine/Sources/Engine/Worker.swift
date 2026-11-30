@@ -21,12 +21,15 @@ enum Worker {
         var finish: () -> Void = {}
         do {
             let arguments = CommandLine.arguments
+            // Whisper also takes the model file's name and size in the directory, as the
+            // caller's manifest pins them; without them it takes the one ggml-*.bin there.
             // Nemotron Unified takes its language, which it loads with the encoder.
-            guard arguments.count == 3 || (arguments.count == 4 && arguments[1] == "nemotron-unified"),
+            let usage = "Usage: localvoice-engine <ultra|redux|nemotron-unified|qwen|whisper> <absolute model directory>"
+                + " [<Whisper model file> <its size in bytes> | <Nemotron Unified language: de|en|auto>]"
+            guard arguments.count == 3 || (arguments.count == 5 && arguments[1] == "whisper")
+                    || (arguments.count == 4 && arguments[1] == "nemotron-unified"),
                   arguments[2].hasPrefix("/") else {
-                throw WorkerError.message(
-                    "Usage: localvoice-engine <ultra|redux|nemotron-unified|qwen|whisper> <absolute model directory>"
-                        + " [<Nemotron Unified language: de|en|auto>]")
+                throw WorkerError.message(usage)
             }
             let variant = arguments[1]
             let directory = URL(fileURLWithPath: arguments[2], isDirectory: true)
@@ -43,7 +46,12 @@ enum Worker {
                 }
                 reader = LineReader(limit: QwenRequest.maximumLineBytes)
             case "whisper":
-                let session = try WhisperSession.load(from: directory)
+                var pinned: (file: String, size: Int64)?
+                if arguments.count == 5 {
+                    guard let size = Int64(arguments[4]), size > 0 else { throw WorkerError.message(usage) }
+                    pinned = (arguments[3], size)
+                }
+                let session = try WhisperSession.load(from: directory, file: pinned?.file, size: pinned?.size)
                 handle = { data in
                     let request = try WhisperRequest.decode(data)
                     let transcript = try session.transcribe(request)

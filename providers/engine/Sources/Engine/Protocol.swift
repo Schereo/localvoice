@@ -233,6 +233,52 @@ enum HeaderedFrame {
     }
 }
 
+/// The one model file the caller names, opened so that what is loaded is that file and
+/// nothing else: by name inside the model directory, never through a symbolic link, a
+/// regular file of the expected size. The helper reads the model from this descriptor,
+/// so a file swapped in afterwards under the same or another name is not picked up.
+enum ModelFile {
+    static func open(_ name: String, in directory: URL, expectedSize: Int64?) throws -> Int32 {
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else {
+            throw WorkerError.message("Invalid model file name")
+        }
+        let folder = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard folder >= 0 else { throw WorkerError.message("Cannot open the model directory at \(directory.path)") }
+        defer { close(folder) }
+        let file = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else {
+            throw WorkerError.message(errno == ELOOP
+                ? "The model file \(name) is a symbolic link"
+                : "Missing model file \(name) in \(directory.path)")
+        }
+        var info = stat()
+        guard fstat(file, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(file)
+            throw WorkerError.message("The model file \(name) is not a regular file")
+        }
+        if let expectedSize, Int64(info.st_size) != expectedSize {
+            close(file)
+            throw WorkerError.message("The model file \(name) has \(info.st_size) bytes, expected \(expectedSize)")
+        }
+        // Reads block as usual from here on; O_NONBLOCK only kept the open from waiting.
+        _ = fcntl(file, F_SETFL, fcntl(file, F_GETFL) & ~O_NONBLOCK)
+        return file
+    }
+
+    /// The directory's one `ggml-*.bin`, for callers that name none (the command-line
+    /// tools); the app always names its catalog's file.
+    static func onlyWhisperModel(in directory: URL) throws -> String {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let models = names.filter { $0.hasPrefix("ggml-") && $0.hasSuffix(".bin") }
+        guard models.count == 1 else {
+            throw WorkerError.message(models.isEmpty
+                ? "Missing Whisper model (ggml-*.bin) in \(directory.path)"
+                : "More than one Whisper model in \(directory.path)")
+        }
+        return models[0]
+    }
+}
+
 /// One Whisper request: at most 30 seconds of PCM, the language and the prompt (the
 /// vocabulary as plain text; the helper tokenizes and caps it).
 struct WhisperRequest: Equatable {
@@ -372,6 +418,25 @@ enum WhisperRules {
             .joined(separator: " ")
     }
 
+    /// A loop repair decodes at least this much audio: whisper.cpp skips input of 100 ms
+    /// or less and reports success with no segments, which would erase the segment.
+    static let repairMinimumSamples = 16_000
+
+    /// The audio of one segment (`start`..<`end` in centiseconds) cut out of the request,
+    /// padded with silence to the repair minimum; nil when the span holds no audio. The
+    /// repair decodes exactly this, so it can neither hear nor repeat what follows the
+    /// segment (the encoder always reads a whole 30-second window from where it starts).
+    static func repairAudio(_ samples: [Float], start: Int, end: Int) -> [Float]? {
+        let from = max(0, start * 160)
+        let to = min(samples.count, end * 160)
+        guard from < to else { return nil }
+        var audio = Array(samples[from..<to])
+        if audio.count < repairMinimumSamples {
+            audio.append(contentsOf: [Float](repeating: 0, count: repairMinimumSamples - audio.count))
+        }
+        return audio
+    }
+
     /// The loudest 100 ms frame must reach this RMS (about -40 dBFS, the level LocalVoice's
     /// recorder treats as speech without its VAD) for a request to be decoded at all.
     static let silenceRMS: Float = 0.01
@@ -415,20 +480,94 @@ struct WhisperBPE {
         Self.pieces(text).flatMap { encode(piece: Array($0.utf8)) }
     }
 
+    /// Tiktoken's merge order (always the lowest-ranked pair, the leftmost of equals) in
+    /// O(n log n): the parts are a linked list, the candidate pairs a heap, and a pair
+    /// whose parts have changed since it was queued is skipped when it comes up. Scanning
+    /// every pair again after each merge took seconds for one long piece.
     private func encode(piece: [UInt8]) -> [Int] {
         if let whole = ranks[piece] { return [whole] }
+        let count = piece.count
         var parts = piece.map { [$0] }
-        while parts.count > 1 {
-            var best: (index: Int, rank: Int)?
-            for index in 0..<(parts.count - 1) {
-                if let rank = ranks[parts[index] + parts[index + 1]], rank < (best?.rank ?? .max) {
-                    best = (index, rank)
-                }
-            }
-            guard let (index, _) = best else { break }
-            parts[index] += parts.remove(at: index + 1)
+        var next = Array(1...count)             // count: the end
+        var previous = Array(-1..<(count - 1))  // -1: the start
+        var alive = [Bool](repeating: true, count: count)
+        var version = [Int](repeating: 0, count: count)
+        var heap = PairHeap()
+        func candidate(_ left: Int) -> PairHeap.Pair? {
+            let right = next[left]
+            guard right < count, let rank = ranks[parts[left] + parts[right]] else { return nil }
+            return PairHeap.Pair(rank: rank, left: left, right: right,
+                                 leftVersion: version[left], rightVersion: version[right])
         }
-        return parts.compactMap { ranks[$0] }
+        for index in 0..<(count - 1) {
+            if let pair = candidate(index) { heap.push(pair) }
+        }
+        while let pair = heap.pop() {
+            let (left, right) = (pair.left, pair.right)
+            guard alive[left], alive[right], next[left] == right,
+                  version[left] == pair.leftVersion, version[right] == pair.rightVersion else { continue }
+            parts[left] += parts[right]
+            parts[right] = []
+            alive[right] = false
+            version[left] += 1
+            next[left] = next[right]
+            if next[right] < count { previous[next[right]] = left }
+            if previous[left] >= 0, let pair = candidate(previous[left]) { heap.push(pair) }
+            if let pair = candidate(left) { heap.push(pair) }
+        }
+        var tokens: [Int] = []
+        var index = 0
+        while index < count {
+            if let token = ranks[parts[index]] { tokens.append(token) }
+            index = next[index]
+        }
+        return tokens
+    }
+}
+
+/// A binary min-heap of merge candidates, ordered by rank, then by position.
+private struct PairHeap {
+    struct Pair {
+        let rank: Int
+        let left: Int
+        let right: Int
+        let leftVersion: Int
+        let rightVersion: Int
+
+        func precedes(_ other: Pair) -> Bool {
+            rank != other.rank ? rank < other.rank : left < other.left
+        }
+    }
+
+    private var items: [Pair] = []
+
+    mutating func push(_ pair: Pair) {
+        items.append(pair)
+        var child = items.count - 1
+        while child > 0 {
+            let parent = (child - 1) / 2
+            guard items[child].precedes(items[parent]) else { break }
+            items.swapAt(child, parent)
+            child = parent
+        }
+    }
+
+    mutating func pop() -> Pair? {
+        guard let first = items.first else { return nil }
+        let last = items.removeLast()
+        guard !items.isEmpty else { return first }
+        items[0] = last
+        var parent = 0
+        while true {
+            let left = 2 * parent + 1, right = left + 1
+            var smallest = parent
+            if left < items.count, items[left].precedes(items[smallest]) { smallest = left }
+            if right < items.count, items[right].precedes(items[smallest]) { smallest = right }
+            if smallest == parent { break }
+            items.swapAt(parent, smallest)
+            parent = smallest
+        }
+        return first
     }
 }
 

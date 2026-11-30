@@ -15,6 +15,9 @@ enum ProtocolTests {
         try testWhisperFrames()
         testWhisperRules()
         testWhisperBPE()
+        testWhisperBPEAgainstReference()
+        testWhisperRepairAudio()
+        try testModelFile()
         try await testSession()
         print("Engine protocol tests passed")
     }
@@ -369,6 +372,126 @@ enum ProtocolTests {
         expect(bpe.encode("") == [], "empty text must have no tokens")
         let umlaut = bpe.encode("ö")
         expect(umlaut == Array("ö".utf8).map { 1_000 + Int($0) }, "unmerged bytes must stay single-byte tokens")
+    }
+
+    /// The merge loop as tiktoken writes it: after every merge, scan all pairs again and
+    /// take the lowest rank, the leftmost of equals. Slow, and the reference.
+    static func referenceBPE(_ piece: [UInt8], _ ranks: [[UInt8]: Int]) -> [Int] {
+        if let whole = ranks[piece] { return [whole] }
+        var parts = piece.map { [$0] }
+        while parts.count > 1 {
+            var best: (index: Int, rank: Int)?
+            for index in 0..<(parts.count - 1) {
+                if let rank = ranks[parts[index] + parts[index + 1]], rank < (best?.rank ?? .max) {
+                    best = (index, rank)
+                }
+            }
+            guard let (index, _) = best else { break }
+            parts[index] += parts.remove(at: index + 1)
+        }
+        return parts.compactMap { ranks[$0] }
+    }
+
+    static func testWhisperBPEAgainstReference() {
+        // A vocabulary with overlapping merges of every length, so the order of merges
+        // decides the result: runs of one letter, and tokens that share prefixes.
+        var ranks: [[UInt8]: Int] = [:]
+        for byte in UInt8.min...UInt8.max { ranks[[byte]] = 10_000 + Int(byte) }
+        var rank = 0
+        var generator = SystemRandomNumberGenerator()
+        for length in 2...6 {
+            for _ in 0..<120 {
+                let token = (0..<length).map { _ in UInt8(ascii: "a") + UInt8.random(in: 0..<4, using: &generator) }
+                if ranks[token] == nil {
+                    ranks[token] = rank
+                    rank += 1
+                }
+            }
+        }
+        for (index, run) in ["aa", "aaaa", "aaa", "aaaaaaaa", "bb", "ab", "ba", "abab"].enumerated() {
+            ranks[Array(run.utf8)] = rank + index
+        }
+        let bpe = WhisperBPE(ranks: ranks)
+        var words = ["a", "aa", "aaa", "aaaaa", "abababab", "bbbbbbbbb", "aabbaabb", "dcba", "ö", "aöa"]
+        for _ in 0..<400 {
+            let length = Int.random(in: 1...60, using: &generator)
+            words.append(String((0..<length).map { _ in "abcd".randomElement(using: &generator)! }))
+        }
+        for word in words {
+            let expected = referenceBPE(Array(word.utf8), ranks)
+            expect(bpe.encode(word) == expected, "BPE differs from the reference for \(word)")
+        }
+        // The largest prompt the protocol allows as one piece. The scan-again loop took
+        // seconds here, on every request.
+        let long = String(repeating: "a", count: WhisperRequest.maximumPromptBytes)
+        let started = Date()
+        let tokens = bpe.encode(long)
+        let elapsed = Date().timeIntervalSince(started)
+        expect(elapsed < 0.5, "encoding a 16 KiB piece took \(elapsed) s")
+        expect(!tokens.isEmpty, "a long piece has tokens")
+        expect(bpe.encode(String(long.prefix(2_000))) == referenceBPE(Array(long.prefix(2_000).utf8), ranks),
+               "BPE differs from the reference for a long run")
+    }
+
+    static func testWhisperRepairAudio() {
+        // Ten seconds: a looped segment from 2 s to 4 s, clean speech after 5 s.
+        var samples = [Float](repeating: 0.1, count: 160_000)
+        for index in 80_000..<160_000 { samples[index] = 0.9 }
+        let crop = WhisperRules.repairAudio(samples, start: 200, end: 400)
+        expect(crop?.count == 32_000, "the repair must decode the segment's own audio only")
+        expect(crop?.allSatisfy { $0 == 0.1 } == true, "the repair saw audio from outside its segment")
+        // Whisper.cpp skips 100 ms or less: a short segment is padded with silence.
+        let short = WhisperRules.repairAudio(samples, start: 100, end: 108)
+        expect(short?.count == WhisperRules.repairMinimumSamples, "a short repair must be padded")
+        expect(short.map { Array($0[..<1_280]) } == [Float](repeating: 0.1, count: 1_280)
+               && short?[1_280...].allSatisfy { $0 == 0 } == true, "wrong padding")
+        // Clamped to the request, and nothing for a span outside it.
+        expect(WhisperRules.repairAudio(samples, start: 900, end: 1_200)?.prefix(16_000).allSatisfy { $0 == 0.9 } == true,
+               "the end of the span must be clamped")
+        expect(WhisperRules.repairAudio(samples, start: 1_000, end: 1_100) == nil, "a span outside the audio has no samples")
+        expect(WhisperRules.repairAudio(samples, start: 300, end: 300) == nil, "an empty span has no samples")
+    }
+
+    static func testModelFile() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("localvoice-model-file-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = directory.appendingPathComponent("ggml-pinned.bin")
+        try Data("pinned model".utf8).write(to: model)
+        func refused(_ name: String, size: Int64? = nil, _ message: String) {
+            do {
+                close(try ModelFile.open(name, in: directory, expectedSize: size))
+            } catch WorkerError.message {
+                return
+            } catch {}
+            preconditionFailure(message)
+        }
+        let descriptor = try ModelFile.open("ggml-pinned.bin", in: directory, expectedSize: 12)
+        var buffer = [UInt8](repeating: 0, count: 32)
+        expect(read(descriptor, &buffer, 32) == 12 && Array(buffer[..<12]) == Array("pinned model".utf8),
+               "the named file must be the one that is read")
+        close(descriptor)
+        try expect(ModelFile.onlyWhisperModel(in: directory) == "ggml-pinned.bin", "wrong lone model")
+
+        // Replaced while the app runs: by a file of another name, by a link, by other bytes.
+        try Data("another conversion".utf8).write(to: directory.appendingPathComponent("ggml-other.bin"))
+        refused("ggml-missing.bin", "a missing model file was opened")
+        refused("ggml-pinned.bin", size: 13, "a model file of the wrong size was opened")
+        refused("../ggml-pinned.bin", "a path was accepted as a model file name")
+        refused("", "an empty model file name was accepted")
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("ggml-link.bin"),
+                                                   withDestinationURL: model)
+        refused("ggml-link.bin", "a symbolic link was followed")
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("ggml-folder.bin"),
+                                                withIntermediateDirectories: false)
+        refused("ggml-folder.bin", "a directory was opened as the model")
+        // The named file is still the one opened, whatever else has appeared beside it.
+        close(try ModelFile.open("ggml-pinned.bin", in: directory, expectedSize: 12))
+        do {
+            _ = try ModelFile.onlyWhisperModel(in: directory)
+            preconditionFailure("a directory with several models has no lone model")
+        } catch WorkerError.message {}
     }
 
     static func testQwenRepetitions() {

@@ -3782,8 +3782,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     }
 
     private static func allowedModel(_ id: String) -> Bool {
-        [defaultModel, "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux", "nemotron-unified-0.6b",
-         "qwen3-asr-1.7b"].contains(id)
+        [defaultModel, "whisper-turbo-q5", "parakeet-v3", "parakeet-ultra", "parakeet-redux",
+         "nemotron-streaming", "qwen3-asr-1.7b"].contains(id)
     }
 
     func begin() {
@@ -4096,7 +4096,21 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private func launch(_ model: String, directory: URL, engine: URL) {
         guard !stopping else { return }
         let settings = DictationSettings(read: readSetting)
+        // The helper is started more than once (after an idle unload, after a crash), and
+        // the model may have changed on disk since it was verified above: every start
+        // verifies it again (unchanged files are not hashed twice), and Whisper is told
+        // which file to open instead of taking whatever ggml file it finds.
+        let store = modelStore
+        var pinned: [String] = []
+        if SpeechBackends.variant(for: model) == "whisper" {
+            guard let assets = try? store.model(model).assets, assets.count == 1 else {
+                failedStart(model)
+                return
+            }
+            pinned = [assets[0].name, "\(assets[0].size)"]
+        }
         guard let backend = SpeechBackends.make(model: model, directory: directory, helper: engine,
+                                                arguments: pinned, verify: { _ = try store.resolve(model) },
                                                 language: { settings.language(for: model) },
                                                 vocabulary: { settings.vocabulary }),
               let mic = config["mic"] else {
