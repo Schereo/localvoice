@@ -136,7 +136,7 @@ extension DictationShortcut {
         var values = [(configKey, shortcut.configValue)]
         if case let .taps(taps) = shortcut { values.append(("hotkey", taps.configValue)) }
         // One replacement of the file: never a new dictate beside a stale hotkey.
-        guard writeConfigValues(values) else { return false }
+        guard writeSettings(values) else { return false }
         NotificationCenter.default.post(name: .localVoiceShortcutsChanged, object: nil)
         return true
     }

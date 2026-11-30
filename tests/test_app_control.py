@@ -50,6 +50,18 @@ class AppControlTests(unittest.TestCase):
         self.assertEqual(calls, ["toggle", "discard", "finish"])
         self.assertFalse(gone.is_set())
 
+    def test_set_gets_the_rest_of_the_line_as_utf8(self):
+        received, done = [], threading.Event()
+        commands = {
+            "set": received.append,
+            "finish": done.set,
+        }
+        self.control.start(commands, on_eof=lambda: None, fd=self.service_fd)
+        self.assertEqual(self.replies.readline(), b"ready\n")
+        self.app.sendall("set vocabulary Müller, C#, Ada\nset microphone\nfinish\n".encode("utf-8"))
+        self.assertTrue(done.wait(2))
+        self.assertEqual(received, ["vocabulary Müller, C#, Ada", "microphone"])
+
     def test_failing_command_does_not_stop_the_channel(self):
         done = threading.Event()
 

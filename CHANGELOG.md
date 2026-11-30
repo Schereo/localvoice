@@ -24,6 +24,8 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   one is hold-to-talk). Config key `dictate-mode`.
 - **Settings › Recording › Sounds** turns off the short sounds that mark the
   start and end of a recording (config key `sounds`, on by default).
+- **Settings › General › Appearance**: System, Light or Dark for every
+  LocalVoice window and the recording pill.
 - **Nemotron Unified 0.6B** (626 MB), NVIDIA's newest small model for 25
   European languages and the successor to Parakeet TDT 0.6B v3 and Nemotron 3.5
   ASR Streaming. It runs offline on the Neural Engine in the Core ML worker and,
@@ -46,6 +48,11 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
 - The language badge on the recording pill and the `compact` setting that hid
   it. LocalVoice.app never showed the badge; it was left over from the legacy
   install. The language is chosen per model in Settings.
+- The config file `~/.config/localvoice/config`, its **Open Config File…**
+  link and Cmd+, while recording. Settings are now kept in the app's macOS
+  user defaults (`com.localvoice.app`); the keys are the same, and
+  `defaults write` changes them from Terminal ([configuration](docs/configuration.md)).
+  An existing config file is not read; set your choices again in Settings.
 
 ### Changed
 

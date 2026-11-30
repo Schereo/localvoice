@@ -1,33 +1,26 @@
 # Configuration reference
 
 Use **Settings…** in the LocalVoice menu for the shortcuts, microphone,
-vocabulary, live preview, standby, media pause, sounds, the menu bar icon, and launch
-at login. Set the dictation language per model in its **Models** section. Apart from
-launch at login, which macOS keeps, these choices are stored in one
-plain-text file:
+vocabulary, live preview, standby, media pause, sounds, the appearance, the
+menu bar icon, idle unloading and launch at login. Set the dictation language
+per model in its **Models** section. Changes made in Settings apply at once.
 
+LocalVoice keeps these choices in its macOS user defaults (domain
+`com.localvoice.app`), except launch at login, which macOS keeps. Every value
+is a string, so you can read and change them in Terminal as well:
+
+```sh
+defaults read com.localvoice.app                       # everything set so far
+defaults write com.localvoice.app vocabulary "Ada, MLX, LocalVoice"
+defaults delete com.localvoice.app vocabulary          # back to the default
 ```
-~/.config/localvoice/config
-```
 
-The service creates it on first start. For advanced edits, click **Open
-Config File…** at the bottom of Settings or run
-`open -t ~/.config/localvoice/config`.
+**A `defaults write` from Terminal applies at the next launch of LocalVoice**
+(quit it from the menu bar and open it again). Unknown keys are ignored, and
+an invalid value falls back to the default rather than breaking anything.
 
-**Edits apply within a couple of seconds, no restart needed.** The service
-watches the file: hotkey and mic-standby changes take effect immediately.
-
-## Format
-
-`key = value`, one per line. Lines starting with `#` are comments; unknown
-keys are ignored. Invalid values fall back to the default rather than breaking
-anything.
-
-```ini
-# Example: double-tap Cmd, open the microphone only for dictation
-hotkey = cmd,2
-mic-standby = off
-```
+The app hands the speech service the settings it needs when it starts it and
+sends each change while it runs; the service has no file of its own.
 
 ## Keys
 
@@ -36,7 +29,7 @@ mic-standby = off
 | `dictate` | tap gesture, modifiers or key combination | `hotkey` | LocalVoice.app: starts and stops dictation |
 | `dictate-mode` | `toggle` · `hold` · `hybrid` | `toggle` | LocalVoice.app: how `dictate` behaves |
 | `hotkey` | `<modifier>,<taps>` | `ctrl,3` | The recording toggle gesture (and `dictate`'s fallback) |
-| `language` | `de` · `en` · `auto` | `de` | Legacy installs only: transcription language |
+| `language` | `de` · `en` · `auto` | `de` | The service run without the app only: transcription language |
 | `language.<model-id>` | `auto` · `de` · `en` | `auto` | Dictation language for Whisper, Nemotron or Qwen3-ASR |
 | `mic-standby` | `on` · `off` | `off` | Keep the microphone open while idle |
 | `microphone` | `built-in` · `system` · name | `built-in` | Which microphone records |
@@ -45,6 +38,8 @@ mic-standby = off
 | `vocabulary` | comma-separated words | empty | Words the transcriber should spell correctly |
 | `live-preview` | `on` · `off` | `off` | Show the transcript in the pill while you speak |
 | `sounds` | `on` · `off` | `on` | Play the start and stop sounds of a recording |
+| `idle-unload` | `off` · minutes (`5`, `15`, `30`, `60`) | `off` | Unload the model after that long without dictation |
+| `appearance` | `system` · `light` · `dark` | `system` | Light or dark windows and pill, or follow macOS |
 
 ### `hotkey`
 
@@ -110,10 +105,8 @@ Nemotron Unified loads the language with its encoder, so changing it restarts
 the Core ML worker once (a few seconds).
 Choices for Whisper, Nemotron and Qwen3-ASR are stored per model (for example,
 `language.whisper-turbo-q4 = de`) and apply to the next dictation. Parakeet
-does not accept a language hint. The old global `language` key is used only
-by legacy installs and remains untouched.
-
-Legacy installs still support:
+does not accept a language hint. The global `language` key is read only by
+the service when it runs without the app, which supports:
 
 - `de` / `en` — transcribe everything as German / English.
 - `auto` — Whisper detects the language per recording, deliberately restricted
@@ -144,8 +137,7 @@ default, so dictation keeps working. Changes apply from the next recording
 
 `on` (default) shows the LocalVoice icon in the menu bar, with Settings, Models,
 permission setup, restart, and quit.
-`off` hides the icon; like everything here it takes effect within seconds.
-Settings has the same switch. With the icon hidden, open LocalVoice again
+`off` hides the icon. Settings has the same switch. With the icon hidden, open LocalVoice again
 to get back to Settings.
 
 ### `pause-media`
@@ -211,10 +203,13 @@ the price of an always-lit indicator. Idle audio is held only as a rolling
 0.45 s in memory and never stored or sent anywhere. Details:
 [usage.md](usage.md#microphone-standby).
 
-## Migration from pre-1.2 versions
+### `idle-unload`
 
-Older versions kept single-value files under `~/.config/ctrlspeak` (`hotkey`,
-`language`, `mic-standby`). On its first start, version 1.2 folds their values
-into the new config file; until then they are still honoured as a fallback.
-`~/.config/ctrlspeak` itself remains in use for the service's internal state
-(installed version, the single-instance lock).
+`off` (default) keeps the model in memory while LocalVoice runs. A number of
+minutes unloads it after that long without a dictation, which frees about
+1 GB of memory. The next hotkey press loads it again in the background.
+
+### `appearance`
+
+`system` (default) follows macOS. `light` and `dark` fix every LocalVoice
+window and the recording pill to that look, whatever macOS uses.

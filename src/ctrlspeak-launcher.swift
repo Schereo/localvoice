@@ -1205,7 +1205,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
             case let .starting(model):
                 footer("Starting dictation", "Loading \(model)…", "Done")
             case .ready:
-                let menuBar = ["on", "true", "1", "yes"].contains(readConfigValue("menubar")?.lowercased() ?? "on")
+                let menuBar = ["on", "true", "1", "yes"].contains(readSetting("menubar")?.lowercased() ?? "on")
                 footer("Ready to dictate", dictationHowTo()
                        + (menuBar ? " Settings are under the LocalVoice icon in the menu bar." : ""), "Done")
             case .stopped:
@@ -1660,85 +1660,108 @@ private func runManagedSetup() -> Never {
     exit(1)
 }
 
-// MARK: - LocalVoice config file
+// MARK: - Settings
 
-// The launcher shares the service's config file rather than owning any state:
-// the menu bar writes a key, the Python service's watcher applies it within
-// seconds, and the pill reads it per spawn. One source of truth, no IPC.
+// Every user setting lives in the app's user defaults (com.localvoice.app), as a
+// string under its key: "dictate", "vocabulary", "language.<model>" and so on
+// (docs/configuration.md lists them). The app hands the service the ones it
+// needs when it starts it and sends each change over the command channel, so
+// the service never reads a file of its own.
 
-func localVoiceConfigPath() -> String {
-    ProcessInfo.processInfo.environment["LOCALVOICE_CONFIG_DIR"].map { $0 + "/config" }
-        ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/localvoice/config").path
+/// Where settings are kept. The Settings preview points it at a scratch suite so
+/// it never touches the user's own.
+nonisolated(unsafe) var settingsStore = UserDefaults.standard
+
+extension Notification.Name {
+    /// Posted with the changed keys (`[String]`) as the object.
+    static let localVoiceSettingsChanged = Notification.Name("LocalVoiceSettingsChanged")
 }
 
-func readConfigValue(_ key: String) -> String? {
-    guard let raw = try? String(contentsOfFile: localVoiceConfigPath(), encoding: .utf8) else {
-        return nil
-    }
-    var value: String?
-    // Swift treats "\r\n" as one Character, so split on newline scalars.
-    for line in raw.components(separatedBy: .newlines) {
-        let entry = line.trimmingCharacters(in: .whitespaces)
-        guard !entry.hasPrefix("#"), let separator = entry.firstIndex(of: "=") else { continue }
-        guard entry[..<separator].trimmingCharacters(in: .whitespaces).lowercased() == key else {
-            continue
-        }
-        value = entry[entry.index(after: separator)...].trimmingCharacters(in: .whitespaces)
-    }
+func readSetting(_ key: String) -> String? {
+    // `defaults write … -bool` stores a number; read it as "1" or "0" like a string.
+    let raw = settingsStore.object(forKey: key).map { "\($0)" }
+    let value = raw?.trimmingCharacters(in: .whitespaces)
     return (value?.isEmpty ?? true) ? nil : value
 }
 
 @discardableResult
-func writeConfigValue(_ key: String, _ value: String) -> Bool {
-    writeConfigValues([(key, value)])
+func writeSetting(_ key: String, _ value: String) -> Bool {
+    writeSettings([(key, value)])
 }
 
-/// Sets several keys in one atomic replacement of the file.
-func writeConfigValues(_ values: [(String, String)]) -> Bool {
+/// Stores several keys at once and tells the running service. An empty value
+/// removes the key, so the default applies again.
+@discardableResult
+func writeSettings(_ values: [(String, String)]) -> Bool {
+    // A newline would end the line that carries the value to the service.
     guard values.allSatisfy({ $0.1.rangeOfCharacter(from: .newlines) == nil }) else { return false }
-    // Follow a symlinked config (dotfiles) so the atomic write updates the
-    // target instead of replacing the link with a regular file.
-    let path = (localVoiceConfigPath() as NSString).resolvingSymlinksInPath
-    let raw: String
-    do {
-        raw = try String(contentsOfFile: path, encoding: .utf8)
-    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-        raw = ""
-    } catch {
-        return false
-    }
-    // Keep the file's own line endings; edit on normalized lines.
-    let newline = raw.contains("\r\n") ? "\r\n" : "\n"
-    var lines = raw.isEmpty ? [] : raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-
     for (key, value) in values {
-        var replaced = false
-        for index in lines.indices {
-            let entry = lines[index].trimmingCharacters(in: .whitespaces)
-            guard !entry.hasPrefix("#"), let separator = entry.firstIndex(of: "=") else { continue }
-            if entry[..<separator].trimmingCharacters(in: .whitespaces).lowercased() == key {
-                lines[index] = "\(key) = \(value)"
-                replaced = true
-            }
-        }
-        if !replaced {
-            if let last = lines.last, last.isEmpty { lines.removeLast() }
-            lines.append("\(key) = \(value)")
-            lines.append("")
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { settingsStore.removeObject(forKey: key) } else { settingsStore.set(trimmed, forKey: key) }
+    }
+    NotificationCenter.default.post(name: .localVoiceSettingsChanged, object: values.map(\.0))
+    return true
+}
+
+/// The settings the service reads. Everything else (the menu bar icon, the
+/// appearance, the dictation mode) is the app's alone.
+private let serviceSettingKeys: Set = ["language", "mic-standby", "microphone", "pause-media", "vocabulary",
+                                       "live-preview", "sounds", "idle-unload", "hotkey", "dictate"]
+
+func isServiceSetting(_ key: String) -> Bool {
+    serviceSettingKeys.contains(key) || key.hasPrefix("language.")
+}
+
+/// Every setting the service reads, unset ones as "" (the service's default).
+func serviceSettings() -> [String: String] {
+    var values = Dictionary(uniqueKeysWithValues: serviceSettingKeys.map { ($0, "") })
+    for key in settingsStore.dictionaryRepresentation().keys where isServiceSetting(key) {
+        values[key] = readSetting(key) ?? ""
+    }
+    return values
+}
+
+/// The service's settings as a JSON object for LOCALVOICE_SETTINGS.
+func serviceSettingsJSON() -> String {
+    let values = serviceSettings().filter { !$0.value.isEmpty }
+    let data = (try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])) ?? Data("{}".utf8)
+    return String(decoding: data, as: UTF8.self)
+}
+
+/// The command that carries one setting to the running service.
+func setCommand(_ key: String, _ value: String) -> String {
+    value.isEmpty ? "set \(key)" : "set \(key) \(value)"
+}
+
+/// Light, dark or the system's appearance for every window of the app, the
+/// recording pill included (it runs in this process).
+enum AppAppearance: String, CaseIterable {
+    case system, light, dark
+
+    static let key = "appearance"
+
+    static var current: AppAppearance { AppAppearance(rawValue: readSetting(key)?.lowercased() ?? "") ?? .system }
+
+    var title: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
         }
     }
 
-    do {
-        try FileManager.default.createDirectory(
-            atPath: (path as NSString).deletingLastPathComponent,
-            withIntermediateDirectories: true
-        )
-        try lines.joined(separator: newline).write(toFile: path, atomically: true, encoding: .utf8)
-        return true
-    } catch {
-        return false
+    var appearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
     }
+}
+
+@MainActor
+func applyAppearance() {
+    NSApp.appearance = AppAppearance.current.appearance
 }
 
 // MARK: - Menu bar
@@ -2492,13 +2515,6 @@ func toggleLaunchAtLogin() {
     }
 }
 
-func openConfigFile() {
-    let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["-t", localVoiceConfigPath()]
-    try? open.run()
-}
-
 // Layout shared by every Settings row, so tiles, text and controls line up across cards.
 private enum SettingsMetrics {
     static let sidebarWidth: CGFloat = 210
@@ -2755,18 +2771,9 @@ private final class SettingsSidebarViewController: NSViewController, NSTableView
         scroll.automaticallyAdjustsContentInsets = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let config = NSButton(title: "Open Config File…", target: self, action: #selector(openConfig))
-        config.isBordered = false
-        config.attributedTitle = NSAttributedString(string: "Open Config File…", attributes: [
-            .font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: NSColor.linkColor,
-        ])
-        config.toolTip = "Every setting is a line in \((localVoiceConfigPath() as NSString).abbreviatingWithTildeInPath)."
-        config.translatesAutoresizingMaskIntoConstraints = false
-
         let root = NSView()
         root.addSubview(header)
         root.addSubview(scroll)
-        root.addSubview(config)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: SettingsMetrics.top),
             header.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
@@ -2774,10 +2781,7 @@ private final class SettingsSidebarViewController: NSViewController, NSTableView
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 14),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: config.topAnchor, constant: -8),
-            config.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
-            config.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -12),
-            config.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
         ])
         view = root
     }
@@ -2822,7 +2826,6 @@ private final class SettingsSidebarViewController: NSViewController, NSTableView
 
     func focus() { view.window?.makeFirstResponder(table) }
 
-    @objc private func openConfig() { openConfigFile() }
 
     func show(status: SettingsStatus) {
         _ = view
@@ -2953,6 +2956,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private let sounds = NSSwitch()
     private let menuBar = NSSwitch()
     private let idleUnload = NSPopUpButton()
+    private let appearance = NSPopUpButton()
     private let login = NSSwitch()
     private let autoUpdate = NSSwitch()
     private let updateAction = NSButton(title: "", target: nil, action: nil)
@@ -2979,6 +2983,8 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     override func loadView() {
         configure(microphone, label: "Microphone", action: #selector(changeMicrophone))
         configure(idleUnload, label: "Unload Model When Idle", action: #selector(changeIdleUnload))
+        configure(appearance, label: "Appearance", action: #selector(changeAppearance))
+        setItems(AppAppearance.allCases.map { ($0.title, $0.rawValue) }, on: appearance)
         setItems([("Built-in Microphone", "built-in"), ("System Default", "system")], on: microphone)
         setItems([
             ("Never", "off"),
@@ -3077,9 +3083,11 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
                         detail: "Plays a short sound when a recording starts and stops.", accessory: sounds),
         ])
         var generalRows = [
+            SettingsRow(symbol: "circle.lefthalf.filled", tint: .systemGray, title: "Appearance",
+                        detail: "Light, dark, or the same as macOS.", accessory: appearance, separator: false),
             SettingsRow(symbol: "menubar.rectangle", tint: .systemTeal, title: "Show in Menu Bar",
                         detail: "When hidden, open LocalVoice again to come back here.",
-                        accessory: menuBar, separator: false),
+                        accessory: menuBar),
             loginItem,
             SettingsRow(symbol: "memorychip", fallback: "cpu", tint: .systemPurple,
                         title: "Unload Model When Idle",
@@ -3250,7 +3258,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
 
     private static func isOn(_ key: String, default fallback: Bool = false) -> Bool {
         // An unrecognised value keeps the default, as the service reads it.
-        switch readConfigValue(key)?.lowercased() {
+        switch readSetting(key)?.lowercased() {
         case "1", "on", "true", "yes": return true
         case "0", "off", "false", "no": return false
         default: return fallback
@@ -3268,7 +3276,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         shortcutField.shortcut = DictationShortcut.current()
         showDictationMode()
 
-        let current = readConfigValue("microphone") ?? "built-in"
+        let current = readSetting("microphone") ?? "built-in"
         var devices = [("Built-in Microphone", "built-in"), ("System Default", "system")]
         for device in audioInputDeviceNames()
             where !devices.contains(where: { $0.1.caseInsensitiveCompare(device) == .orderedSame }) {
@@ -3281,14 +3289,15 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         select(current, fallback: "built-in", on: microphone)
         // Leave a list that is being typed alone.
         if vocabulary.currentEditor() == nil {
-            vocabulary.objectValue = Self.words(readConfigValue("vocabulary") ?? "")
+            vocabulary.objectValue = Self.words(readSetting("vocabulary") ?? "")
             fitVocabulary()
         }
         for button in [preview, standby, pauseMedia] { button.state = Self.isOn(button.identifier!.rawValue) ? .on : .off }
         // The menu bar icon is on unless the config says otherwise.
         menuBar.state = Self.isOn("menubar", default: true) ? .on : .off
         sounds.state = Self.isOn("sounds", default: true) ? .on : .off
-        select(readConfigValue("idle-unload") ?? "off", fallback: "off", on: idleUnload)
+        select(readSetting("idle-unload") ?? "off", fallback: "off", on: idleUnload)
+        select(AppAppearance.current.rawValue, fallback: AppAppearance.system.rawValue, on: appearance)
         refreshLive()
         updatePauseNote()
     }
@@ -3398,7 +3407,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         let tokens = (vocabulary.objectValue as? [Any] ?? []).compactMap { $0 as? String }
         let value = Self.words(tokens.joined(separator: ",")).joined(separator: ", ")
         // An untouched, empty list should not add a line to the config.
-        if value != Self.words(readConfigValue("vocabulary") ?? "").joined(separator: ", ") {
+        if value != Self.words(readSetting("vocabulary") ?? "").joined(separator: ", ") {
             save("vocabulary", value)
         }
         fitVocabulary()
@@ -3546,7 +3555,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     }
 
     private func save(_ key: String, _ value: String) {
-        let written = writeConfigValue(key, value)
+        let written = writeSetting(key, value)
         if !written { refresh() }
         message.stringValue = written ? "" : "Could not save the setting."
         message.isHidden = written
@@ -3598,6 +3607,10 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
 
     @objc private func changeIdleUnload() {
         if let timeout = idleUnload.selectedItem?.representedObject as? String { save("idle-unload", timeout) }
+    }
+
+    @objc private func changeAppearance() {
+        if let value = appearance.selectedItem?.representedObject as? String { save(AppAppearance.key, value) }
     }
 
     @objc private func changeToggle(_ sender: NSSwitch) {
@@ -3917,8 +3930,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private var library: StoreModelLibraryBackend?
     private var updater: AppUpdater?
     private var settingsWindow: NSWindow?
-    private var configWatcher: DispatchSourceFileSystemObject?
-    private var menuTimer: Timer?
+    private var settingsObserver: NSObjectProtocol?
     private var child: Process?
     private var childModel: String?
     private var runningModel: String?
@@ -4016,7 +4028,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
         menuBar.installApplicationMenu()
         applyMenuVisibility()
-        startConfigWatcher()
+        applyAppearance()
+        observeSettings()
+        // A setting changed while the service loaded reached neither its start
+        // environment nor, before "ready", its command channel.
+        shortcuts.onServiceReady = { [weak self] in
+            for (key, value) in serviceSettings().sorted(by: { $0.key < $1.key }) {
+                self?.shortcuts.sendToService(setCommand(key, value))
+            }
+        }
 #if OVERLAY_EMBEDDED
         overlayServer = EmbeddedOverlayServer(directory: scratch)
 #endif
@@ -4070,39 +4090,25 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         microphoneState() == .granted && accessibilityState() == .granted && inputMonitoringState() == .granted
     }
 
-    private func startConfigWatcher() {
-        let dir = (localVoiceConfigPath() as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        let fd = open(dir, O_EVTONLY)
-        guard fd >= 0 else {
-            menuTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.applyMenuVisibility()
-                    self?.shortcuts.reloadConfig()
+    /// Settings written in this app apply at once. A `defaults write` from outside
+    /// applies at the next launch.
+    private func observeSettings() {
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .localVoiceSettingsChanged, object: nil, queue: .main
+        ) { [weak self] note in
+            let keys = note.object as? [String] ?? []
+            MainActor.assumeIsolated {
+                if keys.contains("menubar") { self?.applyMenuVisibility() }
+                if keys.contains(AppAppearance.key) { applyAppearance() }
+                for key in keys where isServiceSetting(key) {
+                    self?.shortcuts.sendToService(setCommand(key, readSetting(key) ?? ""))
                 }
             }
-            return
         }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .attrib, .delete],
-            queue: .main
-        )
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                self?.applyMenuVisibility()
-                self?.shortcuts.reloadConfig()
-            }
-        }
-        source.setCancelHandler {
-            close(fd)
-        }
-        source.resume()
-        configWatcher = source
     }
 
     private func applyMenuVisibility() {
-        let value = readConfigValue("menubar")?.lowercased() ?? "on"
+        let value = readSetting("menubar")?.lowercased() ?? "on"
         menuBar.setVisible(["on", "true", "1", "yes"].contains(value))
     }
 
@@ -4151,15 +4157,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                     backend: library,
                     notice: "Models run locally. Language changes apply to the next dictation.",
                     readLanguage: { id in
-                        DictationLanguage(rawValue: readConfigValue("language.\(id)")?.lowercased() ?? "") ?? .auto
+                        DictationLanguage(rawValue: readSetting("language.\(id)")?.lowercased() ?? "") ?? .auto
                     },
                     saveLanguage: { id, language in
-                        DictationLanguage.canSelect(for: id) && writeConfigValue("language.\(id)", language.rawValue)
+                        DictationLanguage.canSelect(for: id) && writeSetting("language.\(id)", language.rawValue)
                     },
                     readyDetail: { [weak self] in
                         // The ready screen says all this when it is up.
                         if self?.presentingReady == true { return nil }
-                        let menuBar = ["on", "true", "1", "yes"].contains(readConfigValue("menubar")?.lowercased() ?? "on")
+                        let menuBar = ["on", "true", "1", "yes"].contains(readSetting("menubar")?.lowercased() ?? "on")
                         return dictationHowTo() + " Esc discards."
                             + (menuBar ? " Settings stay under the LocalVoice icon in the menu bar." : "")
                     },
@@ -4322,6 +4328,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         environment["LOCALVOICE_STATE_DIR"] = selection.deletingLastPathComponent().path
         environment["LOCALVOICE_SESSION_LOCK"] = scratch.appendingPathComponent("session.lock").path
         environment["LOCALVOICE_LIFELINE"] = "stdin"
+        environment["LOCALVOICE_SETTINGS"] = serviceSettingsJSON()
         let channel = shortcuts.connectService()
         let pipe = channel == nil ? Pipe() : nil
         if let channel {
@@ -4432,7 +4439,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(true, forKey: Self.readyShownKey)
         // The setup window has done its job; the ready screen takes over.
         if permissionChecklist?.isPresented == true { permissionChecklist?.close() }
-        let menuBar = ["on", "true", "1", "yes"].contains(readConfigValue("menubar")?.lowercased() ?? "on")
+        let menuBar = ["on", "true", "1", "yes"].contains(readSetting("menubar")?.lowercased() ?? "on")
         let name = library?.models.first { $0.id == model }?.name
         let ready = ReadyWindowController(modelName: name, menuBar: menuBar)
         ready.onSettings = { [weak self] in self?.showSettings() }
@@ -4498,9 +4505,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     func quit() {
         guard !stopping else { return }
         stopping = true
-        menuTimer?.invalidate()
-        configWatcher?.cancel()
-        configWatcher = nil
+        settingsObserver.map(NotificationCenter.default.removeObserver)
+        settingsObserver = nil
         library?.stop()
         if let child {
             terminate(child)
@@ -4695,9 +4701,9 @@ private enum PermissionPreview {
 //   SETTINGS_PREVIEW_ICON = <image for the header>    (the preview has no app bundle)
 //   SETTINGS_PREVIEW_RECORDER = 1   (renders the shortcut recorder popover instead of the window)
 //   SETTINGS_PREVIEW_PRESS = <shortcut, e.g. shift+d>  (what the recorder shows after that press)
-//   LOCALVOICE_CONFIG_DIR = <directory holding `config`>
-// Without LOCALVOICE_CONFIG_DIR the preview makes an empty temporary one, so it never
-// reads or writes ~/.config/localvoice/config.
+//   SETTINGS_PREVIEW_SETTINGS = <JSON object of settings to start from, e.g. {"sounds":"off"}>
+// The preview keeps its settings in a scratch defaults suite, emptied at every start, so
+// it never reads or writes the app's own.
 // Controls draw their inactive look in a window that is not key, and the snapshot never
 // shows its window. Claiming key status gives the picture the colours a user sees.
 private final class SettingsPreviewWindow: NSWindow {
@@ -4711,17 +4717,20 @@ private final class SettingsPreviewWindow: NSWindow {
 @MainActor
 private enum SettingsPreview {
     static func run() {
-        if getenv("LOCALVOICE_CONFIG_DIR") == nil {
-            let directory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("localvoice-settings-preview-\(getpid())").path
-            try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
-            setenv("LOCALVOICE_CONFIG_DIR", directory, 1)
-        }
-        let environment = ProcessInfo.processInfo.environment
-        guard let directory = environment["LOCALVOICE_CONFIG_DIR"], localVoiceConfigPath() == directory + "/config"
-        else {
-            FileHandle.standardError.write(Data("Settings preview: LOCALVOICE_CONFIG_DIR is not in effect.\n".utf8))
+        let suite = "com.localvoice.settings-preview"
+        guard let store = UserDefaults(suiteName: suite) else {
+            FileHandle.standardError.write(Data("Settings preview: could not open its defaults suite.\n".utf8))
             exit(2)
+        }
+        store.removePersistentDomain(forName: suite)
+        settingsStore = store
+        let environment = ProcessInfo.processInfo.environment
+        if let raw = environment["SETTINGS_PREVIEW_SETTINGS"] {
+            guard let seed = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: String] else {
+                FileHandle.standardError.write(Data("Settings preview: SETTINGS_PREVIEW_SETTINGS is not a JSON object of strings.\n".utf8))
+                exit(2)
+            }
+            writeSettings(seed.map { ($0.key, $0.value) })
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)

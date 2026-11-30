@@ -102,7 +102,7 @@ target_lang = "en"
 mic_standby = False
 
 # Whether this recording session shows the live transcript in the pill.
-# Read from the config once per session start, so a mid-recording edit of
+# Read from the settings once per session start, so a mid-recording change of
 # "live-preview" cannot half-apply.
 live_preview_active = False
 

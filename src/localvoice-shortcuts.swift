@@ -363,14 +363,14 @@ enum DictationShortcut {
     static let standard = Shortcut.taps(.standard)
 
     /// The configured mode. A tap gesture has nothing to hold, so it always toggles.
-    static func mode(for shortcut: Shortcut? = nil, _ read: (String) -> String? = readConfigValue) -> DictationMode {
+    static func mode(for shortcut: Shortcut? = nil, _ read: (String) -> String? = readSetting) -> DictationMode {
         if case .taps = shortcut ?? current(read) { return .toggle }
         return DictationMode(rawValue: read(modeKey)?.lowercased() ?? "") ?? .toggle
     }
 
     /// The configured shortcut, or the default. Falls back to the pre-1.5
     /// `hotkey` key, which is a tap gesture.
-    static func current(_ read: (String) -> String? = readConfigValue) -> Shortcut {
+    static func current(_ read: (String) -> String? = readSetting) -> Shortcut {
         // Settings refuses what `problem` names; a hand-edited file must not
         // get around it (dictate = return would take Return from every app).
         if let shortcut = Shortcut(config: read(configKey)), problem(with: shortcut) == nil { return shortcut }
@@ -966,6 +966,8 @@ final class ShortcutController {
     }
     private var channel: ServiceChannel?
     private var serviceReady = false
+    /// Runs when the service says "ready"; the app sends it every setting then.
+    var onServiceReady: (() -> Void)?
     private var recording = false
     // A shortcut recorder is open: its keys must reach it, not start dictation.
     private var paused = false
@@ -1047,6 +1049,7 @@ final class ShortcutController {
         case "ready":
             serviceReady = true
             registerDictate()
+            onServiceReady?()
         case "recording 1":
             press.recordingStarted()
             setRecording(true)
@@ -1063,6 +1066,13 @@ final class ShortcutController {
         // Before "ready" the service is still loading; a buffered toggle would start
         // a recording long after the gesture.
         guard serviceReady, !paused else { return }
+        channel?.send(command)
+    }
+
+    /// A line for the service that is not a gesture (a setting): sent even while a
+    /// recorder is open, dropped before "ready" like any other.
+    func sendToService(_ command: String) {
+        guard serviceReady else { return }
         channel?.send(command)
     }
 

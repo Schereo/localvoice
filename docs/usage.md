@@ -38,7 +38,7 @@ per model and applies to the next dictation. Parakeet always detects automatical
 By default LocalVoice records through the Mac's **built-in microphone**, even
 when Bluetooth headphones are connected — opening an AirPods microphone would
 drop all their audio into phone-call quality for the whole recording. Pick a
-different device in **Settings…**, or set `microphone` in the config
+different device in **Settings…**, or set `microphone` with `defaults write`
 (`system` for the macOS default input, or a device name like `Shure MV7`).
 Details: [configuration.md](configuration.md#microphone).
 
@@ -72,7 +72,7 @@ result is byte-for-byte the same either way. Details:
 ## Vocabulary
 
 Teach the transcriber your names and jargon: add them under **Vocabulary**
-in Settings › Dictation, or write `vocabulary = Ada, ctrlSPEAK, MLX` in the config. The words are fed to Whisper or Qwen3-ASR as context before every
+in Settings › Dictation, or run `defaults write com.localvoice.app vocabulary "Ada, ctrlSPEAK, MLX"`. The words are fed to Whisper or Qwen3-ASR as context before every
 recording, which biases it strongly toward their exact spelling. Parakeet and
 Nemotron ignore the list; while one of them is in use, Settings greys
 **Vocabulary** out and keeps the words for later. Edits apply from the next

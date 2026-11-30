@@ -155,17 +155,15 @@ class RecordingBoundaryTests(unittest.TestCase):
         temp_file.assert_not_called()
 
     def test_managed_language_is_per_model_and_applies_between_recordings(self):
-        config = self.temp / "config"
-        config.write_text(
-            "language = en\nlanguage.whisper-turbo-q4 = de\n"
-            "language.nemotron-unified-0.6b = en\nlanguage.qwen3-asr-1.7b = de\n"
-            "language.parakeet-ultra = de\n"
-            "language.whisper-turbo-fp16 = unknown\n"
-        )
+        settings = {
+            "language": "en", "language.whisper-turbo-q4": "de",
+            "language.nemotron-unified-0.6b": "en", "language.qwen3-asr-1.7b": "de",
+            "language.parakeet-ultra": "de", "language.whisper-turbo-fp16": "unknown",
+        }
         model = Mock(supports_streaming=False)
         model.transcribe_pcm.return_value = "recognized"
         self.start_worker(model)
-        with patch.object(self.config, "CONFIG_FILE", config), patch.dict(
+        with patch.dict(self.config._values, settings, clear=True), patch.dict(
             os.environ, {"LOCALVOICE_MODEL_ID": "whisper-turbo-q4"}
         ):
             self.assertEqual(self.config.model_language("nemotron-unified-0.6b"), "en")
@@ -173,7 +171,7 @@ class RecordingBoundaryTests(unittest.TestCase):
             self.assertEqual(self.config.model_language("parakeet-ultra"), "auto")
             self.assertEqual(self.config.model_language("whisper-turbo-fp16"), "auto")
             self.hotkeys._start_recording()
-            config.write_text("language.whisper-turbo-q4 = en\n")
+            self.config.update("language.whisper-turbo-q4", "en")
             for expected in ("de", "en"):
                 self.manager.audio_buffer.append(Samples([0.2] * 8_000))
                 self.hotkeys._end_recording(self.manager.recording_id)
@@ -375,8 +373,7 @@ class RecordingBoundaryTests(unittest.TestCase):
             manager.segments_queued, preview_chunks=10))
         self.state.transcription_queue.join()
         self.assertIsNotNone(self.state.last_preview)
-        with patch.object(self.config, "set_value"):
-            self.hotkeys._apply_language("en")
+        self.hotkeys._apply_language("en")
         manager.quiet_tail_chunks = 0
         self.hotkeys._end_recording(manager.recording_id)
         self.clipboard.assert_called_once_with("text-en")
@@ -894,17 +891,6 @@ class RecordingBoundaryTests(unittest.TestCase):
             fallback = self.manager._mic_command("--standby")
         self.assertEqual(fallback[0], sys.executable)
         self.assertTrue(fallback[1].endswith("mic_capture.py"))
-
-    def test_config_load_caches_by_stat_and_invalidates_on_edit(self):
-        config = self.temp / "cached-config"
-        config.write_text("language = de\n")
-        with patch.object(self.config, "CONFIG_FILE", config):
-            self.assertEqual(self.config.load()["language"], "de")
-            self.assertEqual(self.config.load()["language"], "de")
-            config.write_text("language = en\ncompact = on\n")
-            loaded = self.config.load()
-            self.assertEqual(loaded["language"], "en")
-            self.assertEqual(loaded["compact"], "on")
 
     def test_media_pause_skips_osascript_when_no_player_is_running(self):
         import importlib.util
