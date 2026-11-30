@@ -36,10 +36,14 @@ if [[ "$1" == "--reuse-store" ]]; then
 fi
 
 MODELS=(parakeet-ultra parakeet-redux nemotron-unified-0.6b)
-# The app's model store, as a command-line tool.
+# The app's model store and engine client, as command-line tools.
 xcrun swiftc -O -parse-as-library -module-cache-path "$WORK/module-cache" \
   "$ROOT/src/localvoice-model-catalog.swift" "$ROOT/src/localvoice-model-store.swift" \
   "$ROOT/scripts/localvoice-models.swift" -o "$WORK/localvoice-models"
+xcrun swiftc -O -parse-as-library -module-cache-path "$WORK/module-cache" \
+  "$ROOT/src/localvoice-pipeline-support.swift" "$ROOT/src/localvoice-dictation-settings.swift" \
+  "$ROOT/src/localvoice-engine-client.swift" "$ROOT/scripts/localvoice-transcribe.swift" \
+  -o "$WORK/localvoice-transcribe"
 if [[ "$1" == "--download" ]]; then
   echo 'Downloading 1.48 GB of pinned assets into the temporary model store.'
   for model in "${MODELS[@]}"; do
@@ -56,7 +60,7 @@ done
 
 for model in "${MODELS[@]}"; do
   sandbox-exec -p '(version 1) (allow default) (deny network*)' \
-    "$(command -v python3)" -I -B "$ROOT/scripts/smoke-parakeet.py" "$model" \
-    --worker "$LOCALVOICE_ENGINE" --model-dir "$("$WORK/localvoice-models" resolve "$model")" \
+    "$WORK/localvoice-transcribe" "$model" \
+    --engine "$LOCALVOICE_ENGINE" --model-dir "$("$WORK/localvoice-models" resolve "$model")" \
     --wav "$WORK/de.wav" --expect 'Guten Morgen' --wav "$WORK/en.wav" --expect 'Good morning'
 done

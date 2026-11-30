@@ -60,7 +60,7 @@ struct ModifierTapHotkey: Hashable, Sendable {
         self.taps = taps
     }
 
-    /// Parses the config value the way the service does (utils/localvoice_config.py).
+    /// Parses the setting the way ctrlSPEAK's settings did: a modifier and 2 to 4 taps.
     init?(config raw: String?) {
         guard let raw else { return nil }
         let text = raw.trimmingCharacters(in: .whitespaces).lowercased()
@@ -1023,7 +1023,7 @@ final class ShortcutController {
     }
 
     /// A combination is taken from other apps only while a service is ready to
-    /// act on it: not while the model loads, and not after the service is gone.
+    /// act on it: not while the model loads, and not after dictation stopped.
     private func registerDictate() {
         if let combo = dictate.combo, !paused, serviceReady {
             register(.dictate, combo)
@@ -1086,7 +1086,7 @@ final class ShortcutController {
             }
             // The plain keys are Carbon hotkeys and arrive there, swallowed.
             // With a modifier (Shift+Return) they still end the recording, as
-            // with the service's own listener, but reach the app as well.
+            // as they always did, but reach the app as well.
             guard recording, !modifiers.isEmpty, combo != dictate.combo else { return }
             if keyCode == discard.keyCode {
                 send(.discard)

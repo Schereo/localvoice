@@ -5,24 +5,25 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$(mktemp -d "${TMPDIR:-/tmp}/localvoice-check.XXXXXXXX")"
 trap 'rm -r "$BUILD"' EXIT
 cd "$ROOT"
+# The app has no Python; the build and release tools in scripts/ do, and so do their tests.
 PYTHON="${LOCALVOICE_CHECK_PYTHON:-$(command -v python3)}"
-"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else "Python 3.9+ is required for tests")'
+"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else "Python 3.9+ is required for the build tool tests")'
 
 echo "Checking shell syntax"
 for script in scripts/*.sh; do
   bash -n "$script"
 done
 
-echo "Checking Python sources"
+echo "Checking the build tools' Python sources"
 "$PYTHON" - <<'PY'
 from pathlib import Path
 
-for root in (Path("patches"), Path("scripts"), Path("tests")):
+for root in (Path("scripts"), Path("tests")):
     for path in sorted(root.rglob("*.py")):
         compile(path.read_bytes(), str(path), "exec")
 PY
 
-echo "Running isolated tests"
+echo "Running the build tool tests"
 PYTHONDONTWRITEBYTECODE=1 "$PYTHON" -m unittest discover -v -s tests
 
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
@@ -81,6 +82,11 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     src/localvoice-model-catalog.swift src/localvoice-model-store.swift scripts/localvoice-models.swift \
     -o "$BUILD/localvoice-models"
   LOCALVOICE_MODELS_DIR="$BUILD/no-models" "$BUILD/localvoice-models" status > /dev/null
+  # A model through the engine client on the command line (scripts/check-nvidia.sh).
+  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    src/localvoice-pipeline-support.swift src/localvoice-dictation-settings.swift src/localvoice-engine-client.swift \
+    scripts/localvoice-transcribe.swift -o "$BUILD/localvoice-transcribe"
   [[ ! -e "$BUILD/no-models" ]]
   xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \

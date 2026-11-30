@@ -3164,7 +3164,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     }
 
     private static func isOn(_ key: String, default fallback: Bool = false) -> Bool {
-        // An unrecognised value keeps the default, as the service reads it.
+        // An unrecognised value keeps the default, as dictation reads it.
         switch readSetting(key)?.lowercased() {
         case "1", "on", "true", "yes": return true
         case "0", "off", "false", "no": return false
@@ -3708,7 +3708,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private let menuBar = MenuBarController()
     private var library: StoreModelLibraryBackend?
     // One store for the library and service starts, so a model the library verified is
-    // not hashed again when the service starts with it.
+    // not hashed again when dictation starts with it.
     private let modelStore: ModelStore
     // The start whose model is being verified; a newer start or a stop supersedes it.
     private var resolving: UUID?
@@ -3766,7 +3766,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             throw POSIXError(.EWOULDBLOCK)
         }
         instanceLock = descriptor
-        // Dictation's log (never transcripts), where the service kept its own.
+        // Dictation's log (never transcripts), where the Python service kept its own.
         DictationLog.shared = DictationLog(file: data.appendingPathComponent("service.log"))
         super.init()
     }

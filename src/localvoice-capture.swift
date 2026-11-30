@@ -120,7 +120,7 @@ final class MicCapture: @unchecked Sendable {
 
     let helper: URL
     /// Serializes open, close and device changes with the recording decisions around
-    /// them (the service's input stream lock).
+    /// them.
     let streamLock = NSRecursiveLock()
     private let lock = NSLock()
     private var active: ChildProcess?

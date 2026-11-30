@@ -128,14 +128,13 @@ final class KeycapRowView: NSView {
 // MARK: - Saving
 
 extension DictationShortcut {
-    /// Writes the shortcut to the config file and applies it at once. A tap gesture
-    /// also goes to `hotkey`, which the service's own listener reads when it runs
-    /// without the app.
+    /// Writes the shortcut to the settings and applies it at once. A tap gesture also
+    /// goes to `hotkey`, the key versions before 1.5 read.
     @MainActor
     static func save(_ shortcut: Shortcut) -> Bool {
         var values = [(configKey, shortcut.configValue)]
         if case let .taps(taps) = shortcut { values.append(("hotkey", taps.configValue)) }
-        // One replacement of the file: never a new dictate beside a stale hotkey.
+        // One write: never a new dictate beside a stale hotkey.
         guard writeSettings(values) else { return false }
         NotificationCenter.default.post(name: .localVoiceShortcutsChanged, object: nil)
         return true

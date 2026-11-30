@@ -93,14 +93,14 @@ final class DictationService: @unchecked Sendable {
     private let commands = JobQueue<(String, () -> Void)>()
     private let mediaQueue = JobQueue<() -> Void>()
 
-    // Callbacks, called on the service's threads.
+    // Callbacks, called on dictation's own threads.
     /// A recording started (true) or stopped (false) collecting audio.
     var onRecordingChanged: (@Sendable (Bool) -> Void)?
     /// A start came to nothing (the microphone failed to open).
     var onIdle: (@Sendable () -> Void)?
     /// The model loaded and the microphone is prepared: commands are accepted.
     var onReady: (@Sendable () -> Void)?
-    /// The model could not be loaded; the service has stopped.
+    /// The model could not be loaded; dictation has stopped.
     var onFailed: (@Sendable () -> Void)?
     /// A command made no progress for 90 s.
     var onWedged: (@Sendable () -> Void)?
