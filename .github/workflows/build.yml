@@ -14,9 +14,11 @@
 # updater. Releases are found through releases/latest/download/appcast.xml, dev
 # builds through the fixed `dev-feed` pre-release.
 #
-# Two jobs: `build` runs the checks and all third-party build code without any
-# secrets; `sign` gets the unsigned app as an artifact on a fresh runner and only
-# signs, notarizes and publishes it. The signing secrets live in the `release`
+# Three jobs: `build` runs the checks and all third-party build code without any
+# secrets; `launch-check` starts the built app's helpers on macOS 15, the oldest
+# system the app promises to run on (the build runner is newer); `sign` gets the
+# unsigned app as an artifact on a fresh runner and only signs, notarizes and
+# publishes it. The signing secrets live in the `release`
 # environment, which only main and release tags (vX.Y.Z) may use, so pull requests
 # never see them.
 # Free for public repos: GitHub-hosted macOS runners cost nothing here.
@@ -72,7 +74,15 @@ jobs:
       - name: Sparkle
         run: ./scripts/fetch-sparkle.sh
 
+      # The pinned Silero VAD weights (the app build fetches the same file later):
+      # without them check.sh's comparison against the reference vectors is skipped,
+      # and LOCALVOICE_REQUIRE_VAD turns that skip into a failure here.
+      - name: Silero VAD weights
+        run: python3 -B scripts/build-dev-app.py --fetch-vad
+
       - name: Checks
+        env:
+          LOCALVOICE_REQUIRE_VAD: "1"
         run: ./scripts/check.sh
 
       # The engine helper's MLX kernels (mlx.metallib) need Xcode's Metal compiler, a
@@ -87,7 +97,7 @@ jobs:
           cmake --version
 
       # SwiftPM's build and checkouts, the whisper.cpp libraries and the metallib, each
-      # skipped when unchanged. build-engine.sh pins whisper.cpp; patches/ holds its patch.
+      # skipped when unchanged. build-engine.sh pins whisper.cpp; patches/ holds its patches.
       - name: Cache engine build
         uses: actions/cache@v4
         with:
@@ -155,10 +165,41 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # The app as it was packaged, on the minimum system it declares. The build runner's
+  # newer macOS has libraries of its own (Swift's Span runtime) that macOS 15 lacks, so
+  # a helper that cannot start there would only be noticed by users. No secrets here.
+  launch-check:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-app
+          path: build
+
+      - name: Start the helpers on macOS 15
+        run: |
+          sw_vers
+          [[ "$(sw_vers -productVersion)" == 15.* && "$(uname -m)" == arm64 ]]
+          mkdir -p build/dev
+          ditto -x -k build/LocalVoice-unsigned.zip build/dev
+          app=build/dev/LocalVoice.app
+          codesign --verify --deep --strict "$app"
+          helpers="$app/Contents/Helpers"
+          # Without arguments the engine helper answers with a usage error on stdout;
+          # it only gets that far if the dynamic linker found every library it loads.
+          status=0
+          reply="$("$helpers/localvoice-engine")" || status=$?
+          echo "localvoice-engine: status $status, $reply"
+          [[ "$status" -eq 1 && "$reply" == *'"event":"error"'* && "$reply" == *'Usage:'* ]]
+          # The microphone helper lists the input devices and opens none.
+          "$helpers/ctrlspeak-mic" --list
+
   # A fresh runner that runs no third-party build code: the certificate never
   # shares a machine with pip installs or the build.
   sign:
-    needs: build
+    needs: [build, launch-check]
     runs-on: macos-26
     timeout-minutes: 200 # notarization can take 150 minutes, the delta patches a few more
     environment: release
