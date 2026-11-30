@@ -21,7 +21,7 @@ import Foundation
 
 struct TranscriptionJob {
     enum Kind: Equatable {
-        case batch, preview, resolved, stream, streamStart, streamFinish, preload, idleCheck, shutdown
+        case batch, preview, resolved, stream, streamStart, streamFinish, preload, idleCheck
     }
 
     var recordingID: Int
@@ -76,15 +76,28 @@ final class AudioSegmenter: @unchecked Sendable {
     /// and Esc only while a recording collects.
     var onCollectingChanged: (@Sendable (Bool) -> Void)?
 
-    private(set) var isCollecting = false
-    private(set) var recordingID = 0
+    // The state other threads read (the main thread for Return and Esc, the meter, the
+    // ticker, the transcription worker) goes through the lock, like its writes.
+    private var collecting = false
+    private var currentRecording = 0
+    private var queuedSegments = 0
+    private var buffered: [[Float]] = []
+    private var quietTail = 0
+    private var level: Float = 0
+    private var preview: SegmentPreview?
+
+    var isCollecting: Bool { lock.withLock { collecting } }
+    var recordingID: Int { lock.withLock { currentRecording } }
     /// Segments handed to the queue this recording; a preview stamped with an older
     /// count belongs to audio that has been finalized since.
-    private(set) var segmentsQueued = 0
-    private(set) var audioBuffer: [[Float]] = []
-    private(set) var quietTailChunks = 0
-    private(set) var lastRMS: Float = 0
-    var lastPreview: SegmentPreview?
+    var segmentsQueued: Int { lock.withLock { queuedSegments } }
+    var audioBuffer: [[Float]] { lock.withLock { buffered } }
+    var quietTailChunks: Int { lock.withLock { quietTail } }
+    var lastRMS: Float { lock.withLock { level } }
+    var lastPreview: SegmentPreview? {
+        get { lock.withLock { preview } }
+        set { lock.withLock { preview = newValue } }
+    }
 
     private var onset: [[Float]] = []
     private var onsetSamples = 0
@@ -109,8 +122,8 @@ final class AudioSegmenter: @unchecked Sendable {
     }
 
     private func setCollecting(_ value: Bool) {
-        let changed = value != isCollecting
-        isCollecting = value
+        let changed = value != collecting
+        collecting = value
         if !value { signalSpeculate() }
         if changed { onCollectingChanged?(value) }
     }
@@ -150,9 +163,9 @@ final class AudioSegmenter: @unchecked Sendable {
     }
 
     private func resetCollected() {
-        audioBuffer = []
+        buffered = []
         vadBuffer = []
-        quietTailChunks = 0
+        quietTail = 0
         currentSilence = 0
         potentiallySpeaking = false
         if let vad {
@@ -168,7 +181,7 @@ final class AudioSegmenter: @unchecked Sendable {
     }
 
     private func collectLocked(_ chunk: [Float]) {
-        guard isCollecting else {
+        guard collecting else {
             // A short pre-roll instead of nothing: what was said just before the
             // hotkey joins the next segment.
             bufferOnset(chunk)
@@ -180,7 +193,7 @@ final class AudioSegmenter: @unchecked Sendable {
         }
         let chunkSeconds = Double(chunk.count) / Double(dictationSampleRate)
         let rms = rootMeanSquare(chunk)
-        lastRMS = rms
+        level = rms
 
         var isSpeech = false
         if vad != nil {
@@ -214,32 +227,32 @@ final class AudioSegmenter: @unchecked Sendable {
                 // The first speech after silence: the roll goes in front.
                 flushOnset()
             }
-            audioBuffer.append(chunk)
-            quietTailChunks = 0
+            buffered.append(chunk)
+            quietTail = 0
             currentSilence = 0
             potentiallySpeaking = true
         } else if potentiallySpeaking {
             currentSilence += chunkSeconds
             if currentSilence >= Self.silenceSeconds {
-                if !audioBuffer.isEmpty {
-                    let segment = audioBuffer.flatMap { $0 }
+                if !buffered.isEmpty {
+                    let segment = buffered.flatMap { $0 }
                     if Double(segment.count) / Double(dictationSampleRate) >= Self.minimumSegmentSeconds {
-                        queueSegment(segment, chunks: audioBuffer.count)
+                        queueSegment(segment, chunks: buffered.count)
                     }
                 }
-                audioBuffer = []
-                quietTailChunks = 0
+                buffered = []
+                quietTail = 0
                 currentSilence = 0
                 potentiallySpeaking = false
             } else {
                 // Speech may resume; the silence stays in the segment meanwhile.
-                audioBuffer.append(chunk)
+                buffered.append(chunk)
                 // A loud chunk the VAD calls silence could still be a word.
                 if rms < Self.fallbackRMSThreshold {
-                    quietTailChunks += 1
-                    if quietTailChunks >= Self.speculateQuietChunks { signalSpeculate() }
+                    quietTail += 1
+                    if quietTail >= Self.speculateQuietChunks { signalSpeculate() }
                 } else {
-                    quietTailChunks = 0
+                    quietTail = 0
                 }
             }
         } else {
@@ -247,9 +260,9 @@ final class AudioSegmenter: @unchecked Sendable {
             bufferOnset(chunk)
         }
 
-        if vad == nil && audioBuffer.count * chunk.count >= fallbackSegmentSeconds * dictationSampleRate {
-            queueSegment(audioBuffer.flatMap { $0 }, chunks: nil)
-            audioBuffer = []
+        if vad == nil && buffered.count * chunk.count >= fallbackSegmentSeconds * dictationSampleRate {
+            queueSegment(buffered.flatMap { $0 }, chunks: nil)
+            buffered = []
         }
     }
 
@@ -273,7 +286,7 @@ final class AudioSegmenter: @unchecked Sendable {
 
     private func flushOnset() {
         guard !onset.isEmpty else { return }
-        audioBuffer.append(contentsOf: onset)
+        buffered.append(contentsOf: onset)
         onset.removeAll()
         onsetSamples = 0
     }
@@ -293,8 +306,8 @@ final class AudioSegmenter: @unchecked Sendable {
     func startRecording() {
         lock.withLock {
             resetCollected()
-            recordingID += 1
-            segmentsQueued = 0
+            currentRecording += 1
+            queuedSegments = 0
             setCollecting(true)
         }
     }
@@ -304,23 +317,29 @@ final class AudioSegmenter: @unchecked Sendable {
     @discardableResult
     func freeze(discard: Bool = false) -> Bool {
         lock.withLock {
-            guard isCollecting else { return false }
+            guard collecting else { return false }
             setCollecting(false)
             onset.removeAll()
             onsetSamples = 0
-            if discard { recordingID += 1 }
+            if discard { currentRecording += 1 }
             return true
         }
+    }
+
+    /// Dictation is stopping: nothing decoded for the recording so far may be published
+    /// any more, whether it still collects or is already being transcribed.
+    func invalidate() {
+        lock.withLock { currentRecording += 1 }
     }
 
     /// Queues the last segment once capture is frozen.
     func finishRecording() {
         lock.withLock {
             setCollecting(false)
-            if !audioBuffer.isEmpty {
-                let segment = audioBuffer.flatMap { $0 }
+            if !buffered.isEmpty {
+                let segment = buffered.flatMap { $0 }
                 if Double(segment.count) / Double(dictationSampleRate) >= Self.minimumSegmentSeconds {
-                    queueSegment(segment, chunks: audioBuffer.count)
+                    queueSegment(segment, chunks: buffered.count)
                 }
             }
             resetCollected()
@@ -341,23 +360,23 @@ final class AudioSegmenter: @unchecked Sendable {
     func queueSegment(_ audio: [Float], chunks: Int?) {
         lock.withLock {
             let text = previewedText(chunks: chunks)
-            segmentsQueued += 1
+            queuedSegments += 1
             if let text {
-                queue.put(TranscriptionJob(recordingID: recordingID, kind: .resolved, text: text))
+                queue.put(TranscriptionJob(recordingID: currentRecording, kind: .resolved, text: text))
                 dictationLog.info("Segment transcript taken from its preview; nothing was said after it.")
             } else {
-                queue.put(TranscriptionJob(recordingID: recordingID, audio: audio))
+                queue.put(TranscriptionJob(recordingID: currentRecording, audio: audio))
             }
         }
     }
 
     private func previewedText(chunks: Int?) -> String? {
-        guard let preview = lastPreview, let chunks else { return nil }
-        guard preview.recordingID == recordingID, preview.segment == segmentsQueued else { return nil }
-        let added = chunks - preview.chunks
-        guard preview.chunks > 0, added >= 0, added <= quietTailChunks else { return nil }
-        lastPreview = nil
-        return preview.text
+        guard let known = preview, let chunks else { return nil }
+        guard known.recordingID == currentRecording, known.segment == queuedSegments else { return nil }
+        let added = chunks - known.chunks
+        guard known.chunks > 0, added >= 0, added <= quietTail else { return nil }
+        preview = nil
+        return known.text
     }
 
     // MARK: Snapshots for the ticker
@@ -370,29 +389,29 @@ final class AudioSegmenter: @unchecked Sendable {
 
     /// The open segment's last `seconds` (lock held by the caller).
     func snapshotLocked(seconds: Double) -> Snapshot? {
-        guard !audioBuffer.isEmpty else { return nil }
+        guard !buffered.isEmpty else { return nil }
         var remaining = Int(seconds * Double(dictationSampleRate))
         var parts: [ArraySlice<Float>] = []
-        for chunk in audioBuffer.reversed() {
+        for chunk in buffered.reversed() {
             let part = chunk.suffix(remaining)
             parts.append(part)
             remaining -= part.count
             if remaining <= 0 { break }
         }
-        return Snapshot(audio: parts.reversed().flatMap { $0 }, chunks: audioBuffer.count, whole: remaining > 0)
+        return Snapshot(audio: parts.reversed().flatMap { $0 }, chunks: buffered.count, whole: remaining > 0)
     }
 
     // MARK: Streaming
 
     func startStreaming(chunkMilliseconds: Int, onChunk: @escaping @Sendable ([Float], Bool) -> Void) {
         lock.withLock {
-            guard !isCollecting else { return }
+            guard !collecting else { return }
             streaming = true
             onStreamingChunk = onChunk
             streamingChunkSamples = dictationSampleRate * chunkMilliseconds / 1000
             streamingBuffer = []
             resetCollected()
-            recordingID += 1
+            currentRecording += 1
             setCollecting(true)
         }
     }
@@ -409,7 +428,7 @@ final class AudioSegmenter: @unchecked Sendable {
         }
     }
 
-    var isStreaming: Bool { lock.withLock { streaming && isCollecting } }
+    var isStreaming: Bool { lock.withLock { streaming && collecting } }
     var streamingBufferedSamples: Int { lock.withLock { streamingBuffer.count } }
 
     private func resetStreaming() {
@@ -421,7 +440,7 @@ final class AudioSegmenter: @unchecked Sendable {
 
     private func collectStreaming(_ chunk: [Float]) {
         streamingBuffer.append(contentsOf: chunk)
-        lastRMS = rootMeanSquare(chunk)
+        level = rootMeanSquare(chunk)
         if streamingBuffer.count >= streamingChunkSamples {
             let samples = Array(streamingBuffer[0..<streamingChunkSamples])
             streamingBuffer.removeFirst(streamingChunkSamples)
@@ -432,14 +451,14 @@ final class AudioSegmenter: @unchecked Sendable {
     // MARK: Test seams
 
     /// Puts chunks into the open segment as if the VAD had heard them (tests only).
-    func appendForTesting(_ chunks: [[Float]], quietTail: Int? = nil) {
+    func appendForTesting(_ chunks: [[Float]], quietTail count: Int? = nil) {
         lock.withLock {
-            audioBuffer.append(contentsOf: chunks)
-            if let quietTail { quietTailChunks = quietTail }
+            buffered.append(contentsOf: chunks)
+            if let count { quietTail = count }
         }
     }
 
-    func setQuietTailForTesting(_ count: Int) { lock.withLock { quietTailChunks = count } }
-    func bumpRecordingForTesting() { lock.withLock { recordingID += 1; setCollecting(true) } }
+    func setQuietTailForTesting(_ count: Int) { lock.withLock { quietTail = count } }
+    func bumpRecordingForTesting() { lock.withLock { currentRecording += 1; setCollecting(true) } }
     func stopCollectingForTesting() { lock.withLock { setCollecting(false) } }
 }

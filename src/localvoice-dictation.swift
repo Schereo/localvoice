@@ -18,6 +18,9 @@ import Foundation
 //   finish and discard only act on a recording that collects when they arrive.
 // - A command that makes no progress for 90 s is a wedge (the pasteboard, Apple Events):
 //   the watchdog shows a pill and reports it, and the app starts a fresh service.
+// - Stopping ends a recording wherever it is, collecting or being transcribed: its gate
+//   is released, its jobs are dropped, and whatever the old command still does when it
+//   returns reaches neither the pill, the clipboard nor the app.
 
 /// Microphone capture as dictation uses it; MicCapture in the app.
 protocol AudioInput: AnyObject {
@@ -26,6 +29,8 @@ protocol AudioInput: AnyObject {
     var isOpen: Bool { get }
     var onChunk: (@Sendable ([Float]) -> Void)? { get set }
     var onClose: (@Sendable () -> Void)? { get set }
+    /// The stream ended on its own (the device went away, the helper died).
+    var onFailure: (@Sendable () -> Void)? { get set }
     func open(prepareNext: Bool) throws
     func close()
     func prewarm()
@@ -46,19 +51,28 @@ protocol OverlaySink: AnyObject, Sendable {
 /// Held by a recording from its start until its text is inserted or it is discarded; a
 /// model switch takes it too, so neither happens in the middle of the other.
 final class SessionGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var held = false
+    /// One holder's claim. Only the claim that holds the gate can release it, so a
+    /// recording that was given up (a wedge) cannot free the gate of its successor.
+    final class Token: Sendable {}
 
-    func tryAcquire() -> Bool {
+    private let lock = NSLock()
+    private var holder: Token?
+
+    func tryAcquire() -> Token? {
         lock.withLock {
-            guard !held else { return false }
-            held = true
-            return true
+            guard holder == nil else { return nil }
+            let token = Token()
+            holder = token
+            return token
         }
     }
 
-    func release() { lock.withLock { held = false } }
-    var isHeld: Bool { lock.withLock { held } }
+    /// Frees the gate if `token` still holds it.
+    func release(_ token: Token) {
+        lock.withLock { if holder === token { holder = nil } }
+    }
+
+    var isHeld: Bool { lock.withLock { holder != nil } }
 }
 
 struct DictationEnvironment {
@@ -84,6 +98,8 @@ final class DictationService: @unchecked Sendable {
     static let speculateMaximumSeconds = 28.0
     static let segmentTick: TimeInterval = 0.05
     static let readyTimeout: TimeInterval = 120
+    /// How long stopping waits for the media players to get their resume.
+    static let mediaShutdownWait: TimeInterval = 10
 
     let environment: DictationEnvironment
     /// A command running longer than this is a wedge.
@@ -103,7 +119,8 @@ final class DictationService: @unchecked Sendable {
     private let commands = JobQueue<(String, () -> Void)>()
     private let mediaQueue = JobQueue<() -> Void>()
 
-    // Callbacks, called on dictation's own threads.
+    // Callbacks, called on dictation's own threads. Set them before `start`; a retired
+    // service calls none of them.
     /// A recording started (true) or stopped (false) collecting audio.
     var onRecordingChanged: (@Sendable (Bool) -> Void)?
     /// A start came to nothing (the microphone failed to open).
@@ -130,6 +147,12 @@ final class DictationService: @unchecked Sendable {
     private var modelLoaded = false
     private(set) var modelUnloaded = false
     private var stopped = false
+    /// The recording's claim on the session gate, from its start to its delivery.
+    private var gateToken: SessionGate.Token?
+    /// Standby: the microphone changed during a recording and is reopened after it.
+    private var reopenInputAfterRecording = false
+    private let lifecycle = NSLock()
+    private var retired = false
     // The watchdog's view of the command worker.
     private let watch = NSCondition()
     private var commandStartedAt: Date?
@@ -142,9 +165,23 @@ final class DictationService: @unchecked Sendable {
         segmenter = AudioSegmenter(queue: jobs, vad: environment.vad)
         overlay = OverlayLevels(sink: environment.overlay)
         overlay.level = { [weak segmenter] in segmenter?.lastRMS ?? 0 }
-        segmenter.onCollectingChanged = { [weak self] value in self?.onRecordingChanged?(value) }
+        segmenter.onCollectingChanged = { [weak self] value in
+            guard let self, !self.isRetired else { return }
+            self.onRecordingChanged?(value)
+        }
         environment.input.onChunk = { [weak segmenter] chunk in segmenter?.collect(chunk) }
         environment.input.onClose = { [weak segmenter] in segmenter?.clearOnset() }
+        environment.input.onFailure = { [weak self] in self?.captureLost() }
+    }
+
+    /// The app gives this service up (`stop` follows, and blocks): from here on none of
+    /// its callbacks is delivered. Cheap, from any thread.
+    func retire() { lifecycle.withLock { retired = true } }
+    var isRetired: Bool { lifecycle.withLock { retired } }
+
+    private func report(_ callback: (@Sendable () -> Void)?) {
+        guard !isRetired else { return }
+        callback?()
     }
 
     var isRecording: Bool { segmenter.isCollecting }
@@ -176,7 +213,9 @@ final class DictationService: @unchecked Sendable {
     private func becameLoaded() {
         let standby = environment.settings.micStandby
         let input = environment.input
-        input.streamLock.withLock {
+        let prepared: Bool = input.streamLock.withLock {
+            // Stopping closes the microphone under this lock; nothing opens after it.
+            guard !isStopped else { return false }
             micStandby = standby
             dictationLog.info("Microphone standby: \(standby ? "on" : "off (on-demand)")")
             if standby {
@@ -187,37 +226,55 @@ final class DictationService: @unchecked Sendable {
                 // The first recording gets a capture helper that is already up.
                 input.prewarm()
             }
+            return true
         }
-        onReady?()
+        if prepared { report(onReady) }
     }
 
     /// Ends dictation: a running recording is dropped, the worker stops, the microphone
     /// and the model's helper go. Blocks until done; call it off the main thread.
     func stop() {
+        retire()
         let alreadyStopped: Bool = segmenter.lock.withLock {
             defer { stopped = true }
             return stopped
         }
         guard !alreadyStopped else { return }
-        if segmenter.freeze(discard: true) {
-            discardPendingJobs()
-            segmenter.discardRecording()
-            overlay.send("state cancelled")
-            environment.gate.release()
-        }
-        overlay.stopLevels()
-        jobs.put(TranscriptionJob(recordingID: -1, kind: .shutdown))
-        commands.put(("shutdown", {}))
+        // The recording goes wherever it is: still collecting, or frozen and waiting for
+        // its transcript or its insertion (a wedge). Nothing decoded for it is published,
+        // and the command that waits for its jobs wakes.
+        let wasCollecting = segmenter.freeze(discard: true)
+        segmenter.invalidate()
+        jobs.close(dropping: true)
+        segmenter.discardRecording()
+        if wasCollecting { overlay.send("state cancelled") }
+        overlay.retire()
+        releaseGate()
+        commands.close(dropping: true)
         watch.lock()
         watch.broadcast()
         watch.unlock()
+        // The last resume goes behind a pause still on its way; the media worker ends
+        // after it.
+        queueMedia { [media = environment.media] in media.resumePaused() }
+        mediaQueue.close(dropping: false)
         environment.input.close()
         environment.input.discardStandby()
         environment.backend.close()
-        queueMedia { [media = environment.media] in media.resumePaused() }
+        if !mediaQueue.join(timeout: Self.mediaShutdownWait) {
+            dictationLog.warning("The media players did not take their resume in time.")
+        }
     }
 
     private var isStopped: Bool { segmenter.lock.withLock { stopped } }
+
+    private func releaseGate() {
+        let token: SessionGate.Token? = segmenter.lock.withLock {
+            defer { gateToken = nil }
+            return gateToken
+        }
+        if let token { environment.gate.release(token) }
+    }
 
     // MARK: Commands
 
@@ -231,7 +288,7 @@ final class DictationService: @unchecked Sendable {
                 self.startRecording()
                 // Nothing collects (the microphone failed, the model is loading): the
                 // app must not wait for a release that has nothing to end.
-                if !self.isRecording { self.onIdle?() }
+                if !self.isRecording { self.report(self.onIdle) }
             }
         case .stop:
             queuedEnd("stop", discard: false)
@@ -243,7 +300,7 @@ final class DictationService: @unchecked Sendable {
             requestEnd("cancel", discard: true)
         case .quit:
             dictationLog.info("Shutdown requested.")
-            onQuit?()
+            report(onQuit)
         }
     }
 
@@ -271,9 +328,9 @@ final class DictationService: @unchecked Sendable {
     }
 
     private func commandWorker() {
+        // Ends when `stop` closes the queue.
         while let (name, body) = commands.get() {
             defer { commands.taskDone() }
-            if name == "shutdown" { return }
             watch.lock()
             commandName = name
             commandStartedAt = Date()
@@ -310,9 +367,8 @@ final class DictationService: @unchecked Sendable {
                 + "the audio or clipboard stack is wedged. Restarting dictation.")
             environment.overlay.showStatus("error", detail: nil)
             commandStartedAt = nil
-            let report = onWedged
             watch.unlock()
-            report?()
+            report(onWedged)
             watch.lock()
             return
         }
@@ -320,11 +376,12 @@ final class DictationService: @unchecked Sendable {
 
     // MARK: Media
 
+    /// Ends once `stop` has closed the queue and everything queued before, the last
+    /// resume included, has run.
     private func mediaWorker() {
         while let operation = mediaQueue.get() {
             operation()
             mediaQueue.taskDone()
-            if isStopped && mediaQueue.isEmpty { return }
         }
     }
 
@@ -349,10 +406,19 @@ final class DictationService: @unchecked Sendable {
     private func startRecording() {
         let settings = environment.settings
         let input = environment.input
-        guard !segmenter.isCollecting, isLoaded, !isStopped else { return }
-        guard environment.gate.tryAcquire() else {
-            dictationLog.info("Recording deferred while the model is changing.")
-            environment.overlay.showStatus("empty", detail: "Model is changing — try again in a moment")
+        guard !segmenter.isCollecting, isLoaded else { return }
+        // Taking the gate and stopping exclude each other: a stop either sees this claim
+        // and releases it, or comes first and nothing is claimed.
+        let (claimed, stopping): (Bool, Bool) = segmenter.lock.withLock {
+            guard !stopped else { return (false, true) }
+            gateToken = environment.gate.tryAcquire()
+            return (gateToken != nil, false)
+        }
+        guard claimed else {
+            if !stopping {
+                dictationLog.info("Recording deferred while the model is changing.")
+                environment.overlay.showStatus("empty", detail: "Model is changing — try again in a moment")
+            }
             return
         }
         // Before the microphone: a Bluetooth input can take seconds to open, and the
@@ -374,7 +440,7 @@ final class DictationService: @unchecked Sendable {
                         recordingStartedAt = nil
                         streamingRecording = false
                     }
-                    environment.gate.release()
+                    releaseGate()
                 }
             }
         }
@@ -398,10 +464,17 @@ final class DictationService: @unchecked Sendable {
                 }
             }
             try input.streamLock.withLock {
+                // Stopping closes the microphone under this lock; nothing opens after it.
+                guard !isStopped else { throw CaptureError.exited }
                 if !micStandby {
                     openedOnDemand = true
                     // Also readies a standby helper for the next recording.
                     try input.open(prepareNext: true)
+                } else if !input.isOpen {
+                    // Standby promises an open stream, but the open may have failed or
+                    // the device may have gone since: a recording never runs without one.
+                    dictationLog.warning("The standby microphone was not open; opening it now.")
+                    try input.open(prepareNext: false)
                 }
                 if let paused {
                     // Music still playing from the speakers must not open the dictation.
@@ -411,6 +484,7 @@ final class DictationService: @unchecked Sendable {
                 let backend = environment.backend
                 let streaming = backend.supportsStreaming
                 try segmenter.lock.withLock {
+                    guard !stopped else { throw CaptureError.exited }
                     recordingStartedAt = Date()
                     clearTranscriptLocked()
                     streamingRecording = streaming
@@ -434,9 +508,17 @@ final class DictationService: @unchecked Sendable {
             if !streamingRecording { startTicker() }
             started = true
         } catch {
+            guard !isStopped else { return }
             dictationLog.error("Could not start recording (\(type(of: error))).")
             environment.overlay.showStatus("empty", detail: "Could not start recording")
         }
+    }
+
+    /// The microphone stream ended on its own. A recording that was collecting ends as if
+    /// finished, so what was said so far is still transcribed; the next one opens anew.
+    private func captureLost() {
+        dictationLog.error("The microphone stopped delivering audio; its capture process ended.")
+        requestEnd("capture-lost")
     }
 
     private func startStreamingLocked(_ backend: SpeechBackend) {
@@ -462,12 +544,21 @@ final class DictationService: @unchecked Sendable {
                 recordingStartedAt = nil
                 streamingRecording = false
             }
-            environment.gate.release()
+            releaseGate()
         }
         guard segmenter.freeze(discard: discard) else { return }
         segmenter.lock.withLock { livePreviewActive = false }
         input.streamLock.withLock {
-            if !micStandby { input.close() }
+            guard !isStopped else { return }
+            if !micStandby {
+                input.close()
+            } else if reopenInputAfterRecording {
+                // The microphone chosen during the recording, from the next one on.
+                do { try input.restart(device: input.device) } catch {
+                    dictationLog.warning("Could not switch the capture device: \(error)")
+                }
+            }
+            reopenInputAfterRecording = false
         }
         if discard {
             // The worker may be decoding already; the invalidated recording id keeps it
@@ -491,9 +582,13 @@ final class DictationService: @unchecked Sendable {
             // Earlier segments and an in-flight preview finish first; that preview may
             // already be the tail's transcript.
             jobs.join()
+            guard !isStopped else { return }
             segmenter.finishRecording()
         }
         jobs.join()
+        // Stopped meanwhile (a wedge, a model switch, quit): the recording was given up,
+        // and its text must not land in whatever has the focus now.
+        guard !isStopped else { return }
 
         let (text, failed) = segmenter.lock.withLock {
             (transcribedChunks.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines),
@@ -510,7 +605,7 @@ final class DictationService: @unchecked Sendable {
     }
 
     private func deliver(_ text: String) {
-        switch Insertion.deliver(text, using: environment.insertion) {
+        switch Insertion.deliver(text, using: environment.insertion, while: { [weak self] in self?.isStopped == false }) {
         case .pasted:
             overlay.send("state success")
         case .copied:
@@ -521,17 +616,14 @@ final class DictationService: @unchecked Sendable {
         case .failed:
             overlay.send(OverlayLevels.line("detail", "Clipboard unavailable"))
             overlay.send("state empty")
+        case .abandoned:
+            break
         }
     }
 
-    /// Drops waiting jobs once every producer has stopped; a shutdown stays queued.
+    /// Drops waiting jobs once every producer has stopped.
     private func discardPendingJobs() {
-        var keep: [TranscriptionJob] = []
-        while let job = jobs.getNow() {
-            if job.kind == .shutdown { keep.append(job) }
-            jobs.taskDone()
-        }
-        for job in keep { jobs.put(job) }
+        while jobs.getNow() != nil { jobs.taskDone() }
     }
 
     // MARK: The segment ticker
@@ -563,24 +655,30 @@ final class DictationService: @unchecked Sendable {
             let done: Bool = segmenter.lock.withLock {
                 guard segmenter.isCollecting, segmenter.recordingID == id else { return true }
                 // Real segments win; enqueueing here is atomic with a freeze.
-                guard jobs.unfinishedTasks == 0, !segmenter.audioBuffer.isEmpty else { return false }
                 let chunks = segmenter.audioBuffer.count
+                guard jobs.unfinishedTasks == 0, chunks > 0 else { return false }
                 let key = Covered(segment: segmenter.segmentsQueued, speechEnd: chunks - segmenter.quietTailChunks)
                 let speculate = segmenter.quietTailChunks >= AudioSegmenter.speculateQuietChunks && key != covered
                 let periodic = livePreviewActive && Date().timeIntervalSince(lastPreview) >= Self.previewInterval
                 guard speculate || periodic else { return false }
                 let window = speculate ? Self.speculateMaximumSeconds : Self.previewMaximumSeconds
                 guard let snapshot = segmenter.snapshotLocked(seconds: window) else { return false }
+                let before = covered
                 if speculate { covered = key }  // one try per pause, whole or not
                 // A tail is only good for the pill.
                 if !snapshot.whole && !livePreviewActive { return false }
-                lastPreview = Date()
                 if Double(snapshot.audio.count) >= Self.previewMinimumSeconds * Double(dictationSampleRate) {
                     if snapshot.whole { covered = key }
-                    jobs.put(TranscriptionJob(recordingID: id, kind: .preview, audio: snapshot.audio,
-                                              previewSegment: segmenter.segmentsQueued,
-                                              previewChunks: snapshot.whole ? chunks : -1))
+                    // Only into an idle queue, checked and queued in one step: a job
+                    // that arrived since the check above goes first, and this try waits.
+                    guard jobs.putIfIdle(TranscriptionJob(recordingID: id, kind: .preview, audio: snapshot.audio,
+                                                          previewSegment: segmenter.segmentsQueued,
+                                                          previewChunks: snapshot.whole ? chunks : -1)) else {
+                        covered = before
+                        return false
+                    }
                 }
+                lastPreview = Date()
                 return false
             }
             if done { return }
@@ -613,13 +711,14 @@ final class DictationService: @unchecked Sendable {
             try backend.load()
         } catch {
             dictationLog.error("The model could not be loaded (\(error)).")
-            onFailed?()
+            report(onFailed)
             return
         }
         segmenter.lock.withLock {
             modelLoaded = true
             modelUnloaded = false
         }
+        guard !isStopped else { return }
         dictationLog.info("Model loaded. Ready to record.")
         warmUp()
         becameLoaded()
@@ -641,16 +740,18 @@ final class DictationService: @unchecked Sendable {
                     }
                     continue
                 }
-                guard let next = jobs.get(timeout: remaining) else { continue }
+                guard let next = jobs.get(timeout: remaining) else {
+                    if jobs.isClosed { return }
+                    continue
+                }
                 job = next
             } else {
-                guard let next = jobs.get() else { continue }
+                // Nil only once `stop` has closed the queue.
+                guard let next = jobs.get() else { return }
                 job = next
             }
             defer { jobs.taskDone() }
             switch job.kind {
-            case .shutdown:
-                return
             case .idleCheck:
                 continue
             case .preload:
@@ -790,9 +891,16 @@ final class DictationService: @unchecked Sendable {
         let device = InputDevices.resolve(settings.microphone, devices: environment.devices)
         let standby = settings.micStandby
         input.streamLock.withLock {
+            // Stopping closes the microphone under this lock; nothing opens after it.
+            guard !isStopped else { return }
             if device != input.device {
                 dictationLog.info("Capture device changed to: \(device ?? "system default")")
-                if segmenter.isCollecting || !micStandby {
+                if segmenter.isCollecting {
+                    // Never in the middle of a recording; in standby the stream is
+                    // reopened on the new device once the recording has ended.
+                    input.device = device
+                    reopenInputAfterRecording = true
+                } else if !micStandby {
                     input.device = device
                 } else {
                     do { try input.restart(device: device) } catch {
@@ -826,6 +934,7 @@ final class OverlayLevels: @unchecked Sendable {
     var level: () -> Float = { 0 }
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
+    private var retired = false
     private let queue = DispatchQueue(label: "com.localvoice.overlay-levels")
 
     init(sink: OverlaySink) {
@@ -844,20 +953,35 @@ final class OverlayLevels: @unchecked Sendable {
         return max(0, min(1, (decibels + 60) / 48))
     }
 
+    /// The service has stopped: the pill belongs to its successor, and nothing a command
+    /// of this one still does reaches it.
+    func retire() {
+        lock.withLock {
+            retired = true
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    private var isRetired: Bool { lock.withLock { retired } }
+
     func send(_ command: String) {
+        guard !isRetired else { return }
         if command.hasPrefix("state ") { stopLevels() }
         sink.send(command)
     }
 
     /// The armed circle (or the hidden pill) grows into the recording pill.
     func show() {
+        guard !isRetired else { return }
         sink.send("show")
         lock.withLock {
+            guard !retired else { return }
             timer?.cancel()
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now(), repeating: 0.04)
             timer.setEventHandler { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isRetired else { return }
                 self.sink.send(String(format: "level %.4f", Self.normalized(self.level())))
             }
             self.timer = timer
@@ -874,6 +998,7 @@ final class OverlayLevels: @unchecked Sendable {
 
     /// Esc: the transcript lines go and the pill says cancelled.
     func discard() {
+        guard !isRetired else { return }
         stopLevels()
         sink.send("final")
         sink.send("partial")

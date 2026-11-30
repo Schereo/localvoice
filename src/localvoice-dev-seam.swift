@@ -64,6 +64,7 @@ final class WavInput: AudioInput, @unchecked Sendable {
     var device: String?
     var onChunk: (@Sendable ([Float]) -> Void)?
     var onClose: (@Sendable () -> Void)?
+    var onFailure: (@Sendable () -> Void)?
     private let samples: [Float]
     private let lock = NSLock()
     private var running = false

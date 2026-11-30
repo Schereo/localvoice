@@ -132,6 +132,9 @@ final class MicCapture: @unchecked Sendable {
     var onChunk: (@Sendable ([Float]) -> Void)?
     /// Called when the microphone was released (the onset roll ends with it).
     var onClose: (@Sendable () -> Void)?
+    /// Called on the reader thread when the capturing helper ended on its own (the device
+    /// went away, the helper died); not when `close` or `restart` ended it.
+    var onFailure: (@Sendable () -> Void)?
 
     init(helper: URL) {
         self.helper = helper
@@ -149,9 +152,17 @@ final class MicCapture: @unchecked Sendable {
 
     /// Has a standby helper waiting for the next recording: one idle process and no
     /// microphone access until a recording sends it the device.
-    func prewarm() {
+    func prewarm() { prepareStandby(wanting: true) }
+
+    /// `wanting`: the caller asks for a standby helper (and may bring back a discarded
+    /// one); otherwise one is only prepared while it is still wanted.
+    private func prepareStandby(wanting: Bool) {
         lock.lock()
-        standbyWanted = true
+        if wanting { standbyWanted = true }
+        if !standbyWanted {
+            lock.unlock()
+            return
+        }
         if let standby, standby.isRunning {
             lock.unlock()
             return
@@ -186,10 +197,9 @@ final class MicCapture: @unchecked Sendable {
     func open(prepareNext: Bool = false) throws {
         try streamLock.withLock { try openLocked() }
         if prepareNext {
-            Thread.detachNewThread { [weak self] in
-                guard let self, self.lock.withLock({ self.standbyWanted }) else { return }
-                self.prewarm()
-            }
+            // Only while a standby helper is still wanted: one discarded meanwhile
+            // (shutdown, standby mode) stays gone.
+            Thread.detachNewThread { [weak self] in self?.prepareStandby(wanting: false) }
         }
     }
 
@@ -326,7 +336,16 @@ final class MicCapture: @unchecked Sendable {
                     Darwin.read(process.output, $0.baseAddress! + filled, blockBytes - filled)
                 }
                 if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { return }
+                guard count > 0 else {
+                    // Still the capturing helper: nobody closed it, it ended by itself.
+                    let lost: Bool = lock.withLock {
+                        guard active === process else { return false }
+                        active = nil
+                        return true
+                    }
+                    if lost { onFailure?() }
+                    return
+                }
                 filled += count
             }
             let samples = buffer.withUnsafeBytes { raw in

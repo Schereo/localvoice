@@ -3726,7 +3726,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private var readyTimeout: DispatchWorkItem?
     // Held by a recording until its text is inserted, and by a model switch.
     private let gate = SessionGate()
-    private var holdsGate = false
+    private var gateToken: SessionGate.Token?
     private let overlay = AppOverlay()
     private var pending: Switch?
     private var nextModel: String?
@@ -4002,15 +4002,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     // A recording holds the gate until its text is inserted; a model switch waits for
     // that, and a recording during a switch is refused.
     private func takeGate() -> Bool {
-        guard !holdsGate, gate.tryAcquire() else { return false }
-        holdsGate = true
+        guard gateToken == nil, let token = gate.tryAcquire() else { return false }
+        gateToken = token
         return true
     }
 
     private func releaseGate() {
-        if holdsGate {
-            holdsGate = false
-            gate.release()
+        if let token = gateToken {
+            gateToken = nil
+            gate.release(token)
         }
     }
 
@@ -4048,10 +4048,13 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     /// Ends the current dictation (off the main thread: it waits for the helpers to
     /// go), then continues in `ended`.
     private func stopService(wedged: Bool = false) {
-        guard let current = service, let model = childModel else { return }
-        current.onReady = nil
-        current.onFailed = nil
-        current.onWedged = nil
+        // One stop per dictation: a second request (a failure or quit while it stops) must
+        // not continue before the first has let go of the helpers.
+        guard let current = service, let model = childModel, !current.isRetired else { return }
+        // From here on it calls nobody (its callbacks are read on its own threads and
+        // stay as they are); what is already on its way to the main thread is dropped
+        // there (`isLive`).
+        current.retire()
         shortcuts.dictation(.stopped)
         DispatchQueue.global(qos: .userInitiated).async {
             current.stop()
@@ -4127,17 +4130,28 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             insertion: insertion, settings: settings, gate: gate))
         let shortcuts = self.shortcuts
         let onMain = onMainThread
-        // The app delegate lives as long as the app; only the current dictation counts.
+        // The app delegate lives as long as the app; only the current dictation counts,
+        // and only until the app gives it up.
         let token = ObjectIdentifier(dictation)
-        dictation.onRecordingChanged = { value in onMain { shortcuts.dictation(.recording(value)) } }
+        dictation.onRecordingChanged = { [self] value in
+            onMain {
+                guard self.isLive(token) else { return }
+                shortcuts.dictation(.recording(value))
+            }
+        }
 #if LOCALVOICE_DEV_BUILD
         // The file test must not take Return and Esc from the apps in front.
         if testInput != nil { dictation.onRecordingChanged = nil }
 #endif
-        dictation.onIdle = { onMain { shortcuts.dictation(.idle) } }
+        dictation.onIdle = { [self] in
+            onMain {
+                guard self.isLive(token) else { return }
+                shortcuts.dictation(.idle)
+            }
+        }
         dictation.onReady = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 shortcuts.dictation(.ready)
                 self.becameReady(model)
 #if LOCALVOICE_DEV_BUILD
@@ -4151,19 +4165,19 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
         dictation.onFailed = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 self.stopService()
             }
         }
         dictation.onWedged = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 self.stopService(wedged: true)
             }
         }
         dictation.onQuit = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 // ⌥Esc stops dictation, as it stopped the service; Restart brings it back.
                 self.stoppedByUser = true
                 self.stopService()
@@ -4186,6 +4200,12 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         readyTimeout?.cancel()
         readyTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 150, execute: timeout)
+    }
+
+    /// Whether `token` names the dictation that runs now and has not been given up.
+    private func isLive(_ token: ObjectIdentifier) -> Bool {
+        guard let service, ObjectIdentifier(service) == token else { return false }
+        return !service.isRetired
     }
 
     private func becameReady(_ model: String) {
