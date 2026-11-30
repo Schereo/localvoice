@@ -11,6 +11,11 @@ does it in Swift.
 
 ## [Unreleased]
 
+### Removed
+
+- The pill's download and permission states, which nothing has shown since
+  the app took over dictation, and its `progress` command.
+
 ## [2.0.0] — 2026-11-30
 
 ### Added

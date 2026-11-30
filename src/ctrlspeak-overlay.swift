@@ -16,8 +16,6 @@ enum OverlayMode: String {
     case processing
     case success
     case empty
-    case permission
-    case download
     case cancelled
     case clipboard
     case error
@@ -54,13 +52,6 @@ final class RecorderHUDView: NSView {
     private var recordingStartedAt = Date()
     private nonisolated(unsafe) var animationTimer: Timer?
 
-    // Progress is nil while the total download size is still unknown, which
-    // makes the bar fall back to an indeterminate sweep. The displayed value
-    // eases toward the target: Hugging Face's Xet backend materialises the
-    // file in large chunk batches, so raw measurements arrive as jumps that
-    // would make the bar stutter.
-    private var progressFraction: CGFloat?
-    private var displayedProgress: CGFloat = 0
     private var detailText = ""
 
     // The live transcript, split into what is settled and what may still
@@ -115,7 +106,7 @@ final class RecorderHUDView: NSView {
 
     private static func isAnimated(_ mode: OverlayMode) -> Bool {
         switch mode {
-        case .arming, .recording, .processing, .success, .permission, .download:
+        case .arming, .recording, .processing, .success:
             return true
         case .empty, .failed, .cancelled, .clipboard, .error:
             return false
@@ -289,8 +280,6 @@ final class RecorderHUDView: NSView {
                 width: width,
                 height: RecorderHUDView.controlBandHeight + CGFloat(lines) * transcriptLineHeight + 10
             )
-        case .permission, .download:
-            return NSSize(width: 358, height: 56)
         case .arming, .processing, .success, .cancelled:
             // Circles: the controller sizes them itself, centred on the band.
             return nil
@@ -318,15 +307,6 @@ final class RecorderHUDView: NSView {
         }
     }
 
-    func setProgress(_ newProgress: Double?) {
-        if let newProgress, newProgress >= 0 {
-            progressFraction = CGFloat(max(0, min(1, newProgress)))
-        } else {
-            progressFraction = nil
-        }
-        needsDisplay = true
-    }
-
     func setDetail(_ text: String) {
         detailText = text
         needsDisplay = true
@@ -336,9 +316,6 @@ final class RecorderHUDView: NSView {
         phase += 0.13
         displayedLevel += (targetLevel - displayedLevel) * 0.24
         targetLevel *= 0.94
-        if let target = progressFraction {
-            displayedProgress += (target - displayedProgress) * 0.08
-        }
         needsDisplay = true
     }
 
@@ -386,10 +363,6 @@ final class RecorderHUDView: NSView {
                 color: NSColor(calibratedRed: 0.95, green: 0.62, blue: 0.15, alpha: 1),
                 symbol: "exclamationmark"
             )
-        case .permission:
-            drawPermission()
-        case .download:
-            drawDownload()
         }
     }
 
@@ -760,151 +733,6 @@ final class RecorderHUDView: NSView {
             : color.blended(withFraction: 0.38, of: .black) ?? color
     }
 
-    private func drawPermission() {
-        let centerY = bounds.midY
-        let amber = NSColor(calibratedRed: 1.00, green: 0.72, blue: 0.28, alpha: 1)
-
-        amber.withAlphaComponent(0.18).setFill()
-        NSBezierPath(ovalIn: NSRect(x: 16, y: centerY - 11, width: 22, height: 22)).fill()
-
-        // A soft breathing halo keeps the pill readable as a "needs you" state.
-        let pulse = (sin(phase * 0.9) + 1) / 2
-        amber.withAlphaComponent(0.10 + pulse * 0.12).setFill()
-        NSBezierPath(ovalIn: NSRect(x: 12, y: centerY - 15, width: 30, height: 30)).fill()
-
-        amber.setStroke()
-        let mark = NSBezierPath()
-        mark.lineWidth = 2
-        mark.lineCapStyle = .round
-        mark.move(to: NSPoint(x: 27, y: centerY + 6))
-        mark.line(to: NSPoint(x: 27, y: centerY - 1))
-        mark.move(to: NSPoint(x: 27, y: centerY - 5))
-        mark.line(to: NSPoint(x: 27, y: centerY - 5.2))
-        mark.stroke()
-
-        drawText(
-            "Permissions required",
-            in: NSRect(x: 50, y: 30, width: 290, height: 18),
-            font: .systemFont(ofSize: 13, weight: .semibold),
-            color: ink.withAlphaComponent(0.92),
-            alignment: .left
-        )
-
-        drawText(
-            detailText.isEmpty ? "Open System Settings to grant access" : detailText,
-            in: NSRect(x: 50, y: 11, width: 290, height: 15),
-            font: .systemFont(ofSize: 10.5, weight: .medium),
-            color: emphasized(amber).withAlphaComponent(0.90),
-            alignment: .left
-        )
-    }
-
-    private func drawDownload() {
-        let centerY = bounds.midY
-        accent.withAlphaComponent(0.18).setFill()
-        NSBezierPath(ovalIn: NSRect(x: 16, y: centerY - 11, width: 22, height: 22)).fill()
-
-        // Downward arrow, nudged by a slow bob so the pill never looks frozen.
-        let bob = sin(phase * 1.15) * 1.2
-        accent.setStroke()
-        let arrow = NSBezierPath()
-        arrow.lineWidth = 1.8
-        arrow.lineCapStyle = .round
-        arrow.lineJoinStyle = .round
-        arrow.move(to: NSPoint(x: 27, y: centerY + 5 + bob))
-        arrow.line(to: NSPoint(x: 27, y: centerY - 3 + bob))
-        arrow.move(to: NSPoint(x: 23, y: centerY + 0.5 + bob))
-        arrow.line(to: NSPoint(x: 27, y: centerY - 3.5 + bob))
-        arrow.line(to: NSPoint(x: 31, y: centerY + 0.5 + bob))
-        arrow.stroke()
-
-        accent.withAlphaComponent(0.55).setStroke()
-        let tray = NSBezierPath()
-        tray.lineWidth = 1.8
-        tray.lineCapStyle = .round
-        tray.move(to: NSPoint(x: 22, y: centerY - 6))
-        tray.line(to: NSPoint(x: 32, y: centerY - 6))
-        tray.stroke()
-
-        drawText(
-            "Downloading model",
-            in: NSRect(x: 50, y: 31, width: 200, height: 17),
-            font: .systemFont(ofSize: 13, weight: .semibold),
-            color: ink.withAlphaComponent(0.92),
-            alignment: .left
-        )
-
-        if progressFraction != nil {
-            // Box top chosen so the digits share the title's baseline.
-            drawText(
-                "\(Int((displayedProgress * 100).rounded()))%",
-                in: NSRect(x: bounds.width - 108, y: 30.5, width: 90, height: 16),
-                font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
-                color: ink.withAlphaComponent(0.62),
-                alignment: .right
-            )
-        }
-
-        drawProgressBar(in: NSRect(x: 50, y: 24, width: bounds.width - 68, height: 5))
-
-        if !detailText.isEmpty {
-            drawText(
-                detailText,
-                in: NSRect(x: 50, y: 8, width: bounds.width - 68, height: 15),
-                font: .systemFont(ofSize: 10.5, weight: .medium),
-                color: ink.withAlphaComponent(0.55),
-                alignment: .left
-            )
-        }
-    }
-
-    private func drawProgressBar(in rect: NSRect) {
-        let radius = rect.height / 2
-        let track = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-
-        ink.withAlphaComponent(0.12).setFill()
-        track.fill()
-
-        NSGraphicsContext.saveGraphicsState()
-        track.addClip()
-
-        let accent = self.accent.withAlphaComponent(0.95)
-
-        if progressFraction != nil {
-            let fraction = max(0, min(1, displayedProgress))
-            accent.setFill()
-            NSBezierPath(rect: NSRect(
-                x: rect.minX,
-                y: rect.minY,
-                width: max(rect.height, rect.width * fraction),
-                height: rect.height
-            )).fill()
-
-            // Highlight riding the leading edge, so slow downloads still move.
-            let shimmer = (sin(phase * 1.6) + 1) / 2
-            accent.withAlphaComponent(0.35 + shimmer * 0.4).setFill()
-            NSBezierPath(rect: NSRect(
-                x: max(rect.minX, rect.minX + rect.width * fraction - 26),
-                y: rect.minY,
-                width: 26,
-                height: rect.height
-            )).fill()
-        } else {
-            let segmentWidth = rect.width * 0.32
-            let travel = rect.width + segmentWidth
-            let offset = CGFloat(fmod(Double(phase) * 26.0, Double(travel)))
-            accent.withAlphaComponent(0.85).setFill()
-            NSBezierPath(rect: NSRect(
-                x: rect.minX - segmentWidth + offset,
-                y: rect.minY,
-                width: segmentWidth,
-                height: rect.height
-            )).fill()
-        }
-
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
     /// Draw one line with its cap-height block optically centred on the
     /// rect's vertical middle. draw(in:) lays text out from the box top, so
     /// naive boxes leave caps-only labels (DE, AUTO, digits) sitting high.
@@ -1151,9 +979,6 @@ final class OverlayController: NSObject {
             // command would flash the recording UI for a frame.
             if let initialMode = OverlayMode(rawValue: launchMode) {
                 hudView.setMode(initialMode)
-                if initialMode == .download {
-                    hudView.setProgress(nil)
-                }
             }
             if readsCommands { startReadingCommands() }
         }
@@ -1662,9 +1487,6 @@ final class OverlayController: NSObject {
                 return
             }
             applyState(newMode)
-        case "progress":
-            // "progress" without a value, or a negative one, means indeterminate.
-            hudView.setProgress(parts.count == 2 ? Double(parts[1]) : nil)
         case "detail":
             hudView.setDetail(parts.count == 2 ? parts[1] : "")
         case "final":
