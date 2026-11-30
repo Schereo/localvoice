@@ -31,12 +31,12 @@ SPEC.loader.exec_module(staging)
 
 
 # Whisper, Parakeet, Nemotron and Qwen3-ASR run in the native engine helper, so the
-# Python runtime carries no inference package: numpy (VAD and audio), certifi (model
-# downloads over the stdlib in localvoice_models.py), and the macOS input and UI glue.
+# Python runtime carries no inference package: numpy (VAD and audio) and the macOS
+# input and UI glue. Models are downloaded by the app (src/localvoice-model-store.swift).
 # Audio capture uses native ctrlspeak-mic, beeps use NSSound, and the service runs
 # headless — so sounddevice, soundfile, textual, pygments, and rich are omitted too.
 DEPENDENCIES = [
-    "numpy", "certifi",
+    "numpy",
     "pynput", "pyperclip",
     "pyobjc-framework-Cocoa", "pyobjc-framework-Quartz",
     "pyobjc-framework-ApplicationServices", "pyobjc-framework-CoreText",
@@ -310,13 +310,10 @@ def main():
         if args.portable:
             # The embedded runtime sits where the release layout expects it.
             wrapper.write_text(original)
-            launch_config = staging.LAUNCH_CONFIG
         else:
             wrapper.write_text(original.replace(runtime_prefix, f"RUNTIME={shlex.quote(str(runtime))}", 1))
-            launch_config = staging.LAUNCH_CONFIG.replace(
-                "model_python=runtime/bin/python3.11", f"model_python={python}")
         wrapper.chmod(0o755)
-        (resources / "launch.conf").write_text(launch_config + staging.VAD_CONFIG + staging.ENGINE_CONFIG)
+        (resources / "launch.conf").write_text(staging.LAUNCH_CONFIG + staging.VAD_CONFIG + staging.ENGINE_CONFIG)
         (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": args.bundle_identifier,
             "CFBundleExecutable": "LocalVoice",

@@ -70,6 +70,13 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     src/localvoice-model-catalog.swift src/localvoice-model-store.swift tests/model_store_tests.swift \
     -o "$BUILD/model-store-tests"
   "$BUILD/model-store-tests" "$BUILD"
+  # The store's command-line tool (scripts/check-nvidia.sh, the smoke tests); status only.
+  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    src/localvoice-model-catalog.swift src/localvoice-model-store.swift scripts/localvoice-models.swift \
+    -o "$BUILD/localvoice-models"
+  LOCALVOICE_MODELS_DIR="$BUILD/no-models" "$BUILD/localvoice-models" status > /dev/null
+  [[ ! -e "$BUILD/no-models" ]]
   xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"

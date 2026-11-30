@@ -30,22 +30,21 @@ if [[ -d "$WORKER_DIR/FluidAudio_FluidAudio.bundle" ]]; then
   cp -R "$WORKER_DIR/FluidAudio_FluidAudio.bundle" "$HELPERS/"
 fi
 export LOCALVOICE_ENGINE="$HELPERS/localvoice-engine"
-export HF_HUB_CACHE="$WORK/empty-hub"
 export LOCALVOICE_MODELS_DIR="$WORK/Models"
 if [[ "$1" == "--reuse-store" ]]; then
   LOCALVOICE_MODELS_DIR="$(cd "$2" && pwd)"
 fi
 
 MODELS=(parakeet-ultra parakeet-redux nemotron-unified-0.6b)
+# The app's model store, as a command-line tool.
+xcrun swiftc -O -parse-as-library -module-cache-path "$WORK/module-cache" \
+  "$ROOT/src/localvoice-model-catalog.swift" "$ROOT/src/localvoice-model-store.swift" \
+  "$ROOT/scripts/localvoice-models.swift" -o "$WORK/localvoice-models"
 if [[ "$1" == "--download" ]]; then
   echo 'Downloading 1.48 GB of pinned assets into the temporary model store.'
   for model in "${MODELS[@]}"; do
     echo "Downloading $model"
-    if ! python3 -I -B "$ROOT/patches/ctrlspeak-1.8.0/localvoice_models.py" \
-        download "$model" > "$WORK/download.jsonl"; then
-      tail -n 1 "$WORK/download.jsonl" >&2
-      exit 1
-    fi
+    "$WORK/localvoice-models" download "$model" > /dev/null
   done
 fi
 
@@ -58,6 +57,6 @@ done
 for model in "${MODELS[@]}"; do
   sandbox-exec -p '(version 1) (allow default) (deny network*)' \
     "$(command -v python3)" -I -B "$ROOT/scripts/smoke-parakeet.py" "$model" \
-    --worker "$LOCALVOICE_ENGINE" \
+    --worker "$LOCALVOICE_ENGINE" --model-dir "$("$WORK/localvoice-models" resolve "$model")" \
     --wav "$WORK/de.wav" --expect 'Guten Morgen' --wav "$WORK/en.wav" --expect 'Good morning'
 done
