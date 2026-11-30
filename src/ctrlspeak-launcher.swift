@@ -1459,6 +1459,11 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = true
+#if LOCALVOICE_DEV_BUILD
+        // A dev build started with its own data and model folders keeps them across the
+        // relaunch; without them the new copy would use the installed app's.
+        configuration.environment = ProcessInfo.processInfo.environment.filter { $0.key.hasPrefix("LOCALVOICE_") }
+#endif
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
             let launched = error == nil && (app?.processIdentifier ?? -1) > 0
             Task { @MainActor [weak self] in self?.reopenFinished(launched) }
@@ -3707,7 +3712,6 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private static let defaultModel = "whisper-turbo"
     private let config: [String: String]
     private let arguments: [String]
-    private let selection: URL
     private let instanceLock: Int32
     private let menuBar = MenuBarController()
     private var library: StoreModelLibraryBackend?
@@ -3726,11 +3730,12 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private var readyTimeout: DispatchWorkItem?
     // Held by a recording until its text is inserted, and by a model switch.
     private let gate = SessionGate()
-    private var holdsGate = false
+    private var gateToken: SessionGate.Token?
     private let overlay = AppOverlay()
     private var pending: Switch?
     private var nextModel: String?
     private var stopping = false
+    private var libraryStopped = false
     private var permissionChecklist: PermissionChecklist?
     private var readyWindow: ReadyWindowController?
     // Set when the permissions were completed in this run; the first ready model then
@@ -3755,14 +3760,13 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         var data = files.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LocalVoice", isDirectory: true)
 #if LOCALVOICE_DEV_BUILD
-        // Dev builds only: another data directory (lock, selected model, service state),
+        // Dev builds only: another data directory (lock, service log),
         // so a test build runs beside the installed app.
         if let override = ProcessInfo.processInfo.environment["LOCALVOICE_DATA_DIR"], !override.isEmpty {
             data = URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
         }
 #endif
         try files.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        selection = data.appendingPathComponent("selected-model")
         let descriptor = open(data.appendingPathComponent("app.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
         guard descriptor >= 0 else { throw POSIXError(.EIO) }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
@@ -3770,21 +3774,16 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             throw POSIXError(.EWOULDBLOCK)
         }
         instanceLock = descriptor
+        // With the lock held: no other copy reads or writes the choice meanwhile.
+        SelectedModel.migrate(from: data.appendingPathComponent("selected-model"), into: settingsStore)
         // Dictation's log (never transcripts), where the Python service kept its own.
         DictationLog.shared = DictationLog(file: data.appendingPathComponent("service.log"))
         super.init()
     }
 
-    private var savedModel: String? {
-        guard let value = try? String(contentsOf: selection, encoding: .utf8),
-              Self.allowedModel(value) else { return nil }
-        return value
-    }
+    private var savedModel: String? { SelectedModel.current(in: settingsStore) }
 
-    private static func allowedModel(_ id: String) -> Bool {
-        [defaultModel, "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux", "nemotron-unified-0.6b",
-         "qwen3-asr-1.7b"].contains(id)
-    }
+    private static func allowedModel(_ id: String) -> Bool { SelectedModel.allowed.contains(id) }
 
     func begin() {
         library = StoreModelLibraryBackend(store: modelStore, selectedModel: nil) { [weak self] model, complete in
@@ -3858,8 +3857,9 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
 
     private var permissionsGranted: Bool {
 #if LOCALVOICE_DEV_BUILD
-        // The file test needs neither the microphone nor the keyboard.
-        if DevPipelineTest.wav != nil { return true }
+        // The file test needs neither the microphone nor the keyboard. Only a file that
+        // was read and checked gets here; an unusable one has ended the app.
+        if DevPipelineTest.recording != nil { return true }
 #endif
         return microphoneState() == .granted && accessibilityState() == .granted && inputMonitoringState() == .granted
     }
@@ -4002,15 +4002,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     // A recording holds the gate until its text is inserted; a model switch waits for
     // that, and a recording during a switch is refused.
     private func takeGate() -> Bool {
-        guard !holdsGate, gate.tryAcquire() else { return false }
-        holdsGate = true
+        guard gateToken == nil, let token = gate.tryAcquire() else { return false }
+        gateToken = token
         return true
     }
 
     private func releaseGate() {
-        if holdsGate {
-            holdsGate = false
-            gate.release()
+        if let token = gateToken {
+            gateToken = nil
+            gate.release(token)
         }
     }
 
@@ -4048,10 +4048,13 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     /// Ends the current dictation (off the main thread: it waits for the helpers to
     /// go), then continues in `ended`.
     private func stopService(wedged: Bool = false) {
-        guard let current = service, let model = childModel else { return }
-        current.onReady = nil
-        current.onFailed = nil
-        current.onWedged = nil
+        // One stop per dictation: a second request (a failure or quit while it stops) must
+        // not continue before the first has let go of the helpers.
+        guard let current = service, let model = childModel, !current.isRetired else { return }
+        // From here on it calls nobody (its callbacks are read on its own threads and
+        // stay as they are); what is already on its way to the main thread is dropped
+        // there (`isLive`).
+        current.retire()
         shortcuts.dictation(.stopped)
         DispatchQueue.global(qos: .userInitiated).async {
             current.stop()
@@ -4092,7 +4095,21 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private func launch(_ model: String, directory: URL, engine: URL) {
         guard !stopping else { return }
         let settings = DictationSettings(read: readSetting)
+        // The helper is started more than once (after an idle unload, after a crash), and
+        // the model may have changed on disk since it was verified above: every start
+        // verifies it again (unchanged files are not hashed twice), and Whisper is told
+        // which file to open instead of taking whatever ggml file it finds.
+        let store = modelStore
+        var pinned: [String] = []
+        if SpeechBackends.variant(for: model) == "whisper" {
+            guard let assets = try? store.model(model).assets, assets.count == 1 else {
+                failedStart(model)
+                return
+            }
+            pinned = [assets[0].name, "\(assets[0].size)"]
+        }
         guard let backend = SpeechBackends.make(model: model, directory: directory, helper: engine,
+                                                arguments: pinned, verify: { _ = try store.resolve(model) },
                                                 language: { settings.language(for: model) },
                                                 vocabulary: { settings.vocabulary }),
               let mic = config["mic"] else {
@@ -4110,12 +4127,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         var input: AudioInput = MicCapture(helper: URL(fileURLWithPath: mic))
         var insertion: InsertionSystem = SystemInsertion()
 #if LOCALVOICE_DEV_BUILD
-        let testInput: WavInput? = DevPipelineTest.wav.flatMap { wav in
-            do { return WavInput(samples: try DevPipelineTest.samples(wav)) } catch {
-                dictationLog.error("The test file could not be read (\(error)).")
-                return nil
-            }
-        }
+        let testInput: WavInput? = DevPipelineTest.recording.map { WavInput(samples: $0) }
         if let file = testInput {
             input = file
             insertion = FileInsertion(url: DevPipelineTest.result)
@@ -4127,22 +4139,34 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             insertion: insertion, settings: settings, gate: gate))
         let shortcuts = self.shortcuts
         let onMain = onMainThread
-        // The app delegate lives as long as the app; only the current dictation counts.
+        // The app delegate lives as long as the app; only the current dictation counts,
+        // and only until the app gives it up.
         let token = ObjectIdentifier(dictation)
-        dictation.onRecordingChanged = { value in onMain { shortcuts.dictation(.recording(value)) } }
+        dictation.onRecordingChanged = { [self] value in
+            onMain {
+                guard self.isLive(token) else { return }
+                shortcuts.dictation(.recording(value))
+            }
+        }
 #if LOCALVOICE_DEV_BUILD
         // The file test must not take Return and Esc from the apps in front.
         if testInput != nil { dictation.onRecordingChanged = nil }
 #endif
-        dictation.onIdle = { onMain { shortcuts.dictation(.idle) } }
+        dictation.onIdle = { [self] in
+            onMain {
+                guard self.isLive(token) else { return }
+                shortcuts.dictation(.idle)
+            }
+        }
         dictation.onReady = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 shortcuts.dictation(.ready)
                 self.becameReady(model)
 #if LOCALVOICE_DEV_BUILD
                 if let testInput, let current = self.service {
-                    DevPipelineTest.run(current, input: testInput) {
+                    DevPipelineTest.run(current, input: testInput) { succeeded in
+                        if !succeeded { DevPipelineTest.exitStatus.value = 1 }
                         if DevPipelineTest.quitsAfterwards { onMainThread { [self] in self.quit() } }
                     }
                 }
@@ -4151,19 +4175,19 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
         dictation.onFailed = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 self.stopService()
             }
         }
         dictation.onWedged = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 self.stopService(wedged: true)
             }
         }
         dictation.onQuit = { [self] in
             onMain {
-                guard self.service.map(ObjectIdentifier.init) == token else { return }
+                guard self.isLive(token) else { return }
                 // ⌥Esc stops dictation, as it stopped the service; Restart brings it back.
                 self.stoppedByUser = true
                 self.stopService()
@@ -4188,18 +4212,17 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 150, execute: timeout)
     }
 
+    /// Whether `token` names the dictation that runs now and has not been given up.
+    private func isLive(_ token: ObjectIdentifier) -> Bool {
+        guard let service, ObjectIdentifier(service) == token else { return false }
+        return !service.isRetired
+    }
+
     private func becameReady(_ model: String) {
         readyTimeout?.cancel()
         readyTimeout = nil
-        if let operation = pending, !operation.recovering {
-            do {
-                try FileManager.default.createDirectory(at: selection.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data(model.utf8).write(to: selection, options: .atomic)
-            } catch {
-                stopService()
-                return
-            }
-        }
+        // The choice is kept once the model it names has loaded, never before.
+        if let operation = pending, !operation.recovering { SelectedModel.save(model, in: settingsStore) }
         runningModel = model
         readySince = ProcessInfo.processInfo.systemUptime
         overlay.prepare()
@@ -4253,7 +4276,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         overlay.hide()
         library?.setActiveModel(nil)
         if stopping {
-            exitCleanly()
+            exitIfDone()
         } else if let replacement = nextModel {
             nextModel = nil
             start(replacement)
@@ -4292,18 +4315,30 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         stopping = true
         settingsObserver.map(NotificationCenter.default.removeObserver)
         settingsObserver = nil
-        library?.stop()
-        if service != nil {
-            stopService()
-        } else {
-            exitCleanly()
+        // Two things must have let go before the app exits: dictation (its helpers) and
+        // the model store (a download's staging directory). Neither waits on the other.
+        libraryStopped = library == nil
+        library?.stop { [weak self] in
+            self?.libraryStopped = true
+            self?.exitIfDone()
         }
+        if service != nil { stopService() }
+        exitIfDone()
+    }
+
+    private func exitIfDone() {
+        guard stopping, libraryStopped, service == nil else { return }
+        exitCleanly()
     }
 
     private func exitCleanly() -> Never {
         releaseGate()
         close(instanceLock)
+#if LOCALVOICE_DEV_BUILD
+        exit(DevPipelineTest.exitStatus.value)
+#else
         exit(0)
+#endif
     }
 }
 
@@ -4472,7 +4507,7 @@ private enum PermissionPreview {
 #if SETTINGS_PREVIEW
 // Renders the Settings window without launching LocalVoice or opening the microphone:
 //   SETTINGS_PREVIEW_SNAPSHOT = <path without .png>   (omit to keep the window open)
-//   SETTINGS_PREVIEW_APPEARANCE = light | dark
+//   SETTINGS_PREVIEW_APPEARANCE = light | dark   (overrides the stored Appearance setting)
 //   SETTINGS_PREVIEW_SCENARIO = off | pending | denied | allowed   (the Pause Media line)
 //   SETTINGS_PREVIEW_STATUS = ready | loading | permissions | off  (the sidebar's state line)
 //   SETTINGS_PREVIEW_PAGE = general | dictation | recording | models
@@ -4514,8 +4549,21 @@ private enum SettingsPreview {
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
+        // The stored Appearance decides, as in the app, also when it is changed in the
+        // open window; SETTINGS_PREVIEW_APPEARANCE overrides it for a snapshot.
         if let appearance = environment["SETTINGS_PREVIEW_APPEARANCE"] {
             app.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
+        } else {
+            applyAppearance()
+            // Never removed: the preview lives until its process ends.
+            _ = NotificationCenter.default.addObserver(
+                forName: .localVoiceSettingsChanged, object: nil, queue: .main
+            ) { note in
+                let keys = note.object as? [String] ?? []
+                MainActor.assumeIsolated {
+                    if keys.contains(AppAppearance.key) { applyAppearance() }
+                }
+            }
         }
         if let icon = environment["SETTINGS_PREVIEW_ICON"].flatMap({ NSImage(contentsOfFile: $0) }) {
             app.applicationIconImage = icon

@@ -55,15 +55,19 @@ final class FakeInput: AudioInput, @unchecked Sendable {
     private(set) var isOpen = false
     var onChunk: (@Sendable ([Float]) -> Void)?
     var onClose: (@Sendable () -> Void)?
+    var onFailure: (@Sendable () -> Void)?
     let events: Events
     var openError: Error?
     var openGate: DispatchSemaphore?
     var onCloseHook: (() -> Void)?
+    /// The device of every open.
+    let opened = Shared<[String?]>([])
     init(events: Events) { self.events = events }
     func open(prepareNext: Bool) throws {
         openGate?.wait()
         if let openError { throw openError }
         events.add("open")
+        opened.mutate { $0.append(device) }
         isOpen = true
     }
     func close() {
@@ -78,6 +82,11 @@ final class FakeInput: AudioInput, @unchecked Sendable {
     func restart(device: String?) throws {
         events.add("restart \(device ?? "-")")
         self.device = device
+    }
+    /// The stream ends on its own, as when the device is unplugged.
+    func fail() {
+        isOpen = false
+        onFailure?()
     }
 }
 
@@ -126,23 +135,26 @@ final class RecordingInsertion: InsertionSystem, @unchecked Sendable {
     func restoreClipboard(_ snapshot: ClipboardSnapshot, after delay: TimeInterval) {}
 }
 
-final class Harness {
+final class Harness: @unchecked Sendable {
     let events = Events()
     let settings = Shared<[String: String]>([:])
     let backend: FakeBackend
     let input: FakeInput
-    let overlay = FakeOverlay()
+    let overlay: FakeOverlay
     let sounds: FakeSounds
     let media: FakeMedia
     let insertion: RecordingInsertion
-    let gate = SessionGate()
+    let gate: SessionGate
     var service: DictationService!
     let changes = Shared<[Bool]>([])
     let idles = Shared(0)
     let ready = DispatchSemaphore(value: 0)
 
     init(model: String = "whisper-turbo", streaming: Bool = false, settings initial: [String: String] = [:],
+         gate: SessionGate = SessionGate(), overlay: FakeOverlay = FakeOverlay(),
          configure: (FakeBackend) -> Void = { _ in }) {
+        self.gate = gate
+        self.overlay = overlay
         backend = FakeBackend(events: events)
         backend.supportsStreaming = streaming
         input = FakeInput(events: events)
@@ -492,21 +504,28 @@ struct DictationTests {
             ("the session gate refuses a recording during a model switch and is held until delivery", {
                 let h = try Harness().start()
                 defer { h.stop() }
-                try expect(h.gate.tryAcquire(), "the app takes the gate")
+                let app = h.gate.tryAcquire()
+                try expect(app != nil, "the app takes the gate")
                 h.command(.toggle)
                 try expect(!h.service.isRecording, "refused")
                 try expectEqual(h.overlay.statuses.value, ["empty Model is changing — try again in a moment"])
-                h.gate.release()
+                h.gate.release(app!)
                 h.command(.toggle)
                 h.speak()
                 let gate = h.gate
+                let freeDuringDelivery = Shared(false)
                 h.insertion.onCopy = { _ in
-                    if gate.tryAcquire() { gate.release(); FileHandle.standardError.write(Data("gate free during delivery\n".utf8)) }
+                    if let token = gate.tryAcquire() { gate.release(token); freeDuringDelivery.value = true }
                 }
-                try expect(!h.gate.tryAcquire(), "held while recording")
+                try expect(h.gate.tryAcquire() == nil, "held while recording")
+                // Only the claim that holds the gate frees it.
+                h.gate.release(app!)
+                try expect(h.gate.isHeld, "a released claim cannot free someone else's gate")
                 h.command(.finish)
-                try expect(h.gate.tryAcquire(), "free after delivery")
-                h.gate.release()
+                try expect(!freeDuringDelivery.value, "held until the text is inserted")
+                let after = h.gate.tryAcquire()
+                try expect(after != nil, "free after delivery")
+                h.gate.release(after!)
             }),
             ("start and stop sounds follow the setting", {
                 for enabled in [true, false] {
@@ -563,9 +582,21 @@ struct DictationTests {
                 h.service.applySettings()
                 try expectEqual(h.events.all.suffix(2), ["close", "prewarm"])
             }),
-            ("a wedged command is reported by the watchdog", {
-                let h = try Harness().start()
+            ("a recording started right after a settings change already has the new microphone", {
+                let h = try Harness(settings: ["microphone": "built-in"]).start()
                 defer { h.stop() }
+                // The change and the hotkey arrive back to back, as from Settings and a
+                // press right after it; the device lookup behind the change is slow.
+                h.settings.mutate { $0["microphone"] = "shure" }
+                h.service.settingsChanged()
+                h.service.settingsChanged()
+                h.service.handle(.toggle)
+                h.service.waitForCommands()
+                try expect(h.service.isRecording, "recording")
+                try expectEqual(h.input.opened.value, ["Shure MV7"], "the recording opened the previous microphone")
+            }),
+            ("a wedged insertion is reported; its recording neither blocks nor pastes into the replacement", {
+                let h = try Harness().start()
                 let wedged = DispatchSemaphore(value: 0)
                 h.service.onWedged = { wedged.signal() }
                 let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
@@ -573,9 +604,8 @@ struct DictationTests {
                     entered.signal()
                     _ = unblock.wait(timeout: .now() + 10)
                 }
-                // The recording has to run before there is speech in it: a toggle still on
-                // its way would drop the audio, and nothing would be inserted.
-                h.command(.toggle)
+                h.service.handle(.toggle)
+                try expect(eventually { h.service.isRecording }, "the recording started")
                 h.speak()
                 h.service.handle(.finish)
                 try expect(entered.wait(timeout: .now() + 3) == .success, "the insertion began")
@@ -585,8 +615,185 @@ struct DictationTests {
                 h.service.watchdogTimeout = 0.2
                 try expect(wedged.wait(timeout: .now() + 3) == .success, "reported")
                 try expectEqual(h.overlay.statuses.value.last, "error ")
+                try expect(h.gate.isHeld, "the wedged recording still holds the gate")
+
+                // The app's recovery: stop the wedged service, start a fresh one on the
+                // same gate and pill. The old insertion is still stuck.
+                h.stop()
+                try expect(!h.gate.isHeld, "stopping frees the gate of a recording that is being inserted")
+                let replacement = Harness(gate: h.gate, overlay: h.overlay)
+                _ = try replacement.start()
+                defer { replacement.stop() }
+                let shown = h.overlay.commands.value.count
+                replacement.command(.toggle)
+                try expect(replacement.service.isRecording, "the replacement records")
+
+                // The old command comes back to life: no paste, no pill, and the gate
+                // stays with the recording that holds it now.
                 unblock.signal()
+                try expect(eventually { h.events.all.contains("clipboard") }, "the old copy returned")
+                usleep(100_000)
+                try expect(!h.events.all.contains("paste"), "the retired recording pasted: \(h.events.all)")
+                try expect(h.gate.isHeld, "the old command released the replacement's gate")
+                try expectEqual(Array(h.overlay.commands.value.dropFirst(shown)), ["arm", "show"],
+                                "only the replacement draws on the pill")
+                replacement.speak()
+                replacement.command(.finish)
+                try expectEqual(replacement.insertion.texts.value, ["recognized"])
+                try expect(!h.gate.isHeld, "free after the replacement's delivery")
+            }),
+            ("stopping wakes a recording that waits for a decode that never returns", {
+                let h = try Harness().start()
+                let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+                let first = Shared(true)
+                h.backend.decode = { _, _ in
+                    if first.mutate({ let was = $0; $0 = false; return was }) {
+                        entered.signal()
+                        _ = unblock.wait(timeout: .now() + 10)
+                    }
+                    return "too late"
+                }
+                h.service.handle(.toggle)
+                try expect(eventually { h.service.isRecording }, "the recording started")
+                h.service.segmenter.queueSegment([Float](repeating: 0.2, count: 9000), chunks: nil)
+                try expect(entered.wait(timeout: .now() + 2) == .success, "decoding")
+                h.speak()
+                let finished = Shared(false)
+                h.service.commandFinished = { name in if name == "finish" { finished.value = true } }
+                h.service.handle(.finish)
+                try expect(eventually { h.events.all.contains("beep") }, "the finish waits for its jobs")
+                h.stop()
+                // The tail is queued after the decoder was told to stop: the waiting
+                // command must still return.
+                try expect(eventually(2) { finished.value }, "the finish returned although its decode did not")
+                try expect(!h.gate.isHeld, "gate free")
+                unblock.signal()
+                usleep(100_000)
+                try expect(h.insertion.texts.value.isEmpty, "nothing inserted after the stop")
+                try expectEqual(h.service.transcript, [], "a late decode is not published")
+            }),
+            ("a stopped service opens no microphone and calls nobody", {
+                let h = try Harness().start()
+                h.command(.toggle)
+                h.command(.discard)
+                h.events.clear()
+                h.changes.value = []
+                // A start already on its way waits for the microphone lock while the
+                // service stops.
+                h.input.streamLock.lock()
+                h.service.handle(.start)
+                usleep(100_000)
+                let stopped = DispatchSemaphore(value: 0)
+                Thread.detachNewThread { h.stop(); stopped.signal() }
+                usleep(100_000)
+                h.input.streamLock.unlock()
+                try expect(stopped.wait(timeout: .now() + 3) == .success, "stopped")
+                usleep(150_000)
+                try expect(!h.input.isOpen, "the microphone opened after the stop: \(h.events.all)")
+                try expect(!h.service.isRecording && !h.gate.isHeld, "nothing records, gate free")
+                try expectEqual(h.changes.value, [], "the app heard nothing from the stopped service")
+                try expectEqual(h.idles.value, 0, "nor that the start came to nothing")
+                h.service.applySettings()
+                try expect(!h.events.all.contains("prewarm") && !h.events.all.contains("open"), "\(h.events.all)")
+            }),
+            ("stopping while media is being paused still resumes it, and waits for that", {
+                let h = try Harness(settings: ["pause-media": "on"]).start()
+                h.media.pauses = true
+                h.media.pauseDelay = 300_000
+                h.service.handle(.toggle)
+                usleep(50_000)  // the pause is in flight
+                h.stop()
+                try expectEqual(h.events.all.filter { ["paused", "resume"].contains($0) }, ["paused", "resume"],
+                                "the resume ran before stop returned")
+            }),
+            ("standby: a microphone that is not open is opened for the recording", {
+                let h = Harness(settings: ["mic-standby": "on"])
+                h.input.openError = CaptureError.timedOut
+                _ = try h.start()
+                defer { h.stop() }
+                try expect(!h.input.isOpen, "the standby open failed")
+                // Still failing: the recording does not start on a dead stream.
+                h.command(.toggle)
+                try expect(!h.service.isRecording, "no recording without a microphone")
+                try expectEqual(h.overlay.statuses.value, ["empty Could not start recording"])
+                try expect(!h.gate.isHeld, "gate free")
+                h.input.openError = nil
+                h.command(.toggle)
+                try expect(h.service.isRecording && h.input.isOpen, "opened on the next try")
+                h.speak()
+                h.command(.finish)
+                try expect(h.input.isOpen, "standby keeps it open")
+            }),
+            ("a capture that ends on its own ends the recording with what was said", {
+                let h = try Harness(settings: ["mic-standby": "on"]).start()
+                defer { h.stop() }
+                h.command(.toggle)
+                h.speak()
+                h.input.fail()
                 h.service.waitForCommands()
+                try expect(!h.service.isRecording, "the recording ended")
+                try expectEqual(h.insertion.texts.value, ["recognized"])
+                h.events.clear()
+                h.command(.toggle)
+                try expect(h.service.isRecording && h.events.all.contains("open"), "the next recording reopens: \(h.events.all)")
+            }),
+            ("standby: a microphone chosen during a recording is opened after it", {
+                let h = try Harness(settings: ["mic-standby": "on", "microphone": "built-in"]).start()
+                defer { h.stop() }
+                h.command(.toggle)
+                h.settings.mutate { $0["microphone"] = "shure" }
+                h.service.applySettings()
+                try expect(!h.events.all.contains { $0.hasPrefix("restart") }, "not in the middle of a recording")
+                h.speak()
+                h.command(.finish)
+                try expectEqual(h.events.all.filter { $0.hasPrefix("restart") }, ["restart Shure MV7"])
+                h.events.clear()
+                h.command(.toggle)
+                h.command(.discard)
+                try expect(!h.events.all.contains { $0.hasPrefix("restart") }, "once")
+            }),
+            ("the file test takes only 16 kHz mono 16-bit PCM and gives up when its recording ends early", {
+                func wav(rate: Int = 16_000, channels: Int = 1, bits: Int = 16, encoding: Int = 1,
+                         samples: [Int16] = [0, 16_384, -32_768]) -> Data {
+                    func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+                    let audio = samples.reduce(into: Data()) { $0.append(le($1)) }
+                    var data = Data("RIFF".utf8) + le(UInt32(36 + audio.count)) + Data("WAVE".utf8)
+                    data += Data("LIST".utf8) + le(UInt32(3)) + Data([1, 2, 3, 0])  // an odd chunk before fmt
+                    data += Data("fmt ".utf8) + le(UInt32(16)) + le(UInt16(encoding)) + le(UInt16(channels))
+                    data += le(UInt32(rate)) + le(UInt32(rate * channels * bits / 8)) + le(UInt16(channels * bits / 8)) + le(UInt16(bits))
+                    data += Data("data".utf8) + le(UInt32(audio.count)) + audio
+                    return data
+                }
+                let directory = scratchDirectory("wav")
+                func load(_ data: Data) throws -> [Float] {
+                    let url = directory.appendingPathComponent("\(UUID().uuidString).wav")
+                    try data.write(to: url)
+                    return try DevPipelineTest.samples(url)
+                }
+                try expectEqual(try load(wav()), [0, 0.5, -1])
+                for (label, data) in [("44.1 kHz", wav(rate: 44_100)), ("stereo", wav(channels: 2)),
+                                      ("24 bit", wav(bits: 24)), ("float", wav(encoding: 3)),
+                                      ("empty", wav(samples: [])), ("not a WAV", Data("RIFFxxxxAVI nothing".utf8)),
+                                      ("text", Data("hello".utf8))] {
+                    do {
+                        _ = try load(data)
+                        throw TestFailure(description: "\(label) was accepted")
+                    } catch is DevPipelineTest.InvalidFile {}
+                }
+                do {
+                    _ = try DevPipelineTest.samples(directory.appendingPathComponent("missing.wav"))
+                    throw TestFailure(description: "a missing file was accepted")
+                } catch is CocoaError {}
+
+                // The recording is refused (the gate is taken): the run ends, unsuccessfully.
+                let h = try Harness().start()
+                defer { h.stop() }
+                let claim = h.gate.tryAcquire()
+                let outcome = Shared<Bool?>(nil)
+                DevPipelineTest.run(h.service, input: WavInput(samples: [Float](repeating: 0, count: 160_000))) { outcome.value = $0 }
+                try expect(eventually(2) { outcome.value != nil }, "the run hangs when its recording never starts")
+                try expectEqual(outcome.value, false)
+                h.gate.release(claim!)
             }),
             ("⌥Esc asks the app to stop dictation; stop releases everything", {
                 let h = try Harness().start()

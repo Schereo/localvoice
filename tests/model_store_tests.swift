@@ -48,7 +48,11 @@ private struct ModelStoreTests {
         ("nested install, repair and remove", testNestedRepair),
         ("nested unexpected files and symlinks are neither verified nor removed", testNestedUnexpected),
         ("An extra Nemotron bundle blocks verification and removal", testNemotronShadow),
-        ("Qwen rejects any unverified safetensors file; Parakeet a CTC head", testShadowingFiles),
+        ("nothing unpinned that an engine could load passes verification", testShadowingFiles),
+        ("a listing that fails does not verify", testUnlistable),
+        ("Finder's .DS_Store neither breaks verification nor survives removal", testFinderFile),
+        ("a symlinked Models folder installs, resolves and removes", testSymlinkedRoot),
+        ("a file replaced right after publishing is hashed, not trusted", testReplacedAfterPublish),
         ("same-size corruption is detected despite the digest cache", testCorruption),
         ("corrupt owned copy can be repaired", testRepairCorrupt),
         ("download failures clean staging", testDownloadFailures),
@@ -58,7 +62,8 @@ private struct ModelStoreTests {
         ("two concurrent downloads of one model never race", testConcurrentDownloads),
         ("redirects must stay on HTTPS", testRedirects),
         ("unowned path is neither replaced nor removed", testUnowned),
-        ("remove preserves unexpected files in an owned directory", testUnexpectedTopLevel),
+        ("an unexpected top-level file fails verification and is never removed", testUnexpectedTopLevel),
+        ("staging lookalikes and stages with foreign files are left alone", testStagingOwnership),
         ("status reports partial bytes", testPartialBytes),
     ] }
 }
@@ -360,9 +365,6 @@ private func testWhisperManifests(_ fixture: Fixture) throws {
         try expect(model.assets == [ModelAsset(file, size, digest)], "\(id) assets")
         try expect(model.url(for: model.assets[0]).absoluteString ==
                    "https://huggingface.co/ggerganov/whisper.cpp/resolve/\(model.revision)/\(file)", "\(id) download URL")
-        // The helper refuses a directory with a second ggml model; anything else is ignored.
-        try expect(model.shadows("ggml-large-v3-turbo.bin") && !model.shadows("notes.bin") &&
-                   !model.shadows("ggml-large-v3-turbo-encoder.mlmodelc"), "\(id) shadows")
     }
 }
 
@@ -559,22 +561,129 @@ private func testShadowingFiles(_ fixture: Fixture) throws {
         ("vocab.json", Data("{}".utf8)), ("merges.txt", Data("#version".utf8)), ("tokenizer_config.json", Data("{}".utf8)),
     ])
     let (parakeet, parakeetData) = fixture.parakeet()
-    let store = fixture.store([qwen, parakeet])
+    let (whisper, whisperData) = fixture.model("whisper-turbo-q5", [("ggml-large-v3-turbo-q5_0.bin", Data("fake ggml".utf8))])
+    let store = fixture.store([qwen, parakeet, whisper])
     try fixture.install(store, qwen, qwenData)
     try fixture.install(store, parakeet, parakeetData)
-    // The engine loads every *.safetensors file, so an extra one shadows the weights.
-    let extra = store.destination(qwen).appendingPathComponent("model-00002-of-00002.safetensors")
-    try Data("unverified".utf8).write(to: extra)
-    try expect(fixture.status(store, qwen.id).state == .partial, "extra safetensors")
-    try expectError("not installed") { _ = try store.resolve(qwen.id) }
-    try FileManager.default.removeItem(at: extra)
-    try expect(try store.resolve(qwen.id) == store.destination(qwen), "back to verified")
-    // FluidAudio probes for an optional CTC head, even a dangling link.
-    let ctc = store.destination(parakeet).appendingPathComponent("CtcHead.mlmodelc")
-    try FileManager.default.createSymbolicLink(atPath: ctc.path, withDestinationPath: fixture.root.appendingPathComponent("missing").path)
-    try expect(fixture.status(store, parakeet.id).state == .partial, "CTC head shadow")
-    try FileManager.default.removeItem(at: ctc)
-    try expect(try store.resolve(parakeet.id) == store.destination(parakeet), "verified again")
+    try fixture.install(store, whisper, whisperData)
+    /// Puts `name` into the verified model directory and expects it to stop verifying.
+    func refuses(_ model: ModelSpec, _ name: String, _ make: (URL) throws -> Void) throws {
+        let extra = store.destination(model).appendingPathComponent(name)
+        try make(extra)
+        try expect(fixture.status(store, model.id).state == .partial, "\(name) passed verification")
+        try expectError("not installed") { _ = try store.resolve(model.id) }
+        try FileManager.default.removeItem(at: extra)
+        try expect(try store.resolve(model.id) == store.destination(model), "verified again without \(name)")
+    }
+    func file(_ url: URL) throws { try Data("unverified".utf8).write(to: url) }
+    func folder(_ url: URL) throws { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+    // speech-swift loads every *.safetensors file, and reads an index if there is one: a
+    // stale index naming a missing shard makes the offline load fail.
+    try refuses(qwen, "model-00002-of-00002.safetensors", file)
+    try refuses(qwen, "model.safetensors.index.json", file)
+    try refuses(qwen, "chat_template.jinja", file)
+    // FluidAudio probes for an optional CTC head, even a dangling link, and on a
+    // case-insensitive volume under any spelling.
+    try refuses(parakeet, "CtcHead.mlmodelc") { url in
+        try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: fixture.root.appendingPathComponent("missing").path)
+    }
+    try refuses(parakeet, "ctchead.MLMODELC", folder)
+    // A second model file, a tokenizer folder or a stray config beside Whisper's one file.
+    try refuses(whisper, "ggml-large-v3-turbo.bin", file)
+    try refuses(whisper, "config.json", file)
+    try refuses(whisper, "openai", folder)
+    // The pinned file under another spelling is not the pinned file.
+    let pinned = store.destination(whisper).appendingPathComponent("ggml-large-v3-turbo-q5_0.bin")
+    let respelled = store.destination(whisper).appendingPathComponent("GGML-large-v3-turbo-q5_0.bin")
+    try FileManager.default.moveItem(at: pinned, to: respelled)
+    try expect(fixture.status(store, whisper.id).state == .partial, "another spelling of the pinned name verified")
+    try FileManager.default.moveItem(at: respelled, to: pinned)
+    try expect(fixture.status(store, whisper.id).state == .installed, "installed again")
+}
+
+private func testUnlistable(_ fixture: Fixture) throws {
+    let (model, data) = fixture.parakeet()
+    let store = fixture.store([model])
+    try fixture.install(store, model, data)
+    // Readable files in a directory that cannot be listed: nothing says what else is there.
+    let nested = store.destination(model).appendingPathComponent("Encoder.mlmodelc/weights", isDirectory: true)
+    try FileManager.default.setAttributes([.posixPermissions: 0o300], ofItemAtPath: nested.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: nested.path) }
+    try expect(fixture.status(store, model.id).state == .partial, "an unlistable directory verified")
+    try expectError("not installed") { _ = try store.resolve(model.id) }
+}
+
+private func testFinderFile(_ fixture: Fixture) throws {
+    let (model, data) = fixture.parakeet()
+    let store = fixture.store([model])
+    try fixture.install(store, model, data)
+    let destination = store.destination(model)
+    for folder in ["", "Encoder.mlmodelc", "Encoder.mlmodelc/weights"] {
+        try Data("Bud1".utf8).write(to: destination.appendingPathComponent(folder).appendingPathComponent(".DS_Store"))
+    }
+    let row = fixture.status(store, model.id)
+    try expect(row.state == .installed && row.removable, "a folder opened in Finder still verifies")
+    try expect(try store.remove(model.id), "removed")
+    try expect(!FileManager.default.fileExists(atPath: destination.path), "the directory is gone")
+    // Not as a directory or a link, though.
+    try fixture.install(store, model, data)
+    try FileManager.default.createDirectory(at: destination.appendingPathComponent(".DS_Store"), withIntermediateDirectories: false)
+    try expectError("unexpected files") { _ = try store.remove(model.id) }
+}
+
+private func testSymlinkedRoot(_ fixture: Fixture) throws {
+    let (model, data) = fixture.qwen
+    // The Models folder is a link to another place (a larger drive).
+    let real = fixture.root.appendingPathComponent("Elsewhere/Models", isDirectory: true)
+    try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+    let link = fixture.root.appendingPathComponent("Linked Models", isDirectory: true)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [FakeHub.self]
+    let store = ModelStore(directory: link, catalog: [model], engine: fixture.engine,
+                           host: ModelHost(isAppleSilicon: true, macOSMajor: 15), configuration: configuration)
+    let physical = ModelStore.physical(real)
+    try expect(store.directory.path == physical.path && !store.directory.path.contains("Linked"),
+               "the store works on the folder the link names: \(store.directory.path)")
+    FakeHub.serve(model, data)
+    let path = try store.download(model.id)
+    try expect(path.path == physical.appendingPathComponent(model.id).path, "installed at \(path.path)")
+    try expect(try store.resolve(model.id) == path, "resolved")
+    let row = store.status().first { $0.id == model.id }!
+    try expect(row.state == .installed && row.removable, "installed and removable")
+    try expect(try store.remove(model.id), "remove reported nothing to remove")
+    try expect(!FileManager.default.fileExists(atPath: path.path), "the model is still there")
+    try expect((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) != nil, "the link itself stays")
+    // A folder that does not exist yet is taken as given.
+    let fresh = fixture.root.appendingPathComponent("Fresh/../Fresh Models", isDirectory: true)
+    try expect(ModelStore.physical(fresh).path == ModelStore.physical(fixture.root).appendingPathComponent("Fresh Models").path,
+               "a missing folder is resolved as far as it exists")
+    // …and names the same path once it exists.
+    let before = ModelStore.physical(link.appendingPathComponent("later"))
+    try FileManager.default.createDirectory(at: real.appendingPathComponent("later"), withIntermediateDirectories: false)
+    try expect(ModelStore.physical(link.appendingPathComponent("later")).path == before.path, "the path changed on creation")
+}
+
+private func testReplacedAfterPublish(_ fixture: Fixture) throws {
+    let (model, data) = fixture.qwen
+    let store = fixture.store([model])
+    // A sync or restore tool swaps a file in the moment the directory is published,
+    // before the store has looked at it again: same name, same size, other bytes.
+    store.onPublished = { destination in
+        let weights = destination.appendingPathComponent("model.safetensors")
+        let other = Data(repeating: UInt8(ascii: "X"), count: data["model.safetensors"]!.count)
+        try? FileManager.default.removeItem(at: weights)
+        try? other.write(to: weights)
+    }
+    FakeHub.serve(model, data)
+    _ = try store.download(model.id)
+    try expect(fixture.status(store, model.id).state == .partial, "the streamed digest was credited to other bytes")
+    try expectError("not installed") { _ = try store.resolve(model.id) }
+    // Untouched files keep the digest they streamed with: no second hash is needed.
+    store.onPublished = nil
+    FakeHub.reset()
+    try fixture.install(store, model, data)
+    try expect(fixture.status(store, model.id).state == .installed, "repaired")
 }
 
 private func testCorruption(_ fixture: Fixture) throws {
@@ -680,20 +789,85 @@ private final class ResultBox: @unchecked Sendable {
     var error: Error? { lock.withLock { value } }
 }
 
+/// A staging directory as a killed download leaves it: a generated name, the staging
+/// marker and whatever had arrived.
+private func makeStage(_ fixture: Fixture, _ model: ModelSpec, marker: String? = ModelStore.stageFile) throws -> URL {
+    let stage = fixture.app.appendingPathComponent(".\(model.id).download-\(UUID().uuidString.lowercased())", isDirectory: true)
+    try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+    if let marker { try Data("\(model.id)\n".utf8).write(to: stage.appendingPathComponent(marker)) }
+    try Data("partial".utf8).write(to: stage.appendingPathComponent("model.safetensors"))
+    return stage
+}
+
 private func testStaleStaging(_ fixture: Fixture) throws {
     let (model, data) = fixture.qwen
     let store = fixture.store([model])
-    let stale = fixture.app.appendingPathComponent(".\(model.id).download-deadbeef", isDirectory: true)
-    try FileManager.default.createDirectory(at: stale.appendingPathComponent("nested"), withIntermediateDirectories: true)
-    try Data("partial".utf8).write(to: stale.appendingPathComponent("nested/model.safetensors"))
-    let other = fixture.app.appendingPathComponent(".some-other-model.download-cafe", isDirectory: true)
-    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+    let stale = try makeStage(fixture, model)
+    // Killed between the last marker and the rename: the ownership marker is all it has.
+    let almost = try makeStage(fixture, model, marker: ModelStore.ownerFile)
     try fixture.install(store, model, data)
     try expect(!FileManager.default.fileExists(atPath: stale.path), "stale staging swept on download")
-    try expect(FileManager.default.fileExists(atPath: other.path), "only this model's staging may be swept")
-    try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: false)
+    try expect(!FileManager.default.fileExists(atPath: almost.path), "a finished stage that was never published is swept")
+    let again = try makeStage(fixture, model)
     try expect(try store.remove(model.id), "removed")
-    try expect(!FileManager.default.fileExists(atPath: stale.path), "stale staging swept on remove")
+    try expect(!FileManager.default.fileExists(atPath: again.path), "stale staging swept on remove")
+    try expect(fixture.stages(model).isEmpty, "no staging left")
+}
+
+private func testStagingOwnership(_ fixture: Fixture) throws {
+    let (model, data) = fixture.parakeet("parakeet-ultra")
+    let store = fixture.store([model])
+    try FileManager.default.createDirectory(at: fixture.app, withIntermediateDirectories: true)
+    var kept: [(URL, String)] = []
+    func keep(_ name: String, _ why: String, marker: Bool = false, fill: (URL) throws -> Void = { _ in }) throws {
+        let url = fixture.app.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        if marker { try Data("\(model.id)\n".utf8).write(to: url.appendingPathComponent(ModelStore.stageFile)) }
+        try Data("years of work".utf8).write(to: url.appendingPathComponent("parakeet_vocab.json"))
+        try fill(url)
+        kept.append((url, why))
+    }
+    let uuid = UUID().uuidString.lowercased()
+    // Somebody's folder that happens to start like a staging directory.
+    try keep(".\(model.id).download-backup", "a backup under the staging prefix")
+    try keep(".\(model.id).download-\(uuid)-old", "a renamed stage", marker: true)
+    try keep(".\(model.id).download-\(uuid.uppercased())", "another spelling of a staging name", marker: true)
+    // A staging name, but nothing says it is this store's.
+    try keep(".\(model.id).download-\(UUID().uuidString.lowercased())", "an unmarked directory")
+    try keep(".\(model.id).download-\(UUID().uuidString.lowercased())", "a stage marked for another model") { url in
+        try Data("some-other-model\n".utf8).write(to: url.appendingPathComponent(ModelStore.stageFile))
+    }
+    // This store's stage, with something in it the manifest does not list.
+    try keep(".\(model.id).download-\(UUID().uuidString.lowercased())", "a stage with a foreign file", marker: true) { url in
+        try Data("keep me".utf8).write(to: url.appendingPathComponent("notes.txt"))
+    }
+    try keep(".\(model.id).download-\(UUID().uuidString.lowercased())", "a stage with a link in it", marker: true) { url in
+        try FileManager.default.createSymbolicLink(at: url.appendingPathComponent("Encoder.mlmodelc"),
+                                                   withDestinationURL: fixture.root)
+    }
+    // Another model's stage is not this model's business.
+    let other = fixture.app.appendingPathComponent(".some-other-model.download-\(UUID().uuidString.lowercased())", isDirectory: true)
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+    // A link under a staging name is not followed.
+    let target = fixture.root.appendingPathComponent("link target", isDirectory: true)
+    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+    try Data("\(model.id)\n".utf8).write(to: target.appendingPathComponent(ModelStore.stageFile))
+    let link = fixture.app.appendingPathComponent(".\(model.id).download-\(UUID().uuidString.lowercased())")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+
+    try fixture.install(store, model, data)
+    try expect(try store.remove(model.id), "removed")
+    for (url, why) in kept {
+        try expect(try Data(contentsOf: url.appendingPathComponent("parakeet_vocab.json")) == Data("years of work".utf8),
+                   "\(why) was deleted or emptied")
+    }
+    try expect(FileManager.default.fileExists(atPath: other.path), "only this model's staging may be swept")
+    try expect(FileManager.default.fileExists(atPath: target.appendingPathComponent(ModelStore.stageFile).path),
+               "a link under a staging name was followed")
+    // A failed download cleans up its own stage, and still nothing else.
+    FakeHub.serve(model, data.merging(["parakeet_vocab.json": Data("xx".utf8)]) { _, new in new })
+    try expectError("SHA256 mismatch") { _ = try store.download(model.id) }
+    try expect(fixture.stages(model).count == kept.count + 1, "the failed download left its stage: \(fixture.stages(model))")
 }
 
 private func testLock(_ fixture: Fixture) throws {
@@ -780,13 +954,17 @@ private func testUnexpectedTopLevel(_ fixture: Fixture) throws {
     try fixture.install(store, model, data)
     let notes = store.destination(model).appendingPathComponent("notes.txt")
     try Data("keep me".utf8).write(to: notes)
-    // A stray top-level file does not stop the engine, so the model still verifies…
+    // Nobody can say which stray file an engine would pick up, so none verifies…
     let row = fixture.status(store, model.id)
-    try expect(row.state == .installed && !row.removable, "installed, not removable")
-    // …but LocalVoice will not delete what it did not put there.
+    try expect(row.state == .partial && !row.removable, "partial, not removable")
+    try expectError("not installed") { _ = try store.resolve(model.id) }
+    // …and LocalVoice will not delete what it did not put there, by removing or repairing.
     try expectError("unexpected files") { _ = try store.remove(model.id) }
+    FakeHub.serve(model, data)
+    try expectError("unexpected files") { _ = try store.download(model.id) }
     try expect(try Data(contentsOf: notes) == Data("keep me".utf8), "notes kept")
-    try expect(try store.resolve(model.id) == store.destination(model), "still resolves")
+    try FileManager.default.removeItem(at: notes)
+    try expect(try store.resolve(model.id) == store.destination(model), "verified again without it")
 }
 
 private func testPartialBytes(_ fixture: Fixture) throws {

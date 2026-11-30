@@ -118,10 +118,39 @@ private struct ModelLibrarySmoke {
         try expect(store.calledOnMain == false, "Store calls must stay off the main thread")
 
         // A partial copy offers Download (repair); an unavailable model offers nothing.
+        // From an installed copy, so that it is the partial state that changes the offer.
+        store.installed = true
+        backend.refresh()
+        try waitFor("installed status") { backend.allows(.use, modelID: q5) }
+        try expect(!backend.allows(.download, modelID: q5), "An installed model offers no download")
         store.partial = true
         backend.refresh()
-        try waitFor("partial status") { backend.allows(.download, modelID: q5) && !backend.allows(.use, modelID: q5) }
+        try waitFor("partial status") { backend.allows(.download, modelID: q5) }
+        try expect(store.reportedPartial, "The store must have reported the copy as partial")
+        try expect(!backend.allows(.use, modelID: q5), "A partial copy must not be usable")
         try expect(!backend.allows(.download, modelID: "parakeet-redux"), "Unavailable stays blocked")
+        let downloads = store.downloads.count
+        backend.perform(.download, modelID: q5)
+        try waitFor("repair") { backend.allows(.use, modelID: q5) }
+        try expect(store.downloads.count == downloads + 1 && store.downloads.last == q5,
+                   "Download on a partial copy must reach the store's download (the repair)")
+
+        // Quitting during a download: the app hears "stopped" only after the store has
+        // cleaned up, not when the cancellation was merely requested.
+        var idle = false
+        backend.stop { idle = true }
+        try expect(idle, "With nothing running, stop must report at once")
+        store.installed = false
+        store.resetCancellation(cleanup: 0.3)
+        backend.refresh()
+        try waitFor("missing status") { backend.allows(.download, modelID: q5) }
+        backend.perform(.download, modelID: q5)
+        try waitFor("download running") { store.isDownloading }
+        var cleanedUpAtStop: Bool?
+        backend.stop { cleanedUpAtStop = !store.isDownloading }
+        try expect(cleanedUpAtStop == nil, "stop reported before the download had settled")
+        try waitFor("stop") { cleanedUpAtStop != nil }
+        try expect(cleanedUpAtStop == true && store.wasCancelled, "stop reported while the store was still cleaning up")
     }
 
     private struct Failure: Error, CustomStringConvertible {
@@ -149,7 +178,11 @@ private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
     private var failing = false
     private var partialQ4 = false
     private var removed: [String] = []
+    private var downloaded: [String] = []
     private var onMain = false
+    private var sawPartial = false
+    private var downloading = false
+    private var cleanup: TimeInterval = 0
 
     var wasCancelled: Bool { lock.withLock { cancelled } }
     var removals: [String] { lock.withLock { removed } }
@@ -161,6 +194,21 @@ private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
     var partial: Bool {
         get { lock.withLock { partialQ4 } }
         set { lock.withLock { partialQ4 = newValue } }
+    }
+    var installed: Bool {
+        get { lock.withLock { installedQ4 } }
+        set { lock.withLock { installedQ4 = newValue } }
+    }
+    var downloads: [String] { lock.withLock { downloaded } }
+    var reportedPartial: Bool { lock.withLock { sawPartial } }
+    var isDownloading: Bool { lock.withLock { downloading } }
+    /// The next download waits for its cancellation again, then takes `cleanup` seconds
+    /// to return (deleting its staging directory).
+    func resetCancellation(cleanup seconds: TimeInterval) {
+        lock.withLock {
+            cancelled = false
+            cleanup = seconds
+        }
     }
 
     private func noteThread() { if Thread.isMainThread { lock.withLock { onMain = true } } }
@@ -175,6 +223,7 @@ private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
     func status() -> [ModelStatus] {
         noteThread()
         let (installed, partial) = lock.withLock { (installedQ4, partialQ4) }
+        if partial { lock.withLock { sawPartial = true } }
         return [
             row("whisper-turbo", "Q8", 874188075),
             row("whisper-turbo-q5", "Q5", 574041195,
@@ -191,6 +240,11 @@ private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
                   progress: @escaping @Sendable (Int64, Int64) -> Void) throws -> URL {
         noteThread()
         precondition(id == "whisper-turbo-q5")
+        lock.withLock {
+            downloaded.append(id)
+            downloading = true
+        }
+        defer { lock.withLock { downloading = false } }
         if failDownload { throw ModelStoreError("/fixture/private-path") }
         progress(20, 100)
         if !wasCancelled {
@@ -200,10 +254,14 @@ private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
                 usleep(10_000)
             }
             lock.withLock { cancelled = true }
+            usleep(useconds_t(lock.withLock { cleanup } * 1_000_000))
             throw ModelStoreError.cancelled
         }
         progress(80, 100)
-        lock.withLock { installedQ4 = true }
+        lock.withLock {
+            installedQ4 = true
+            partialQ4 = false
+        }
         return URL(fileURLWithPath: "/fixture/\(id)")
     }
 

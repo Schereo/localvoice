@@ -10,27 +10,58 @@ import OSLog
 let dictationSampleRate = 16_000
 
 /// A FIFO with task accounting: every item taken with `get` is finished with `taskDone`,
-/// and `join` waits until nothing is queued or being worked on.
+/// and `join` waits until nothing is queued or being worked on. A closed queue takes no
+/// more items; its waiters wake.
 final class JobQueue<Item>: @unchecked Sendable {
     private let condition = NSCondition()
-    private var items: [Item] = []
+    // A taken slot is emptied at once, so a finished job's audio is not kept until the
+    // array is compacted.
+    private var items: [Item?] = []
     private var head = 0
-    private(set) var unfinishedTasks = 0
+    private var unfinished = 0
+    private var closed = false
 
-    func put(_ item: Item) {
+    /// Items queued or being worked on.
+    var unfinishedTasks: Int {
         condition.lock()
-        items.append(item)
-        unfinishedTasks += 1
-        condition.broadcast()
-        condition.unlock()
+        defer { condition.unlock() }
+        return unfinished
     }
 
-    /// The next item; waits at most `timeout` seconds (nil: forever).
+    /// Queues the item; false (and nothing queued) once the queue is closed.
+    @discardableResult
+    func put(_ item: Item) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return putLocked(item)
+    }
+
+    /// Queues the item only while nothing is queued or being worked on, in one step: a
+    /// job put by someone else in between wins.
+    @discardableResult
+    func putIfIdle(_ item: Item) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard unfinished == 0 else { return false }
+        return putLocked(item)
+    }
+
+    private func putLocked(_ item: Item) -> Bool {
+        guard !closed else { return false }
+        items.append(item)
+        unfinished += 1
+        condition.broadcast()
+        return true
+    }
+
+    /// The next item; waits at most `timeout` seconds (nil: forever). Nil after the
+    /// timeout, and at once when the queue is closed and empty.
     func get(timeout: TimeInterval? = nil) -> Item? {
         condition.lock()
         defer { condition.unlock() }
         let deadline = timeout.map { Date().addingTimeInterval($0) }
         while head >= items.count {
+            if closed { return nil }
             if let deadline {
                 if !condition.wait(until: deadline) && head >= items.count { return nil }
             } else {
@@ -47,8 +78,9 @@ final class JobQueue<Item>: @unchecked Sendable {
         return head < items.count ? takeLocked() : nil
     }
 
-    private func takeLocked() -> Item {
+    private func takeLocked() -> Item? {
         let item = items[head]
+        items[head] = nil
         head += 1
         if head > 64 && head * 2 > items.count {
             items.removeFirst(head)
@@ -59,16 +91,53 @@ final class JobQueue<Item>: @unchecked Sendable {
 
     func taskDone() {
         condition.lock()
-        unfinishedTasks = max(0, unfinishedTasks - 1)
+        unfinished = max(0, unfinished - 1)
         condition.broadcast()
         condition.unlock()
     }
 
-    /// Waits until every item put so far has been taken and finished.
+    /// Waits until every item put so far has been taken and finished, or the queue was
+    /// closed with its items dropped.
     func join() {
         condition.lock()
-        while unfinishedTasks > 0 { condition.wait() }
+        while unfinished > 0 && !(closed && dropped) { condition.wait() }
         condition.unlock()
+    }
+
+    /// Like `join`, for at most `timeout` seconds; false if work was still left then.
+    @discardableResult
+    func join(timeout: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while unfinished > 0 && !(closed && dropped) {
+            if !condition.wait(until: deadline) { return unfinished == 0 || (closed && dropped) }
+        }
+        return true
+    }
+
+    private var dropped = false
+
+    /// Ends the queue: nothing more is accepted. With `dropping`, what is still queued is
+    /// thrown away and `join` returns at once, also for a job that never finishes;
+    /// without, the queued items are still handed out and `get` returns nil after them.
+    func close(dropping: Bool) {
+        condition.lock()
+        closed = true
+        if dropping {
+            dropped = true
+            unfinished -= items.count - head
+            items.removeAll()
+            head = 0
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    var isClosed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return closed
     }
 
     var count: Int {
@@ -301,6 +370,12 @@ final class ChildProcess: @unchecked Sendable {
             }
         }
         closePipes()
+    }
+
+    /// SIGTERM, without waiting and without touching the pipes: wakes a thread that is
+    /// reading from or writing to the child, which then cleans up itself.
+    func interrupt() {
+        if isRunning { Darwin.kill(pid, SIGTERM) }
     }
 
     /// SIGKILL: the kernel releases whatever the child held (the microphone) at once.

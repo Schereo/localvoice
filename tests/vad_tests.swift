@@ -77,7 +77,11 @@ struct SileroVADTests {
             }),
             ("probabilities match the NumPy implementation", {
                 guard let url = weights() else {
-                    print("  (skipped: no silero_vad.jit; run scripts/build-dev-app.py or pass its path)")
+                    // CI fetches the weights first and sets this: there, a skip would
+                    // let an implementation that returns 0.5 for everything pass.
+                    try expect(ProcessInfo.processInfo.environment["LOCALVOICE_REQUIRE_VAD"] != "1",
+                               "LOCALVOICE_REQUIRE_VAD is set, but there is no silero_vad.jit (scripts/build-dev-app.py --fetch-vad)")
+                    print("  (skipped: no silero_vad.jit; run scripts/build-dev-app.py --fetch-vad or pass its path)")
                     return
                 }
                 let fixture = try JSONSerialization.jsonObject(

@@ -8,7 +8,9 @@ import Foundation
 /// skips the rest of it), the vocabulary prompt and the text of earlier windows as
 /// context, and openai's suppressed tokens. The helper adds the German/English-only
 /// language choice, the silence gate, the no-speech rule and the re-decode of a segment
-/// that still loops. Requests are served one at a time; nothing else touches the session.
+/// that still loops. Two patches to whisper.cpp (providers/engine/patches) let the decode
+/// reuse the encoding language detection made and read the no-speech probability from
+/// the logits after <|startoftranscript|>. Requests are served one at a time; nothing else touches the session.
 final class WhisperSession: @unchecked Sendable {
     private let context: OpaquePointer
     private let state: OpaquePointer
@@ -30,39 +32,73 @@ final class WhisperSession: @unchecked Sendable {
         self.bpe = WhisperBPE(ranks: ranks)
     }
 
-    /// The model is the directory's one `ggml-*.bin` file (LocalVoice's model store keeps
-    /// the name it has on Hugging Face and refuses a directory with a second one).
-    static func modelFile(in directory: URL) throws -> URL {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        let models = names.filter { $0.hasPrefix("ggml-") && $0.hasSuffix(".bin") }
-        guard models.count == 1 else {
-            throw WorkerError.message(models.isEmpty
-                ? "Missing Whisper model (ggml-*.bin) in \(directory.path)"
-                : "More than one Whisper model in \(directory.path)")
-        }
-        let file = directory.appendingPathComponent(models[0])
-        guard FileManager.default.isReadableFile(atPath: file.path) else {
-            throw WorkerError.message("Cannot read the Whisper model at \(file.path)")
-        }
-        return file
+    /// Reads the model from one open descriptor, so whisper.cpp loads the file that was
+    /// opened and checked and never resolves a path again.
+    private final class ModelReader {
+        let descriptor: Int32
+        var atEnd = false
+        init(descriptor: Int32) { self.descriptor = descriptor }
     }
 
-    static func load(from directory: URL) throws -> WhisperSession {
-        let file = try modelFile(in: directory)
+    /// `file` is the model's name in `directory` and `size` its size, as the caller's
+    /// manifest pins them; the file is opened by that name without following a link and
+    /// must have that size (`ModelFile`). Without a name (the command-line tools) the
+    /// directory's one `ggml-*.bin` is taken.
+    static func load(from directory: URL, file: String? = nil, size: Int64? = nil) throws -> WhisperSession {
+        let name = try file ?? ModelFile.onlyWhisperModel(in: directory)
+        let reader = ModelReader(descriptor: try ModelFile.open(name, in: directory, expectedSize: size))
+        defer { Darwin.close(reader.descriptor) }
         // whisper.cpp and ggml log to stderr, which is /dev/null here anyway.
         whisper_log_set({ _, _, _ in }, nil)
         var parameters = whisper_context_default_params()
         parameters.use_gpu = true
         parameters.flash_attn = true
-        guard let context = whisper_init_from_file_with_params_no_state(file.path, parameters) else {
-            throw WorkerError.message("whisper.cpp could not load \(file.path)")
+        var loader = whisper_model_loader(
+            context: Unmanaged.passUnretained(reader).toOpaque(),
+            read: { context, output, size in
+                guard let context, let output else { return 0 }
+                let reader = Unmanaged<ModelReader>.fromOpaque(context).takeUnretainedValue()
+                var total = 0
+                while total < size {
+                    let count = Darwin.read(reader.descriptor, output + total, size - total)
+                    if count < 0 && errno == EINTR { continue }
+                    if count <= 0 {
+                        // Like a stream's eof: set by the read that came up short.
+                        reader.atEnd = true
+                        break
+                    }
+                    total += count
+                }
+                return total
+            },
+            eof: { context in
+                guard let context else { return true }
+                return Unmanaged<ModelReader>.fromOpaque(context).takeUnretainedValue().atEnd
+            },
+            // The descriptor is closed here, when the load is over either way.
+            close: { _ in }
+        )
+        let loaded = withExtendedLifetime(reader) { whisper_init_with_params_no_state(&loader, parameters) }
+        guard let context = loaded else {
+            throw WorkerError.message("whisper.cpp could not load \(name)")
         }
-        guard whisper_is_multilingual(context) != 0, let state = whisper_init_state(context) else {
+        guard whisper_is_multilingual(context) != 0 else {
             whisper_free(context)
-            throw WorkerError.message("\(file.lastPathComponent) is not a multilingual Whisper model")
+            throw WorkerError.message("\(name) is not a multilingual Whisper model")
+        }
+        guard let state = whisper_init_state(context) else {
+            whisper_free(context)
+            throw WorkerError.message("whisper.cpp could not set up decoding for \(name) (out of memory?)")
         }
         let session = WhisperSession(context: context, state: state)
-        try session.warmUp()
+        do {
+            try session.warmUp()
+        } catch {
+            // The process exits on a startup error, and ggml's Metal backend asserts in
+            // its exit handler while buffers are allocated: free them here as well.
+            session.close()
+            throw error
+        }
         return session
     }
 
@@ -81,7 +117,7 @@ final class WhisperSession: @unchecked Sendable {
         let noise = (0..<16_000).map { _ in Float.random(in: -0.02...0.02, using: &generator) }
         try computeSpectrogram(noise)
         _ = try detectLanguage()
-        _ = try decode(language: "en", prompt: tokenize(" LocalVoice, whisper.cpp"), span: nil)
+        _ = try decode(language: "en", prompt: tokenize(" LocalVoice, whisper.cpp"))
     }
 
     struct Transcript {
@@ -100,28 +136,41 @@ final class WhisperSession: @unchecked Sendable {
         // "auto" detects once per request, from the first window, between German and
         // English only; later windows and the repair keep that answer.
         let language = try request.language.code ?? detectLanguage()
-        var segments = try decode(language: language, prompt: prompt, span: nil)
-        segments = repairingLoops(in: segments, language: language)
+        var segments = try decode(language: language, prompt: prompt)
+        segments = repairingLoops(in: segments, of: request.samples, language: language)
         return Transcript(text: WhisperRules.text(of: segments), language: language)
     }
 
     /// mlx-whisper hands back the last rung of the ladder even when it still fails the
     /// repetition test; that is how loops ("TN, TN, TN …") reached the text. Such a segment
-    /// usually starts with real speech, so its time span is decoded again from scratch,
-    /// without the vocabulary prompt a loop latches onto. The retry is trusted, silence
-    /// included; if it fails outright, the original stays (the client collapses what is left).
-    private func repairingLoops(in segments: [WhisperRules.Segment], language: String) -> [WhisperRules.Segment] {
+    /// usually starts with real speech, so its audio is decoded again from scratch,
+    /// without the vocabulary prompt a loop latches onto. The retry gets the segment's own
+    /// samples and nothing after them (`WhisperRules.repairAudio`): limiting the duration
+    /// alone still lets the encoder read 30 seconds from the segment's start, and a retry
+    /// could then return the next segment's speech a second time. The retry is trusted,
+    /// silence included; if it fails outright, the original stays (the client collapses
+    /// what is left).
+    private func repairingLoops(in segments: [WhisperRules.Segment], of samples: [Float],
+                                language: String) -> [WhisperRules.Segment] {
         guard segments.contains(where: \.isLooped) else { return segments }
         var repaired: [WhisperRules.Segment] = []
         for segment in segments {
-            guard segment.isLooped, segment.end > segment.start,
-                  let retry = try? decode(language: language, prompt: [], span: (segment.start, segment.end)) else {
+            guard segment.isLooped,
+                  let audio = WhisperRules.repairAudio(samples, start: segment.start, end: segment.end),
+                  let retry = try? decodeAlone(audio, language: language) else {
                 repaired.append(segment)
                 continue
             }
             repaired += retry
         }
         return repaired
+    }
+
+    /// Decodes `samples` on their own: a new spectrogram replaces the request's, which
+    /// nothing reads any more once its segments are out.
+    private func decodeAlone(_ samples: [Float], language: String) throws -> [WhisperRules.Segment] {
+        try computeSpectrogram(samples)
+        return try decode(language: language, prompt: [])
     }
 
     /// The log-mel spectrogram of the request, kept in the state: language detection and
@@ -149,8 +198,8 @@ final class WhisperSession: @unchecked Sendable {
         bpe.encode(text)
     }
 
-    /// One `whisper_full` run over the spectrogram, or over `span` (centiseconds) of it.
-    private func decode(language: String, prompt: [Int], span: (Int, Int)?) throws -> [WhisperRules.Segment] {
+    /// One `whisper_full` run over the spectrogram in the state.
+    private func decode(language: String, prompt: [Int]) throws -> [WhisperRules.Segment] {
         var parameters = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         parameters.n_threads = threads
         // Each request starts fresh; within it, every window sees the prompt and the text
@@ -168,10 +217,6 @@ final class WhisperSession: @unchecked Sendable {
         parameters.entropy_thold = WhisperRules.entropyThreshold
         parameters.logprob_thold = WhisperRules.logProbThreshold
         parameters.no_speech_thold = WhisperRules.noSpeechThreshold
-        if let (start, end) = span {
-            parameters.offset_ms = Int32(start * 10)
-            parameters.duration_ms = Int32((end - start) * 10)
-        }
         let tokens = prompt.map { whisper_token($0) }
         let status = language.withCString { code in
             tokens.withUnsafeBufferPointer { prompt in

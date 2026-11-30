@@ -15,7 +15,7 @@ The app exposes these actions in its menu:
 | Action | What it does |
 |---|---|
 | **Settings…** | One window with a sidebar: **General** (menu bar icon, launch at login), **Dictation** (shortcuts, microphone, vocabulary), **Recording** (live preview, microphone standby, media pause, sounds) and **Models**. Vocabulary is greyed out while the model in use ignores it. |
-| **Models…** | Opens Settings at **Models**: model source and size, and the language choice for each model that accepts one. Downloads are explicit. Existing verified Hugging Face snapshots are reused in place; only LocalVoice-owned copies can be removed. **Use** starts the new model and leaves the previous selection intact if loading fails. |
+| **Models…** | Opens Settings at **Models**: model source and size, and the language choice for each model that accepts one. Downloads are explicit and go into LocalVoice's own folder (`~/Library/Application Support/LocalVoice/Models`); copies in the Hugging Face cache are not used. Only LocalVoice-owned copies can be removed. **Use** starts the new model and leaves the previous selection intact if loading fails. |
 | **Permissions…** | Shows Microphone, Accessibility and Input Monitoring as numbered steps that update live. Reads **Finish Setup…** while something is missing. |
 | **Launch at Login** | Registers the app with macOS only if enabled. |
 | **Check for Updates…** | Release and dev builds only: looks for a new version now. A found update replaces this item with **Update to LocalVoice x.y.z…** at the top of the menu and puts a dot on the icon. See [In-app updates](#in-app-updates). |
@@ -98,4 +98,4 @@ brew uninstall ctrlspeak   # or: brew reinstall ctrlspeak, to keep an unpatched 
 tccutil reset All com.localvoice.app
 ```
 
-Then install the app (see the [README](../README.md)). The app does not read the old `~/.config/localvoice/config`; set your choices again in **Settings**. The Hugging Face model cache is reused. The app chooses the dictation language per model, so a forced `language = en` from the old install does not carry over: pick it again under **Settings › Models**.
+Then install the app (see the [README](../README.md)). The app does not read the old `~/.config/localvoice/config`; set your choices again in **Settings**. Models are downloaded again into LocalVoice's own folder; the Hugging Face cache of the old install is not read. The app chooses the dictation language per model, so a forced `language = en` from the old install does not carry over: pick it again under **Settings › Models**.

@@ -121,7 +121,9 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   pipeline=(src/localvoice-pipeline-support.swift src/localvoice-dictation-commands.swift src/localvoice-dictation-settings.swift src/localvoice-vad.swift
             src/localvoice-segmenter.swift src/localvoice-engine-client.swift src/localvoice-capture.swift
             src/localvoice-output.swift src/localvoice-dictation.swift)
-  pipeline_suite dictation-tests "${pipeline[@]}" tests/dictation_tests.swift
+  # With the dev seam (the file test), which only dev builds compile.
+  pipeline_suite dictation-tests -D LOCALVOICE_DEV_BUILD "${pipeline[@]}" src/localvoice-dev-seam.swift \
+    tests/dictation_tests.swift
   # The engine helper's line protocol and framing; the helper itself is built by scripts/build-engine.sh.
   xcrun swiftc -swift-version 6 -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \

@@ -86,3 +86,33 @@ struct DictationSettings {
         return words
     }
 }
+
+/// The model dictation starts with: a setting like the others (`model` in the user
+/// defaults), written once a chosen model has loaded. Earlier builds kept it in a file,
+/// `selected-model` in the app's data directory.
+enum SelectedModel {
+    static let key = "model"
+    static let allowed = ["whisper-turbo", "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux",
+                          "nemotron-unified-0.6b", "qwen3-asr-1.7b"]
+
+    /// The stored choice, if it names a model this build knows.
+    static func current(in store: UserDefaults) -> String? {
+        guard let value = store.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              allowed.contains(value) else { return nil }
+        return value
+    }
+
+    static func save(_ model: String, in store: UserDefaults) {
+        store.set(model, forKey: key)
+    }
+
+    /// Takes the choice over from the file of an earlier build, once: a choice already in
+    /// the defaults wins, and the file goes either way, so that clearing the defaults
+    /// really resets the model.
+    static func migrate(from file: URL, into store: UserDefaults) {
+        guard let data = try? Data(contentsOf: file) else { return }
+        let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if store.object(forKey: key) == nil, allowed.contains(value) { save(value, in: store) }
+        try? FileManager.default.removeItem(at: file)
+    }
+}

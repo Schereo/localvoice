@@ -192,6 +192,55 @@ struct SegmenterTests {
                 try expect(!segmenter.freeze(), "a second freeze is a no-op")
                 try expectEqual(changes.value, [true, false])
             }),
+            ("a job that was taken is not kept by the queue", {
+                final class Payload {}
+                let queue = JobQueue<Payload>()
+                weak var first: Payload?
+                do {
+                    let payload = Payload()
+                    first = payload
+                    queue.put(payload)
+                    queue.put(Payload())
+                }
+                _ = queue.get()
+                queue.taskDone()
+                try expect(first == nil, "the finished job's payload is still held")
+                try expectEqual(queue.count, 1)
+            }),
+            ("a preview is only queued into an idle queue, in one step", {
+                let queue = JobQueue<Int>()
+                try expect(queue.putIfIdle(1), "idle")
+                try expect(!queue.putIfIdle(2), "one job is waiting")
+                try expectEqual(queue.get(), 1)
+                try expect(!queue.putIfIdle(2), "one job is being worked on")
+                queue.taskDone()
+                try expect(queue.putIfIdle(3), "idle again")
+                try expectEqual(queue.unfinishedTasks, 1)
+            }),
+            ("closing a queue wakes its waiters and takes nothing more", {
+                let dropping = JobQueue<Int>()
+                dropping.put(1)
+                dropping.put(2)
+                try expectEqual(dropping.get(), 1)  // being worked on, never finished
+                let joined = DispatchSemaphore(value: 0)
+                Thread.detachNewThread { dropping.join(); joined.signal() }
+                usleep(50_000)
+                dropping.close(dropping: true)
+                try expect(joined.wait(timeout: .now() + 2) == .success, "join returned")
+                try expect(!dropping.put(3), "refused")
+                try expect(dropping.get() == nil, "a closed queue hands out nothing and does not wait")
+                dropping.join()
+
+                let draining = JobQueue<Int>()
+                draining.put(1)
+                draining.close(dropping: false)
+                try expect(!draining.put(2), "refused")
+                try expect(!draining.join(timeout: 0.05), "the queued item is still owed")
+                try expectEqual(draining.get(), 1)
+                draining.taskDone()
+                try expect(draining.get() == nil, "then the end")
+                try expect(draining.join(timeout: 0.05), "done")
+            }),
         ])
     }
 }

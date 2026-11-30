@@ -1,0 +1,34 @@
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -7371,6 +7371,13 @@
+ 
+                 whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
+ 
++                // LocalVoice: the no-speech probability is read from the logits after
++                // <|startoftranscript|> (openai-whisper's sot_index). The batch asks for the
++                // last token's logits only, so request that row as well; with a prompt in
++                // front, <|startoftranscript|> is not the first token.
++                const int i_sot = (int) prompt.size() - (int) prompt_init.size();
++                state->batch.logits[i_sot] = 1;
++
+                 if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
+                     WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
+                     return -8;
+@@ -7383,8 +7390,15 @@
+                     std::vector<float> logprobs(n_logits);
+                     std::vector<float> probs(n_logits);
+ 
+-                    whisper_compute_logprobs(state->logits, n_logits, logprobs);
+-                    whisper_compute_probs(state->logits, n_logits, logprobs, probs);
++                    // LocalVoice: that row alone, normalized over its own vocabulary. Row 0 of
++                    // the buffer is not written unless it was requested, and holds whatever an
++                    // earlier decode or the language detection left there.
++                    const std::vector<float> logits_sot(
++                            state->logits.begin() + (size_t) i_sot*n_logits,
++                            state->logits.begin() + (size_t) (i_sot + 1)*n_logits);
++
++                    whisper_compute_logprobs(logits_sot, n_logits, logprobs);
++                    whisper_compute_probs(logits_sot, n_logits, logprobs, probs);
+                     state->no_speech_prob = probs[whisper_token_nosp(ctx)];
+                 }
+ 
