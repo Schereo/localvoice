@@ -979,6 +979,11 @@ final class OverlayController: NSObject {
     // an in-between size, so it cannot tell whether a new request differs from
     // where the capsule is already heading, nor whether the mask still fits.
     private var capsuleTarget: NSSize
+    // The content size the window is at or animating to. The window clips
+    // whatever reaches past it, capsule and shadow alike, so every path that
+    // sizes the capsule checks it against this, never against the capsule.
+    private var panelTarget: NSSize
+    private static let standbySize = NSSize(width: 240, height: 44)
     private let reusable: Bool
     private var isClosing = false
     private var isStandby = false
@@ -1011,6 +1016,8 @@ final class OverlayController: NSObject {
     private static let controlBandHeight: CGFloat = 44
 
     var isVisible: Bool { !isStandby }
+    /// The window's size and the capsule's frame inside it, for tests/overlay_smoke.swift.
+    var layout: (panel: NSSize, capsule: NSRect) { (panel.frame.size, effectView.frame) }
     private let readsCommands: Bool
     /// Called once a pill that is not reusable has closed.
     var onClosed: (() -> Void)?
@@ -1040,10 +1047,8 @@ final class OverlayController: NSObject {
         }
         capsuleTarget = capsuleSize
         let margin = OverlayController.shadowMargin
-        let panelSize = NSSize(
-            width: capsuleSize.width + margin * 2,
-            height: capsuleSize.height + margin * 2
-        )
+        let panelSize = OverlayController.panelSize(holding: capsuleSize)
+        panelTarget = panelSize
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -1209,6 +1214,51 @@ final class OverlayController: NSObject {
         )
     }
 
+    /// The window a capsule of `size` needs: the capsule plus the shadow
+    /// margin on every side.
+    private static func panelSize(holding size: NSSize) -> NSSize {
+        NSSize(width: size.width + shadowMargin * 2, height: size.height + shadowMargin * 2)
+    }
+
+    /// Size the window at once, centred where it is and on its bottom edge,
+    /// ending any morph still running.
+    private func setPanelSize(_ size: NSSize) {
+        panelTarget = size
+        var frame = panel.frame
+        frame.origin.x += (frame.width - size.width) / 2
+        frame.size = size
+        // A window animator still in flight would carry on to its own target.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().setFrame(frame, display: false)
+        }
+        panel.setFrame(frame, display: true)
+    }
+
+    /// Make room for a capsule of `size` before it is drawn. The window only
+    /// ever grows here: a capsule on its way down still has to fit until it
+    /// gets there. A window left small by an earlier result would otherwise
+    /// cut the next pill off square, shadow and all.
+    private func makeRoom(for size: NSSize) {
+        let needed = OverlayController.panelSize(holding: size)
+        let room = NSSize(
+            width: max(panelTarget.width, needed.width),
+            height: max(panelTarget.height, needed.height)
+        )
+        guard room != panelTarget else { return }
+        setPanelSize(room)
+        // The capsule on screen stays centred in the wider window.
+        applyCapsule(capsuleRect(size: effectView.frame.size), settled: false)
+    }
+
+    /// Back to the hidden standby pill: window and capsule at the recording
+    /// size, whatever the last result left behind.
+    private func resetToStandbySize() {
+        capsuleTarget = OverlayController.standbySize
+        setPanelSize(OverlayController.panelSize(holding: capsuleTarget))
+        applyCapsule(capsuleRect(size: capsuleTarget), settled: true)
+    }
+
     private func applyCapsule(_ rect: NSRect, settled: Bool) {
         let radius = capsuleRadius(forHeight: rect.height)
         effectView.frame = rect
@@ -1244,6 +1294,7 @@ final class OverlayController: NSObject {
         completion: (() -> Void)? = nil
     ) {
         growTimer?.invalidate()
+        makeRoom(for: size)
         let start = effectView.frame.size
         let startedAt = CACurrentMediaTime()
         growTargetSize = size
@@ -1362,10 +1413,16 @@ final class OverlayController: NSObject {
         guard let wanted = hudView.desiredSize() else { return }
 
         let previous = capsuleTarget
-        guard abs(previous.width - wanted.width) > 1 || abs(previous.height - wanted.height) > 1 else {
+        let wantedPanel = OverlayController.panelSize(holding: wanted)
+        // The window counts as much as the capsule: a capsule already at this
+        // size in a window sized for something else is not done.
+        guard abs(previous.width - wanted.width) > 1 || abs(previous.height - wanted.height) > 1
+            || abs(panelTarget.width - wantedPanel.width) > 1 || abs(panelTarget.height - wantedPanel.height) > 1
+        else {
             return
         }
         capsuleTarget = wanted
+        panelTarget = wantedPanel
 
         let radius = capsuleRadius(forHeight: wanted.height)
         // Always a fresh stretchable mask: coming out of a circle, the exact
@@ -1375,9 +1432,8 @@ final class OverlayController: NSObject {
 
         let margin = OverlayController.shadowMargin
         var frame = panel.frame
-        frame.origin.x += (frame.width - (wanted.width + margin * 2)) / 2
-        frame.size.width = wanted.width + margin * 2
-        frame.size.height = wanted.height + margin * 2
+        frame.origin.x += (frame.width - wantedPanel.width) / 2
+        frame.size = wantedPanel
 
         let effectFrame = NSRect(x: margin, y: margin, width: wanted.width, height: wanted.height)
         containerView.interactiveFrame = effectFrame
@@ -1503,8 +1559,7 @@ final class OverlayController: NSObject {
         hudView.stopAnimating()
         isStandby = true
         isClosing = false
-        capsuleTarget = NSSize(width: 240, height: 44)
-        applyCapsule(capsuleRect(size: capsuleTarget), settled: true)
+        resetToStandbySize()
     }
 
     private func handle(_ command: String) {
@@ -1541,7 +1596,7 @@ final class OverlayController: NSObject {
                 guard let self else { return }
                 self.panel.orderOut(nil)
                 self.hudView.stopAnimating()
-                self.applyCapsule(self.capsuleRect(size: self.capsuleTarget), settled: true)
+                self.resetToStandbySize()
             }
         case "show":
             guard isStandby || reusable else { return }
@@ -1560,7 +1615,7 @@ final class OverlayController: NSObject {
             hudView.setLevel(0)
             hudView.setMode(.recording)
             hudView.startAnimating()
-            capsuleTarget = NSSize(width: 240, height: 44)
+            capsuleTarget = OverlayController.standbySize
             if !wasArmed {
                 revealSeed()
             }
@@ -1682,8 +1737,7 @@ final class OverlayController: NSObject {
             self.panel.orderOut(nil)
             self.hudView.stopAnimating()
             self.isStandby = true
-            self.capsuleTarget = NSSize(width: 240, height: 44)
-            self.applyCapsule(self.capsuleRect(size: self.capsuleTarget), settled: true)
+            self.resetToStandbySize()
         }
     }
 
