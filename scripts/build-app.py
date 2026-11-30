@@ -33,8 +33,13 @@ LAUNCH_CONFIG = (
 )
 VAD_SHA256 = "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720"
 VAD_CONFIG = "vad=silero_vad.jit\n"
-PARAKEET_CONFIG = "parakeet_worker=../Helpers/localvoice-parakeet\n"
-PARAKEET_HELPER = "Contents/Helpers/localvoice-parakeet"
+ENGINE_CONFIG = "engine=../Helpers/localvoice-engine\n"
+ENGINE_HELPER = "Contents/Helpers/localvoice-engine"
+# MLX loads its kernels from mlx.metallib beside the executable (Qwen3-ASR).
+MLX_METALLIB = "Contents/Helpers/mlx.metallib"
+# Swift's Span back-deployment runtime; macOS 26 has it in /usr/lib/swift, macOS 15 does not.
+SPAN_RUNTIME = "libswiftCompatibilitySpan.dylib"
+ENGINE_NOTICES = ("FluidAudio-LICENSE", "speech-swift-LICENSE", "mlx-swift-LICENSE")
 MANIFEST = "Contents/Resources/build-manifest.json"
 RESOURCES = "Contents/Resources"
 RUNTIME = f"{RESOURCES}/runtime"
@@ -46,12 +51,12 @@ ENTRYPOINTS = (
     f"{RUNTIME}/bin/ffmpeg",
 )
 REQUIRED_PACKAGES = {
-    "certifi", "mlx", "mlx-qwen3-asr", "mlx-whisper", "numpy", "pynput",
+    "certifi", "mlx", "mlx-whisper", "numpy", "pynput",
     "pyobjc-core", "pyobjc-framework-applicationservices", "pyobjc-framework-cocoa",
     "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip", "tqdm",
 }
-# The backends rely on these exact releases' loading and decoding behavior.
-PINNED_PACKAGES = {"mlx-whisper": "0.4.3", "mlx-qwen3-asr": "0.4.4"}
+# The Whisper backend relies on this exact release's loading and decoding behavior.
+PINNED_PACKAGES = {"mlx-whisper": "0.4.3"}
 MACH_MAGICS = set(bytes.fromhex(x) for x in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca",
     "cafebabf", "bfbafeca",
@@ -288,7 +293,7 @@ def verify_native(app, records, minimum):
             require(versions == ["arm64"] and macos_version(target) == macos_version(minimum),
                     f"{name} must target exactly arm64-apple-macosx{minimum}.")
 
-    entrypoints = ENTRYPOINTS + ((PARAKEET_HELPER,) if PARAKEET_HELPER in records else ())
+    entrypoints = ENTRYPOINTS + ((ENGINE_HELPER,) if ENGINE_HELPER in records else ())
     resolved_entries = [(app / name).resolve() for name in entrypoints]
     for name, path in zip(entrypoints, resolved_entries):
         require(path in images and images[path][2] == "EXECUTE" and os.access(path, os.X_OK),
@@ -366,7 +371,7 @@ def verify(app):
             "Unexpected build manifest schema, status, or upstream.")
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     minimum = manifest["min_macos"]
-    require(macos_version(minimum) >= (13, 0, 0), "Invalid minimum version in the build manifest.")
+    require(macos_version(minimum) >= (15, 0, 0), "Invalid minimum version in the build manifest.")
     require(info["LSMinimumSystemVersion"] == minimum
             and info["CFBundleIdentifier"] == SERVICE_ID
             and info["CFBundleExecutable"] == "LocalVoice"
@@ -374,9 +379,9 @@ def verify(app):
             and info["CFBundleVersion"] == manifest["localvoice_version"],
             "Bundle identity, version, or minimum macOS does not match the manifest.")
     vad = manifest["silero_vad"]
-    parakeet = manifest.get("parakeet_coreml", False)
-    require(isinstance(parakeet, bool), "Invalid Parakeet manifest field.")
-    expected_config = LAUNCH_CONFIG + (VAD_CONFIG if vad else "") + (PARAKEET_CONFIG if parakeet else "")
+    engine = manifest.get("engine", False)
+    require(isinstance(engine, bool), "Invalid engine manifest field.")
+    expected_config = LAUNCH_CONFIG + (VAD_CONFIG if vad else "") + (ENGINE_CONFIG if engine else "")
     require((app / RESOURCES / "launch.conf").read_text() == expected_config,
             "Expected the bundle-relative launcher configuration.")
     records = inventory(app)
@@ -394,13 +399,17 @@ def verify(app):
                 "The optional Silero artifact or its legal material is invalid.")
     else:
         require(vad is None and vad_record is None, "Unexpected Silero artifact.")
-    if parakeet:
-        require(macos_version(minimum) >= (14, 0, 0)
-                and os.access(app / PARAKEET_HELPER, os.X_OK)
-                and f"{RESOURCES}/Legal/FluidAudio-LICENSE" in records,
-                "Parakeet requires macOS 14+, its executable worker and the FluidAudio license.")
+    if engine:
+        metallib = records.get(MLX_METALLIB, {})
+        require(os.access(app / ENGINE_HELPER, os.X_OK)
+                and all(f"{RESOURCES}/Legal/{name}" in records for name in ENGINE_NOTICES),
+                "The engine requires its executable and the FluidAudio, speech-swift and mlx-swift licenses.")
+        require(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("mlx_metallib")))
+                and metallib.get("sha256") == manifest["mlx_metallib"],
+                "The engine requires mlx.metallib beside it, as recorded in the manifest.")
     else:
-        require(PARAKEET_HELPER not in records, "Unconfigured Parakeet worker.")
+        require(ENGINE_HELPER not in records and MLX_METALLIB not in records
+                and manifest.get("mlx_metallib") is None, "Unconfigured engine helper.")
     require(os.access(app / RESOURCES / "run-ctrlspeak", os.X_OK), "Wrapper is not executable.")
     require(runtime_packages(app / RUNTIME) == manifest["python_distributions"],
             "Python distributions differ from the manifest.")
@@ -413,18 +422,24 @@ def stage(args):
     require(sys.platform == "darwin" and os.uname().machine == "arm64",
             "Staging requires native Apple Silicon macOS and the Apple CLT or Xcode.")
     minimum = args.min_macos
-    require(macos_version(minimum) >= (13, 0, 0), "LocalVoice requires at least macOS 13.0.")
-    parakeet = getattr(args, "parakeet_worker", None)
-    if parakeet:
-        require(macos_version(minimum) >= (14, 0, 0), "Parakeet packages require macOS 14.0 or later.")
-        require(parakeet.is_file() and os.access(parakeet, os.X_OK),
-                "The Parakeet worker must be an executable file.")
-        require(args.parakeet_license.is_file() and args.parakeet_license.stat().st_size,
+    require(macos_version(minimum) >= (15, 0, 0), "LocalVoice requires at least macOS 15.0.")
+    engine = getattr(args, "engine", None)
+    if engine:
+        require(engine.is_file() and os.access(engine, os.X_OK),
+                "The engine helper must be an executable file.")
+        require(args.engine_license.is_file() and args.engine_license.stat().st_size,
                 "A non-empty FluidAudio license is required.")
-    resource_bundle = getattr(args, "parakeet_resources", None)
+        require(args.mlx_metallib.is_file() and args.mlx_metallib.name == "mlx.metallib"
+                and args.mlx_metallib.open("rb").read(4) == b"MTLB",
+                "--mlx-metallib must be the mlx.metallib built by scripts/build-engine.sh.")
+        require(args.engine_notices.is_dir()
+                and all((args.engine_notices / name).is_file() and (args.engine_notices / name).stat().st_size
+                        for name in ENGINE_NOTICES[1:]),
+                "--engine-notices must hold the speech-swift and mlx-swift licenses.")
+    resource_bundle = getattr(args, "engine_resources", None)
     if resource_bundle:
-        require(parakeet and resource_bundle.is_dir() and resource_bundle.name == "FluidAudio_FluidAudio.bundle",
-                "Expected FluidAudio_FluidAudio.bundle from the worker build.")
+        require(engine and resource_bundle.is_dir() and resource_bundle.name == "FluidAudio_FluidAudio.bundle",
+                "Expected FluidAudio_FluidAudio.bundle from the engine build.")
     require(re.fullmatch(r"[0-9a-f]{64}", args.runtime_sha256),
             "--runtime-sha256 must be a lowercase SHA-256 digest.")
     source = args.source.resolve(strict=True)
@@ -468,18 +483,27 @@ def stage(args):
             require(sha256(resources / "silero_vad.jit") == VAD_SHA256, "Silero VAD input changed.")
             shutil.copyfile(args.vad_license, notices / "Silero-VAD-LICENSE")
             config += VAD_CONFIG
-        if parakeet:
-            shutil.copyfile(parakeet, app / PARAKEET_HELPER)
-            (app / PARAKEET_HELPER).chmod(0o755)
-            shutil.copyfile(args.parakeet_license, notices / "FluidAudio-LICENSE")
-            dependency_notices = args.parakeet_license.parent / "ThirdPartyLicenses"
+        if engine:
+            shutil.copyfile(engine, app / ENGINE_HELPER)
+            (app / ENGINE_HELPER).chmod(0o755)
+            shutil.copyfile(args.mlx_metallib, app / MLX_METALLIB)
+            if f"@rpath/{SPAN_RUNTIME}" in run("xcrun", "otool", "-L", str(engine)):
+                span = engine.parent / SPAN_RUNTIME
+                require(span.is_file(), f"The engine loads {SPAN_RUNTIME}; put it beside the executable.")
+                shutil.copyfile(span, (app / ENGINE_HELPER).parent / SPAN_RUNTIME)
+            shutil.copyfile(args.engine_license, notices / "FluidAudio-LICENSE")
+            for item in sorted(args.engine_notices.iterdir()):
+                require(item.is_file() and not item.is_symlink() and item.name not in ENGINE_NOTICES[:1],
+                        f"Unexpected engine notice: {item.name}")
+                shutil.copyfile(item, notices / item.name)
+            dependency_notices = args.engine_license.parent / "ThirdPartyLicenses"
             if dependency_notices.is_dir():
                 shutil.copytree(dependency_notices, notices / "FluidAudio-ThirdPartyLicenses",
                                 symlinks=True)
             if resource_bundle:
-                shutil.copytree(resource_bundle, (app / PARAKEET_HELPER).parent / resource_bundle.name,
+                shutil.copytree(resource_bundle, (app / ENGINE_HELPER).parent / resource_bundle.name,
                                 symlinks=True)
-            config += PARAKEET_CONFIG
+            config += ENGINE_CONFIG
         (resources / "launch.conf").write_text(config)
 
         sdk = run("xcrun", "--sdk", "macosx", "--show-sdk-path").strip()
@@ -529,7 +553,8 @@ def stage(args):
             "upstream": {"version": UPSTREAM_VERSION, "url": UPSTREAM_URL, "sha256": UPSTREAM_SHA256},
             "runtime_sha256": args.runtime_sha256,
             "silero_vad": VAD_SHA256 if args.vad_artifact else None,
-            "parakeet_coreml": bool(parakeet),
+            "engine": bool(engine),
+            "mlx_metallib": sha256(app / MLX_METALLIB) if engine else None,
             "python_distributions": packages,
             "architecture": "arm64",
             "min_macos": minimum,
@@ -571,9 +596,12 @@ Inputs (not acquired by this script):
    --vad-artifact: optional Silero VAD v6.2.1 silero_vad.jit
                   (SHA-256 {VAD_SHA256});
                    supply its upstream license with --vad-license.
-   --parakeet-worker: executable built from providers/parakeet with a macOS 14+
-                      deployment target. Also pass --parakeet-license and any
-                      FluidAudio_FluidAudio.bundle via --parakeet-resources.
+   --engine: localvoice-engine from scripts/build-engine.sh (macOS 15
+                      deployment target); a libswiftCompatibilitySpan.dylib it
+                      loads is taken from beside it. Also pass --mlx-metallib,
+                      the FluidAudio license as --engine-license, the other
+                      licenses as --engine-notices, and any
+                      FluidAudio_FluidAudio.bundle via --engine-resources.
                       A ThirdPartyLicenses/ directory beside the license is copied.
 
   ./scripts/build-app.sh --source ctrlspeak-1.8.0.tar.gz --runtime runtime.tar.gz \\
@@ -592,9 +620,11 @@ separate steps. Speech models aren't bundled; they are installed by the model li
     parser.add_argument("--runtime-sha256")
     parser.add_argument("--vad-artifact", type=Path)
     parser.add_argument("--vad-license", type=Path)
-    parser.add_argument("--parakeet-worker", type=Path)
-    parser.add_argument("--parakeet-license", type=Path)
-    parser.add_argument("--parakeet-resources", type=Path)
+    parser.add_argument("--engine", type=Path)
+    parser.add_argument("--engine-license", type=Path)
+    parser.add_argument("--engine-resources", type=Path)
+    parser.add_argument("--mlx-metallib", type=Path)
+    parser.add_argument("--engine-notices", type=Path)
     parser.add_argument("--min-macos", help="explicit deployment target, e.g. 15.0")
     parser.add_argument("--output", type=Path, help="default: build/LocalVoice.app (must not exist)")
     parser.add_argument("--verify", type=Path, metavar="APP")
@@ -602,8 +632,9 @@ separate steps. Speech models aren't bundled; they are installed by the model li
     try:
         if args.verify is not None:
             if any((args.source, args.runtime, args.runtime_sha256, args.min_macos, args.output,
-                     args.vad_artifact, args.vad_license, args.parakeet_worker,
-                     args.parakeet_license, args.parakeet_resources)):
+                     args.vad_artifact, args.vad_license, args.engine,
+                     args.engine_license, args.engine_resources, args.mlx_metallib,
+                     args.engine_notices)):
                 parser.error("--verify cannot be combined with build options")
             manifest = verify(args.verify)
             print(f"Verified staging layout: {args.verify} (arm64, macOS {manifest['min_macos']}+).")
@@ -612,8 +643,10 @@ separate steps. Speech models aren't bundled; they are installed by the model li
                 parser.error("building requires --source, --runtime, --runtime-sha256 and --min-macos")
             if bool(args.vad_artifact) != bool(args.vad_license):
                 parser.error("--vad-artifact and --vad-license must be supplied together")
-            if bool(args.parakeet_worker) != bool(args.parakeet_license):
-                parser.error("--parakeet-worker and --parakeet-license must be supplied together")
+            if not (bool(args.engine) == bool(args.engine_license) == bool(args.mlx_metallib)
+                    == bool(args.engine_notices)):
+                parser.error("--engine, --engine-license, --mlx-metallib and --engine-notices "
+                             "must be supplied together")
             args.output = args.output or Path("build/LocalVoice.app")
             stage(args)
     except (ValueError, KeyError, TypeError, RuntimeError, OSError, tarfile.TarError,

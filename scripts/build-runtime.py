@@ -406,7 +406,7 @@ Neither tool proves runtime behavior on that OS or clears legal/signing checks.
     try:
         require(sys.platform == "darwin" and os.uname().machine == "arm64",
                 "Building or preflighting the runtime requires Apple Silicon and Xcode CLT.")
-        require(app.macos_version(args.min_macos) >= (13, 0, 0), "LocalVoice requires macOS 13 or later.")
+        require(app.macos_version(args.min_macos) >= (15, 0, 0), "LocalVoice requires macOS 15 or later.")
         require(args.wheelhouse.is_dir() and args.licenses.is_dir(),
                 "--wheelhouse and --licenses must be directories.")
         build = app.ROOT / "build"

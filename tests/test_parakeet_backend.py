@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
-    "parakeet_coreml", ROOT / "patches/ctrlspeak-1.8.0/models/parakeet_coreml.py"
+    "engine", ROOT / "patches/ctrlspeak-1.8.0/models/parakeet_coreml.py"
 )
 backend = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(backend)
@@ -164,7 +164,7 @@ for line in sys.stdin:
             model.transcribe_pcm(Samples([0.1]), "de", "en")
 
     def test_binary_pcm_frames(self):
-        parakeet_worker = self.worker("""
+        parakeet_engine = self.worker("""
 import json, struct, sys
 print('{"event":"ready","binary":true}', flush=True)
 buf = sys.stdin.buffer
@@ -178,7 +178,7 @@ while True:
     vals = struct.unpack(f'<{length // 4}f', pcm)
     print(json.dumps({'event': 'result', 'text': f'{vals[0]:.1f},{vals[-1]:.1f}'}), flush=True)
 """)
-        model = backend.ParakeetCoreMLModel("parakeet-ultra", self.root, worker=parakeet_worker)
+        model = backend.ParakeetCoreMLModel("parakeet-ultra", self.root, worker=parakeet_engine)
         self.addCleanup(model.close)
         model.load_model()
         self.assertTrue(model._binary)

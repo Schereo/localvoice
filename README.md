@@ -31,7 +31,7 @@ Requires an Apple Silicon Mac with macOS 15 or later. The cask lives in [Schereo
 
 Releases after 1.3.0 update themselves: a new version shows up in the menu bar menu and under **Settings › General › Updates**, and installs in place, usually as a patch of a few MB. Permissions, models and settings stay. LocalVoice checks GitHub once a day; **Check for Updates…** looks right away, and the switch under **Settings › General › Updates** turns the daily check off. More: [In-app updates](docs/setup.md#in-app-updates).
 
-To build it yourself: the private ARM64 app is staged with [`scripts/build-app.sh`](scripts/build-app.sh). It keeps its runtime inside the app and does not use or change Homebrew on the target Mac. Build the [Core ML worker](docs/development-checks.md#nvidia-providers) to include the NVIDIA models. In the app, use **Models…** to download or select a model, **Set Up Permissions…** to enable dictation, and optionally **Launch at Login**. See [Setup](docs/setup.md) for build inputs and release checks.
+To build it yourself: the private ARM64 app is staged with [`scripts/build-app.sh`](scripts/build-app.sh). It keeps its runtime inside the app and does not use or change Homebrew on the target Mac. Build the [engine helper](docs/development-checks.md#engine-helper-nvidia-and-qwen3-asr) to include the NVIDIA models and Qwen3-ASR. In the app, use **Models…** to download or select a model, **Set Up Permissions…** to enable dictation, and optionally **Launch at Login**. See [Setup](docs/setup.md) for build inputs and release checks.
 
 ## Use
 
@@ -56,4 +56,4 @@ For the private app, disable **Launch at Login**, quit LocalVoice, and move the 
 
 ## Credits & license
 
-Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel (MIT), [MLX Whisper](https://github.com/ml-explore/mlx-examples) by Apple, [Whisper Large V3 Turbo](https://huggingface.co/mlx-community/whisper-large-v3-turbo), [mlx-qwen3-asr](https://github.com/moona3k/mlx-qwen3-asr), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) by Alibaba's Qwen team and NVIDIA's [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Nemotron](https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b) models. MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel (MIT), [MLX Whisper](https://github.com/ml-explore/mlx-examples) by Apple, [Whisper Large V3 Turbo](https://huggingface.co/mlx-community/whisper-large-v3-turbo), [speech-swift](https://github.com/soniqo/speech-swift), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) by Alibaba's Qwen team and NVIDIA's [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Nemotron](https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b) models. MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

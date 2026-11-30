@@ -6,7 +6,7 @@ Run `./scripts/check.sh` after a change. It checks shell and Python syntax, runs
 
 ```sh
 out="$(mktemp -d)"
-xcrun swiftc -parse-as-library -target arm64-apple-macosx13.0 \
+xcrun swiftc -parse-as-library -target arm64-apple-macosx15.0 \
   -D MODEL_LIBRARY_PREVIEW src/localvoice-model-library.swift -o "$out/model-library"
 "$out/model-library"
 ```
@@ -17,7 +17,7 @@ The preview simulates model actions without using your installed models.
 
 ```sh
 out="$(mktemp -d)"
-xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx13.0 \
+xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
   -D SETTINGS_PREVIEW -D OVERLAY_EMBEDDED src/ctrlspeak-launcher.swift src/localvoice-model-library.swift \
   src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift \
   src/ctrlspeak-overlay.swift -o "$out/settings-preview"
@@ -44,17 +44,17 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 - Check start/stop, cancellation, insertion and a successful and failed model switch. With networking disabled, restart and dictate using the installed model.
 - Check signing and notarization separately. Passing the staging verifier is not a release attestation.
 
-## NVIDIA Providers
+## Engine Helper (NVIDIA and Qwen3-ASR)
 
-Build the Core ML worker with `scripts/build-parakeet.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --parakeet-worker ... --parakeet-license ...` and include the package resource bundle if produced. Parakeet Ultra and Nemotron Unified need macOS 14+; Redux needs macOS 15+. The app's actual minimum is the highest deployment target of its bundled native components.
+Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`; it also compiles MLX's `mlx.metallib` and needs Xcode's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). SwiftPM fetches the pinned build dependencies, not the speech models. The script stages the helper, `mlx.metallib` and the licenses in `build/engine/dist`; package them with `build-app.sh --engine ... --mlx-metallib ... --engine-license ... --engine-notices ...` and include the package resource bundle if produced. The app and every bundled native component target macOS 15. To check Qwen3-ASR through the helper, run `providers/engine/smoke-worker.rb` with the `qwen` variant and the installed `qwen3-asr-1.7b` directory (see [providers/engine](../providers/engine/README.md#offline-smoke-test)).
 
-Run `scripts/check-nvidia.sh --download /path/to/localvoice-parakeet` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the worker, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-parakeet` to skip the downloads.
+Run `scripts/check-nvidia.sh --download /path/to/localvoice-engine` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the helper, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-engine` to skip the downloads.
 
-To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_PARAKEET_WORKER` to the built worker. Request `download parakeet-ultra` (or `parakeet-redux` / `nemotron-unified-0.6b`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
+To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_ENGINE` to the built helper. Request `download parakeet-ultra` (or `parakeet-redux` / `nemotron-unified-0.6b`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
 
 ```sh
 python3 -I -B scripts/smoke-parakeet.py parakeet-ultra \
-  --worker "$LOCALVOICE_PARAKEET_WORKER" --wav speech-16k-mono.wav --expect "Guten Morgen"
+  --worker "$LOCALVOICE_ENGINE" --wav speech-16k-mono.wav --expect "Guten Morgen"
 ```
 
 Run with network access blocked to verify the offline path. The test uses the app's store and worker bridge, not the microphone or pasteboard. The picker uses automatic language selection when Parakeet is active. To test Nemotron Unified, request `download nemotron-unified-0.6b` and use that ID in the same smoke test, optionally with `--language de|en|auto`; each language runs in its own worker.

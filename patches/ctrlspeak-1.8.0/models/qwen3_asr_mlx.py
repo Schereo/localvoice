@@ -1,44 +1,92 @@
-"""Qwen3-ASR on Apple Silicon through MLX (mlx-qwen3-asr), local weights only."""
+"""Qwen3-ASR on Apple Silicon through the native engine helper (speech-swift, MLX).
 
+The helper owns the weights and the GPU; this process only sends PCM, the
+language and the vocabulary, so the runtime needs no MLX Qwen package.
+"""
+
+import base64
+import json
 import logging
-from pathlib import Path
+import struct
+
+from models.parakeet_coreml import MAX_SAMPLES, ParakeetCoreMLModel
 
 logger = logging.getLogger("qwen3_asr_mlx_model")
 
+_BINARY_QWEN_TAG = 0x03
+# The helper's limit for the context prompt, in UTF-8 bytes.
+MAX_CONTEXT_BYTES = 16 * 1024
+_SPLIT_WINDOW = 1_600  # 0.1 s
+_SPLIT_SEARCH = 2 * 16_000
 
-class Qwen3ASRMLXModel:
-    """Run a verified local Qwen3-ASR checkpoint in the transcription worker."""
+
+def _context(vocabulary):
+    """The vocabulary as Qwen's context prompt, cut at a whole word to fit the helper."""
+    context = ""
+    for word in vocabulary:
+        candidate = f"{context}, {word}" if context else word
+        if len(candidate.encode("utf-8")) > MAX_CONTEXT_BYTES:
+            logger.warning("Vocabulary exceeds the Qwen3-ASR context limit; later words are left out.")
+            break
+        context = candidate
+    return context
+
+
+def _split(samples):
+    """Cut audio longer than one request at quiet points near equal parts."""
+    total = len(samples)
+    count = -(-total // MAX_SAMPLES)
+    if count <= 1:
+        return [samples]
+    chunks, start = [], 0
+    for remaining in range(count, 1, -1):
+        target = start + (total - start) // remaining
+        # Every part, including the ones still to come, must fit in one request.
+        low = max(start + 1, total - (remaining - 1) * MAX_SAMPLES, target - _SPLIT_SEARCH)
+        high = min(start + MAX_SAMPLES, target + _SPLIT_SEARCH)
+        cut = target if low <= target <= high else low
+        if high - low > _SPLIT_WINDOW:
+            windows = (high - low) // _SPLIT_WINDOW
+            region = samples[low:low + windows * _SPLIT_WINDOW]
+            values = region.tolist() if hasattr(region, "tolist") else list(region)
+            energy = [sum(v * v for v in values[i * _SPLIT_WINDOW:(i + 1) * _SPLIT_WINDOW])
+                      for i in range(windows)]
+            cut = low + energy.index(min(energy)) * _SPLIT_WINDOW + _SPLIT_WINDOW // 2
+        chunks.append(samples[start:cut])
+        start = cut
+    chunks.append(samples[start:])
+    return chunks
+
+
+class Qwen3ASRMLXModel(ParakeetCoreMLModel):
+    """Run a verified local Qwen3-ASR checkpoint in localvoice-engine."""
 
     supports_streaming = False
     supports_forced_language = True
-    # MLX streams are thread-local: the transcription worker loads the weights.
+    # The helper loads the weights on first use, off the hotkey path.
     deferred_load = True
 
     AUTOMATIC = "auto"
-    # LocalVoice's language codes -> the names Qwen3-ASR expects.
-    LANGUAGES = {"de": "German", "en": "English"}
+    LANGUAGES = ("de", "en")
 
-    def __init__(self, model_path):
-        self.model_path = Path(model_path)
-        self.session = None
+    variant = "qwen"
 
-    def _checked_path(self):
-        # mlx-qwen3-asr treats anything that is not a local model directory as
-        # a Hub repo ID. A managed path may never take that fallback.
-        if not self.model_path.is_absolute() or not (self.model_path / "config.json").is_file():
-            raise FileNotFoundError("Managed Qwen3-ASR model directory is unavailable.")
-        return str(self.model_path)
+    def __init__(self, model_path, worker=None):
+        super().__init__(None, model_path, worker=worker)
 
-    def load_model(self):
-        if self.session is not None:
-            return self.session
-
-        from mlx_qwen3_asr import Session
-
-        logger.info("Loading managed local Qwen3-ASR weights...")
-        self.session = Session(self._checked_path())
-        logger.info("Qwen3-ASR model loaded successfully.")
-        return self.session
+    def _request(self, samples, language, context):
+        self._ensure_process()
+        if self._binary:
+            raw = self._raw_pcm(samples)
+            header = json.dumps({"language": language, "context": context},
+                                separators=(",", ":")).encode("utf-8")
+            body = struct.pack("<I", len(header)) + header + raw
+            return self._exchange_bytes(struct.pack("<BI", _BINARY_QWEN_TAG, len(body)) + body)
+        return self._exchange({
+            "pcm": base64.b64encode(self._raw_pcm(samples)).decode("ascii"),
+            "language": language,
+            "context": context,
+        })
 
     def transcribe_pcm(self, samples, source_lang, target_lang):
         """Decode the recorder's mono 16 kHz float PCM without writing it to disk."""
@@ -50,26 +98,16 @@ class Qwen3ASRMLXModel:
         if not len(samples):
             return ""
 
-        import mlx.core as mx
-
         from utils import localvoice_config
         from utils.prompt_echo import suppress_prompt_echo
 
-        session = self.load_model()
         # The user's vocabulary becomes Qwen's context prompt, which biases the
         # decoder toward those spellings. Read per call so edits apply at once.
         vocabulary = localvoice_config.vocabulary()
-        try:
-            result = session.transcribe(
-                samples,
-                language=self.LANGUAGES.get(source_lang),
-                context=", ".join(vocabulary),
-            )
-        finally:
-            # MLX keeps freed buffers for reuse; hand them back after each
-            # decode, as the Whisper backend does, so the cache cannot grow.
-            mx.clear_cache()
-        text = (result.text or "").strip()
+        context = _context(vocabulary)
+        text = " ".join(filter(None, (
+            self._request(chunk, source_lang, context) for chunk in _split(samples)
+        )))
         # A context prompt can be read back on near-silent audio.
         return suppress_prompt_echo(text, vocabulary)
 
@@ -83,16 +121,6 @@ class Qwen3ASRMLXModel:
                 raise ValueError("Qwen3-ASR expects mono 16 kHz audio.")
             transcripts.append(self.transcribe_pcm(samples, source_lang, target_lang))
         return transcripts
-
-    def unload_model(self):
-        """Release loaded MLX Qwen3-ASR weights and clear Metal buffer cache."""
-        if self.session is None:
-            return
-        self.session = None
-        import gc
-        import mlx.core as mx
-        gc.collect()
-        mx.clear_cache()
 
     @property
     def name(self):

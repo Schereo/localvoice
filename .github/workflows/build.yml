@@ -75,11 +75,21 @@ jobs:
       - name: Checks
         run: ./scripts/check.sh
 
-      - name: Cache Core ML worker build
+      # The engine helper's MLX kernels (mlx.metallib) need Xcode's Metal compiler, a
+      # separate download on current Xcode releases.
+      - name: Metal toolchain
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
+
+      # SwiftPM's build and checkouts, and the metallib, which is skipped when unchanged.
+      - name: Cache engine build
         uses: actions/cache@v4
         with:
-          path: build/parakeet-worker
-          key: parakeet-${{ runner.os }}-${{ hashFiles('providers/parakeet/Package.swift', 'providers/parakeet/Package.resolved', 'providers/parakeet/Sources/**') }}
+          path: build/engine
+          key: engine-${{ runner.os }}-${{ hashFiles('providers/engine/Package.swift', 'providers/engine/Package.resolved', 'providers/engine/Sources/**') }}
 
       - name: Version
         id: version

@@ -17,33 +17,45 @@ enum Worker {
         AppLogger.minimumLevel = .fault
 
         let handle: @Sendable (Data) async throws -> String
+        var reader = LineReader()
         do {
             let arguments = CommandLine.arguments
-            guard (3...4).contains(arguments.count), arguments[2].hasPrefix("/") else {
+            // Nemotron Unified takes its language, which it loads with the encoder.
+            guard arguments.count == 3 || (arguments.count == 4 && arguments[1] == "nemotron-unified"),
+                  arguments[2].hasPrefix("/") else {
                 throw WorkerError.message(
-                    "Usage: localvoice-parakeet <ultra|redux|nemotron-unified> <absolute model directory> [de|en|auto]"
-                )
+                    "Usage: localvoice-engine <ultra|redux|nemotron-unified|qwen> <absolute model directory>"
+                        + " [<Nemotron Unified language: de|en|auto>]")
             }
             let variant = arguments[1]
             let directory = URL(fileURLWithPath: arguments[2], isDirectory: true)
-            if variant == "nemotron-unified" {
+            switch variant {
+            case "nemotron-unified":
                 let language = try DictationLanguage(argument: arguments.count == 4 ? arguments[3] : "auto")
                 let session = try await NemotronUnifiedSession.load(from: directory, language: language)
                 handle = { try await session.handle($0) }
-            } else {
-                guard arguments.count == 3 else {
-                    throw WorkerError.message("Parakeet does not accept a language")
+            case "qwen":
+                let session = try await QwenSession.load(from: directory)
+                handle = { data in
+                    let request = try QwenRequest.decode(data)
+                    return try await session.transcribe(request)
                 }
+                reader = LineReader(limit: QwenRequest.maximumLineBytes)
+            default:
                 handle = try loadParakeet(variant: variant, directory: directory)
             }
         } catch {
-            let backend = CommandLine.arguments.dropFirst().first == "nemotron-unified" ? "Nemotron" : "Parakeet"
+            let backend = switch CommandLine.arguments.dropFirst().first {
+            case "nemotron-unified": "Nemotron"
+            case "qwen": "Qwen3-ASR"
+            default: "Parakeet"
+            }
             try? send(.failure("\(backend) startup failed: \(error.localizedDescription)"), to: output)
             exit(EXIT_FAILURE)
         }
 
         do {
-            try await serve(output: output, handle: handle)
+            try await serve(output: output, reader: reader, handle: handle)
         } catch {
             // Broken I/O ends the session. Do not try to write a second response.
             exit(EXIT_FAILURE)
@@ -56,13 +68,9 @@ enum Worker {
         let version: AsrModelVersion
         switch variant {
         case "ultra": version = .ultra
-        case "redux":
-            guard #available(macOS 15, *) else {
-                throw WorkerError.message("Parakeet Redux requires macOS 15 or later")
-            }
-            version = .redux
+        case "redux": version = .redux
         default:
-            throw WorkerError.message("Unknown ASR variant; expected ultra, redux, or nemotron-unified")
+            throw WorkerError.message("Unknown ASR variant; expected ultra, redux, nemotron-unified, or qwen")
         }
         // Keep the smaller components on CPU and avoid Neural Engine compilation.
         let configuration = MLModelConfiguration()
@@ -82,7 +90,7 @@ enum Worker {
 
     private static func isolateOutput() throws -> FileHandle {
         // Save the parent's stdout for JSON only. Redirect both standard streams before any
-        // Core ML work; prints and native logs must not corrupt JSON or block on a log pipe.
+        // Core ML or MLX work; prints and native logs must not corrupt JSON or block on a log pipe.
         let protocolFD = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3)
         guard protocolFD >= 0 else { throw WorkerError.system("dup stdout", errno) }
         let output = FileHandle(fileDescriptor: protocolFD, closeOnDealloc: true)

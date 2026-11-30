@@ -879,7 +879,7 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
 
     private let python: URL
     private let store: URL
-    private let parakeetWorker: URL?
+    private let engine: URL?
     private let activate: (String, @escaping (Bool) -> Void) -> Void
     private var selectedModel: String?
     private var loadingModel: String?
@@ -893,12 +893,12 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
     var onChange: (() -> Void)?
 
     // `store` is the installed localvoice_models.py script.
-    init(python: URL, store: URL, selectedModel: String?, parakeetWorker: URL? = nil,
+    init(python: URL, store: URL, selectedModel: String?, engine: URL? = nil,
          activate: @escaping (String, @escaping (Bool) -> Void) -> Void) {
         self.python = python
         self.store = store
         self.selectedModel = selectedModel
-        self.parakeetWorker = parakeetWorker
+        self.engine = engine
         self.activate = activate
     }
 
@@ -1028,7 +1028,7 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
     private func run(_ verb: String, modelID: String? = nil) {
         let command = ModelStoreCommand()
         self.command = command
-        command.run(python: python, store: store, parakeetWorker: parakeetWorker,
+        command.run(python: python, store: store, engine: engine,
                     verb: verb, modelID: modelID) { [weak self] event in
             DispatchQueue.main.async { self?.receive(event) }
         }
@@ -1140,7 +1140,7 @@ private final class ModelStoreCommand: @unchecked Sendable {
         }
     }
 
-    func run(python: URL, store: URL, parakeetWorker: URL?, verb: String, modelID: String?,
+    func run(python: URL, store: URL, engine: URL?, verb: String, modelID: String?,
              report: @escaping @Sendable (Event) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             let child = Process()
@@ -1148,7 +1148,7 @@ private final class ModelStoreCommand: @unchecked Sendable {
             child.executableURL = python
             child.arguments = ["-I", "-B", "-u", store.path, verb] + (modelID.map { [$0] } ?? [])
             var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
-            environment["LOCALVOICE_PARAKEET_WORKER"] = parakeetWorker?.path
+            environment["LOCALVOICE_ENGINE"] = engine?.path
             child.environment = environment
             child.standardInput = FileHandle.nullDevice
             child.standardOutput = output

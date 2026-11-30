@@ -30,11 +30,12 @@ staging = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(staging)
 
 
-# Runtime dependencies of mlx-whisper==0.4.3 and mlx-qwen3-asr==0.4.4 excluding
+# Runtime dependencies of mlx-whisper==0.4.3 excluding
 # torch (offline weight converter), scipy/numba/llvmlite (word_timestamps), and
 # huggingface-hub/hf-xet (LocalVoice downloads models via stdlib localvoice_models.py).
 # Audio capture uses native ctrlspeak-mic, beeps use NSSound, and the service runs
 # headless — so sounddevice, soundfile, textual, pygments, and rich are omitted too.
+# Qwen3-ASR runs in the native engine helper and needs no Python package.
 MLX_RUNTIME_DEPS = [
     "mlx>=0.18.0", "numpy", "regex", "tqdm", "more-itertools", "tiktoken", "certifi",
 ]
@@ -46,7 +47,6 @@ DEPENDENCIES = [
 ]
 NO_DEPS_PACKAGES = [
     f"mlx-whisper=={staging.PINNED_PACKAGES['mlx-whisper']}",
-    f"mlx-qwen3-asr=={staging.PINNED_PACKAGES['mlx-qwen3-asr']}",
 ]
 # Relocatable CPython for --portable (astral-sh/python-build-standalone).
 STANDALONE_PYTHON = (
@@ -177,19 +177,41 @@ def update_keys(feed_url):
     }
 
 
-def worker_path(option):
+def engine_path(option):
+    """localvoice-engine in the layout scripts/build-engine.sh stages (its dist/ folder)."""
     if option:
         return option.resolve(strict=True)
-    output = subprocess.check_output([str(ROOT / "scripts/build-parakeet.sh")], text=True)
-    line = next(line for line in output.splitlines() if line.startswith("Worker: "))
-    return Path(line[len("Worker: "):])
+    output = subprocess.check_output([str(ROOT / "scripts/build-engine.sh")], text=True)
+    line = next(line for line in output.splitlines() if line.startswith("Engine: "))
+    return Path(line[len("Engine: "):])
+
+
+def embed_engine(engine, helpers, legal):
+    """The helper, the MLX kernels it loads from beside it, and the licenses of what it links."""
+    dist = engine.parent
+    metallib = dist / "mlx.metallib"
+    notices = dist / "licenses"
+    license_file = dist / "FluidAudio-LICENSE"
+    staging.require(metallib.is_file() and notices.is_dir() and license_file.is_file(),
+                    f"Expected mlx.metallib, licenses/ and FluidAudio-LICENSE beside {engine}.")
+    shutil.copy2(engine, helpers / "localvoice-engine")
+    shutil.copy2(metallib, helpers / "mlx.metallib")
+    span = dist / staging.SPAN_RUNTIME
+    if span.is_file():
+        shutil.copy2(span, helpers / staging.SPAN_RUNTIME)
+    shutil.copy2(license_file, legal / "FluidAudio-LICENSE")
+    if (dist / "ThirdPartyLicenses").is_dir():
+        shutil.copytree(dist / "ThirdPartyLicenses", legal / "FluidAudio-ThirdPartyLicenses")
+    for item in sorted(notices.iterdir()):
+        shutil.copy2(item, legal / item.name)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", default=shutil.which("python3.11"),
                         help="existing ARM64 Python 3.11 (not installed by this script)")
-    parser.add_argument("--worker", type=Path, help="reuse a previously built NVIDIA worker")
+    parser.add_argument("--engine", type=Path,
+                        help="reuse localvoice-engine from build-engine.sh's dist/ folder")
     parser.add_argument("--output", default="LocalVoice.app", help="app bundle name inside build/dev")
     parser.add_argument("--bundle-identifier", default="com.localvoice.dev")
     parser.add_argument("--display-name", default="LocalVoice Test")
@@ -242,8 +264,8 @@ def main():
         "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/src/silero_vad/data/silero_vad.jit",
         destination / "silero_vad.jit", staging.VAD_SHA256, 2_272_526,
     )
-    worker = worker_path(args.worker)
-    staging.require(os.access(worker, os.X_OK), "Core ML worker is missing or not executable.")
+    engine = engine_path(args.engine)
+    staging.require(os.access(engine, os.X_OK), "The engine helper is missing or not executable.")
     sparkle = sparkle_path()
 
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=destination) as temporary:
@@ -259,7 +281,7 @@ def main():
         staging.copy_source(archive, scratch, resources / "ctrlspeak", resources / "Legal",
                             require_license=False)
         shutil.copy2(vad, resources / "silero_vad.jit")
-        shutil.copy2(worker, helpers / "localvoice-parakeet")
+        embed_engine(engine, helpers, resources / "Legal")
         if args.portable:
             embedded = resources / "runtime"
             embedded.mkdir()
@@ -302,7 +324,7 @@ def main():
             launch_config = staging.LAUNCH_CONFIG.replace(
                 "model_python=runtime/bin/python3.11", f"model_python={python}")
         wrapper.chmod(0o755)
-        (resources / "launch.conf").write_text(launch_config + staging.VAD_CONFIG + staging.PARAKEET_CONFIG)
+        (resources / "launch.conf").write_text(launch_config + staging.VAD_CONFIG + staging.ENGINE_CONFIG)
         (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": args.bundle_identifier,
             "CFBundleExecutable": "LocalVoice",

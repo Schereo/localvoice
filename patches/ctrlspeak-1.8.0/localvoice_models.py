@@ -75,6 +75,8 @@ class Model:
     repo: str
     revision: str
     assets: tuple[Asset, ...]
+    # Set for the models localvoice-engine runs (not MLX in Python): the macOS
+    # they need. Such a model is only available with a configured engine.
     minimum_macos: int | None = None
     allow_matching_hf_revisions: bool = True
 
@@ -210,9 +212,11 @@ MODELS = {
             ),
             minimum_macos=14,
         ),
-        # mlx-qwen3-asr 0.4.4 loads every *.safetensors in the directory and
-        # reads config.json plus the Qwen2 BPE files; it ignores the rest of
-        # the repo (index, chat template, preprocessor and generation config).
+        # localvoice-engine (speech-swift 0.0.30) loads every *.safetensors in
+        # the directory and the Qwen2 BPE files; a single weights file needs no
+        # index. It ignores the rest of the repo (chat template, preprocessor
+        # and generation config). The weights are byte-identical to
+        # aufklarer/Qwen3-ASR-1.7B-MLX-8bit, which speech-swift is built for.
         Model(
             "qwen3-asr-1.7b", "Qwen3-ASR 1.7B (8-bit)",
             "mlx-community/Qwen3-ASR-1.7B-8bit",
@@ -229,6 +233,7 @@ MODELS = {
                 Asset("tokenizer_config.json", 12487,
                       "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"),
             ),
+            minimum_macos=15,
         ),
     )
 }
@@ -252,30 +257,27 @@ def _model(model_id):
         raise ModelStoreError(f"Unknown model ID: {model_id}") from None
 
 
-def coreml_worker_path(model_id) -> Path:
-    """Return the shared worker executable for a supported Core ML model."""
+def engine_path(model_id) -> Path:
+    """Return the bundled engine helper (localvoice-engine) that runs this model."""
     model = _model(model_id)
     if model.minimum_macos is None:
-        raise ModelStoreError(f"Not a Core ML model: {model.id}")
+        raise ModelStoreError(f"Not an engine model: {model.id}")
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise ModelStoreError(f"{model.name} requires an Apple Silicon Mac.")
     major = platform.mac_ver()[0].partition(".")[0]
     if not major.isdigit() or int(major) < model.minimum_macos:
         raise ModelStoreError(f"{model.name} requires macOS {model.minimum_macos} or later.")
-    configured = os.environ.get("LOCALVOICE_PARAKEET_WORKER")
+    configured = os.environ.get("LOCALVOICE_ENGINE")
     if not configured:
-        raise ModelStoreError("The LocalVoice Core ML worker is not configured.")
+        raise ModelStoreError("The LocalVoice engine helper is not configured.")
     try:
-        worker = Path(configured).expanduser().absolute()
-        if worker.is_file() and os.access(worker, os.X_OK):
-            return worker
+        engine = Path(configured).expanduser().absolute()
+        if engine.is_file() and os.access(engine, os.X_OK):
+            return engine
     except (OSError, RuntimeError, ValueError):
         pass
-    raise ModelStoreError("The configured LocalVoice Core ML worker is not executable.")
+    raise ModelStoreError("The configured LocalVoice engine helper is not executable.")
 
-
-# The runtime already imports this name; both model families use the worker.
-parakeet_worker_path = coreml_worker_path
 
 
 def _store_dir():
@@ -345,7 +347,7 @@ def _verified(directory, model, blobs=None):
         elif model.minimum_macos is None:
             shadowing = {"model.safetensors", "weights.safetensors", "weights.npz"}
         if model.id.startswith("qwen3-asr-"):
-            # mlx-qwen3-asr merges every *.safetensors file in the directory.
+            # The engine merges every *.safetensors file in the directory.
             shadowing |= {path.name for path in directory.glob("*.safetensors")}
         for name in shadowing - tree.keys():
             unverified = directory / name
@@ -436,7 +438,7 @@ def _status_entry(model):
     reason = ""
     if model.minimum_macos is not None:
         try:
-            coreml_worker_path(model.id)
+            engine_path(model.id)
         except ModelStoreError as exc:
             reason = str(exc)
     return {
@@ -606,7 +608,7 @@ def _sweep_stale_stages(root, model):
 
 def _download(model, emit):
     if model.minimum_macos is not None:
-        coreml_worker_path(model.id)
+        engine_path(model.id)
     path, location = _locate(model)
     if path is not None:
         return path, location

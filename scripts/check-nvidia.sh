@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 usage() {
   printf '%s\n' \
-    'Usage: scripts/check-nvidia.sh --download /path/to/localvoice-parakeet' \
-    '       scripts/check-nvidia.sh --reuse-store /path/to/Models /path/to/localvoice-parakeet' \
+    'Usage: scripts/check-nvidia.sh --download /path/to/localvoice-engine' \
+    '       scripts/check-nvidia.sh --reuse-store /path/to/Models /path/to/localvoice-engine' \
     'Explicit --download fetches about 1.48 GB into a disposable directory.' \
     'Both modes transcribe synthetic German and English with networking blocked.'
 }
@@ -25,11 +25,11 @@ trap 'rm -r "$WORK"' EXIT
 WORKER_DIR="$(cd "$(dirname "$WORKER")" && pwd)"
 HELPERS="$WORK/Moved LocalVoice.app/Contents/Helpers"
 mkdir -p "$HELPERS"
-cp "$WORKER" "$HELPERS/localvoice-parakeet"
+cp "$WORKER" "$HELPERS/localvoice-engine"
 if [[ -d "$WORKER_DIR/FluidAudio_FluidAudio.bundle" ]]; then
   cp -R "$WORKER_DIR/FluidAudio_FluidAudio.bundle" "$HELPERS/"
 fi
-export LOCALVOICE_PARAKEET_WORKER="$HELPERS/localvoice-parakeet"
+export LOCALVOICE_ENGINE="$HELPERS/localvoice-engine"
 export HF_HUB_CACHE="$WORK/empty-hub"
 export LOCALVOICE_MODELS_DIR="$WORK/Models"
 if [[ "$1" == "--reuse-store" ]]; then
@@ -58,6 +58,6 @@ done
 for model in "${MODELS[@]}"; do
   sandbox-exec -p '(version 1) (allow default) (deny network*)' \
     "$(command -v python3)" -I -B "$ROOT/scripts/smoke-parakeet.py" "$model" \
-    --worker "$LOCALVOICE_PARAKEET_WORKER" \
+    --worker "$LOCALVOICE_ENGINE" \
     --wav "$WORK/de.wav" --expect 'Guten Morgen' --wav "$WORK/en.wav" --expect 'Good morning'
 done

@@ -38,7 +38,7 @@ private struct ModelLibrarySmoke {
         var activationOnMain = true
         var completeActivation: ((Bool) -> Void)?
         let backend = StoreModelLibraryBackend(python: python, store: script, selectedModel: fp16,
-                                               parakeetWorker: file("localvoice-parakeet")) { id, complete in
+                                               engine: file("localvoice-engine")) { id, complete in
             activationOnMain = activationOnMain && Thread.isMainThread
             activationRequests.append(id)
             completeActivation = complete
@@ -182,7 +182,7 @@ private struct ModelLibrarySmoke {
         sys.exit(143)
 
     if command == "status":
-        assert os.environ["LOCALVOICE_PARAKEET_WORKER"].endswith("/localvoice-parakeet")
+        assert os.environ["LOCALVOICE_ENGINE"].endswith("/localvoice-engine")
         if (root / "bad-status").exists():
             print("not JSON")
         else:

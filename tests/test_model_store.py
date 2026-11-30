@@ -105,7 +105,8 @@ class ModelStoreTests(unittest.TestCase):
              ("qwen3-asr-1.7b", 2_467_775_902, "not-installed")],
         )
         for row in rows:
-            self.assertEqual(row["available"], row["id"].startswith(("whisper-", "qwen3-asr-")))
+            # Without LOCALVOICE_ENGINE only the Whisper models (MLX in Python) can run.
+            self.assertEqual(row["available"], row["id"].startswith("whisper-"))
             self.assertIsInstance(row["available"], bool)
             self.assertIsInstance(row["availability_reason"], str)
             self.assertEqual(bool(row["availability_reason"]), not row["available"])
@@ -136,7 +137,7 @@ class ModelStoreTests(unittest.TestCase):
         self.worker = self.root / "Parakeet Worker"
         self.worker.write_text("#!/bin/sh\n")
         self.worker.chmod(0o700)
-        os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(self.worker)
+        os.environ["LOCALVOICE_ENGINE"] = str(self.worker)
 
     def test_parakeet_manifest_revisions_components_and_weights(self):
         expected = {
@@ -168,7 +169,7 @@ class ModelStoreTests(unittest.TestCase):
         self.use_worker_model()
         self.assertTrue(self.status_row()["available"])
         self.assertEqual(self.status_row()["availability_reason"], "")
-        self.assertEqual(store.parakeet_worker_path(self.model.id), self.worker)
+        self.assertEqual(store.engine_path(self.model.id), self.worker)
         with patch.object(store, "_open_https", side_effect=AssertionError("network")):
             for reason, machine, version, worker in (
                 ("Apple Silicon", "x86_64", "15.0", self.worker),
@@ -179,7 +180,7 @@ class ModelStoreTests(unittest.TestCase):
                 with self.subTest(reason=reason):
                     self.machine.return_value = machine
                     self.mac_ver.return_value = (version, (), machine)
-                    os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(worker)
+                    os.environ["LOCALVOICE_ENGINE"] = str(worker)
                     row = self.status_row()
                     self.assertFalse(row["available"])
                     self.assertIn(reason, row["availability_reason"])
@@ -193,9 +194,9 @@ class ModelStoreTests(unittest.TestCase):
             self.assertEqual(self.status_row()["status"], "installed")
             self.assertFalse(self.status_row()["available"])
             self.mac_ver.return_value = ("14.7", (), "arm64")
-            os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(self.worker)
-            self.assertEqual(store.parakeet_worker_path("parakeet-ultra"), self.worker)
-            self.assertEqual(store.parakeet_worker_path("nemotron-unified-0.6b"), self.worker)
+            os.environ["LOCALVOICE_ENGINE"] = str(self.worker)
+            self.assertEqual(store.engine_path("parakeet-ultra"), self.worker)
+            self.assertEqual(store.engine_path("nemotron-unified-0.6b"), self.worker)
 
     def test_nemotron_unified_manifest_is_the_offline_int8_set(self):
         model = store.MODELS["nemotron-unified-0.6b"]
@@ -239,8 +240,8 @@ class ModelStoreTests(unittest.TestCase):
             self.assertFalse(self.app.exists())
         self.mac_ver.return_value = ("14.0", (), "arm64")
         self.assertTrue(self.status_row()["available"])
-        self.assertEqual(store.coreml_worker_path(self.model.id), self.worker)
-        self.assertEqual(store.parakeet_worker_path(self.model.id), self.worker)
+        self.assertEqual(store.engine_path(self.model.id), self.worker)
+        self.assertEqual(store.engine_path(self.model.id), self.worker)
         *progress, success = self.install()
         self.assertEqual(progress[-1]["downloaded_bytes"], self.model.size)
         root = self.app / self.model.id
@@ -261,7 +262,7 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_nemotron_hf_cache_accepts_a_verified_snapshot_without_worker(self):
         self.use_worker_model("nemotron-unified-0.6b")
-        del os.environ["LOCALVOICE_PARAKEET_WORKER"]
+        del os.environ["LOCALVOICE_ENGINE"]
         with patch.object(store, "_open_https", side_effect=AssertionError("network")):
             self.assertEqual(self.status_row()["status"], "not-installed")
             with self.assertRaisesRegex(store.ModelStoreError, "not installed"):
@@ -274,11 +275,12 @@ class ModelStoreTests(unittest.TestCase):
                 store.resolve_model(self.model.id)
         self.assertFalse(self.app.exists())
 
-    def test_qwen_manifest_pins_the_8bit_mlx_files_the_loader_reads(self):
+    def test_qwen_manifest_pins_the_8bit_mlx_files_the_engine_reads(self):
         model = store.MODELS["qwen3-asr-1.7b"]
         self.assertEqual(model.repo, "mlx-community/Qwen3-ASR-1.7B-8bit")
         self.assertEqual(model.revision, "a8379a2e2f9e313c9292cdf1af4055ab56d50d55")
-        self.assertIsNone(model.minimum_macos)
+        # Qwen runs in the engine helper, which needs macOS 15.
+        self.assertEqual(model.minimum_macos, 15)
         self.assertEqual(
             {asset.name: asset.size for asset in model.assets},
             {"config.json": 7188, "model.safetensors": 2463307541, "vocab.json": 2776833,
@@ -295,13 +297,22 @@ class ModelStoreTests(unittest.TestCase):
         original = store.MODELS["qwen3-asr-1.7b"]
         self.model = store.Model(original.id, original.name, original.repo, original.revision,
                                  tuple(store.Asset(name, len(data), hashlib.sha256(data).hexdigest())
-                                       for name, data in self.data.items()))
+                                       for name, data in self.data.items()),
+                                 minimum_macos=original.minimum_macos)
         self.stack.enter_context(patch.dict(store.MODELS, {self.model.id: self.model}))
+        self.assertFalse(self.status_row()["available"])
+        engine = self.root / "localvoice-engine"
+        engine.write_text("#!/bin/sh\n")
+        engine.chmod(0o700)
+        self.stack.enter_context(patch.dict(os.environ, {"LOCALVOICE_ENGINE": str(engine)}))
+        self.stack.enter_context(patch.object(store.platform, "machine", return_value="arm64"))
+        self.stack.enter_context(patch.object(store.platform, "mac_ver", return_value=("15.0", "", "")))
+        self.stack.enter_context(patch.object(store.sys, "platform", "darwin"))
         self.assertTrue(self.status_row()["available"])
         self.install()
         destination = self.app / self.model.id
         self.assertEqual(store.resolve_model(self.model.id), destination)
-        # mlx-qwen3-asr loads every *.safetensors file, so an extra one shadows the weights.
+        # The engine loads every *.safetensors file, so an extra one shadows the weights.
         extra = destination / "model-00002-of-00002.safetensors"
         extra.write_bytes(b"unverified")
         self.assertEqual(self.status_row()["status"], "not-installed")
@@ -326,7 +337,7 @@ class ModelStoreTests(unittest.TestCase):
             self.assertEqual(self.cli("download", self.model.id)[0], 0)
         self.assertEqual(store.resolve_model(self.model.id), destination)
         self.assert_no_staging()
-        del os.environ["LOCALVOICE_PARAKEET_WORKER"]
+        del os.environ["LOCALVOICE_ENGINE"]
         self.assertTrue(self.cli("remove", self.model.id)[1][0]["removed"])
         self.assertFalse(destination.exists())
 

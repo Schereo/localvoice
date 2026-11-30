@@ -55,7 +55,7 @@ func loadConfig() -> [String: String] {
         config[String(entry[..<separator])] = String(entry[entry.index(after: separator)...])
     }
     if let resources = Bundle.main.resourceURL {
-        for key in ["command", "overlay", "model_python", "model_store", "vad", "parakeet_worker"] {
+        for key in ["command", "overlay", "model_python", "model_store", "vad", "engine"] {
             if let path = config[key], !path.hasPrefix("/") {
                 config[key] = resources.appendingPathComponent(path).standardizedFileURL.path
             }
@@ -1568,7 +1568,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     }
 
     private func backToApp() {
-        if #available(macOS 14.0, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+        NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
         closeGuide()
@@ -4007,7 +4007,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             python: URL(fileURLWithPath: python),
             store: URL(fileURLWithPath: store),
             selectedModel: nil,
-            parakeetWorker: config["parakeet_worker"].map { URL(fileURLWithPath: $0) }
+            engine: config["engine"].map { URL(fileURLWithPath: $0) }
         ) { [weak self] model, complete in
             guard let self else { complete(false); return }
             self.switchTo(model, complete: complete)
@@ -4321,7 +4321,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
 #endif
         environment["LOCALVOICE_VAD_PATH"] = config["vad"]
-        environment["LOCALVOICE_PARAKEET_WORKER"] = config["parakeet_worker"]
+        environment["LOCALVOICE_ENGINE"] = config["engine"]
         environment["LOCALVOICE_MODEL_ID"] = model
         environment["LOCALVOICE_PERMISSIONS_PREFLIGHT"] = "1"
         environment["LOCALVOICE_READY_FILE"] = ready.path

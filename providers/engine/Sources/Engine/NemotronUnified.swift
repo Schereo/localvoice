@@ -5,7 +5,7 @@ import Foundation
 /// Offline decoding with NVIDIA's Nemotron Labs Unified ASR 0.6B (25 European languages).
 ///
 /// The language prompt is part of the loaded encoder state in FluidAudio 0.18.4, so a
-/// worker serves one language; the service starts a new worker when the language changes.
+/// helper serves one language; the service starts a new helper when the language changes.
 actor NemotronUnifiedSession {
     private let manager: UnifiedAsrManager
 
