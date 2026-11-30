@@ -6,7 +6,11 @@ ctrlSPEAK is Copyright (c) Nav Patel and distributed under the MIT License. The 
 
 ## The engine helper
 
-The engine helper (`localvoice-engine`) runs Parakeet and Nemotron with [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache 2.0) and Qwen3-ASR with [speech-swift](https://github.com/soniqo/speech-swift) (Apache 2.0) on [MLX Swift](https://github.com/ml-explore/mlx-swift) (MIT), which includes MLX, MLX C, metal-cpp, fmt and nlohmann/json. speech-swift also links swift-transformers, swift-huggingface, swift-jinja, swift-collections, swift-crypto, swift-numerics, EventSource and yyjson. The app stages each package's license in `Contents/Resources/Legal`; see those files for the terms. speech-swift's prebuilt `CSpeechCore` library is not linked.
+The engine helper (`localvoice-engine`) runs Whisper with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and the [ggml](https://github.com/ggml-org/ggml) library it includes (MIT, Copyright The ggml authors; ggml's RoPE code contains YaRN code, MIT, Copyright Jeffrey Quesnelle and Bowen Peng), built from source with one small LocalVoice patch, Parakeet and Nemotron with [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache 2.0) and Qwen3-ASR with [speech-swift](https://github.com/soniqo/speech-swift) (Apache 2.0) on [MLX Swift](https://github.com/ml-explore/mlx-swift) (MIT), which includes MLX, MLX C, metal-cpp, fmt and nlohmann/json. speech-swift also links swift-transformers, swift-huggingface, swift-jinja, swift-collections, swift-crypto, swift-numerics, EventSource and yyjson. The app stages each package's license in `Contents/Resources/Legal`; see those files for the terms. speech-swift's prebuilt `CSpeechCore` library is not linked.
+
+## Whisper
+
+[Whisper Large V3 Turbo](https://huggingface.co/openai/whisper-large-v3-turbo) is by OpenAI under the [MIT License](https://github.com/openai/whisper/blob/main/LICENSE). LocalVoice fetches the [ggml conversions](https://huggingface.co/ggerganov/whisper.cpp) by the whisper.cpp project (MIT): its 8-bit and 5-bit quantizations. Models are installed separately on request, not included in the app download.
 
 ## Parakeet
 

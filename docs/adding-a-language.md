@@ -5,19 +5,25 @@ the choice to German and English on purpose, mainly to keep `AUTO` detection
 reliable (ranking all 100 languages readily mistakes German for Dutch; a small
 set of acoustically distinct languages does not have that problem).
 
-Adding one, say Spanish (`es`), touches three places. Languages are named by
+Adding one, say Spanish (`es`), touches four places. Languages are named by
 their ISO 639-1 code, the same codes Whisper uses.
 
-## 1. The model gate — `patches/ctrlspeak-1.8.0/models/whisper_mlx.py`
+## 1. The engine helper — `providers/engine/Sources/Engine/`
+
+Whisper runs in `localvoice-engine`. Its request accepts only the languages in
+`WhisperRequest.Language` (`Protocol.swift`), and `AUTO` picks the most likely
+one among a fixed pool: `WhisperRules.restrictedLanguage` and
+`WhisperSession.detectLanguage` (`Whisper.swift`) compare whisper.cpp's German
+and English language probabilities only. Add the case and the language code
+(`whisper_lang_id("es")`) to that comparison, then extend the protocol tests.
+
+## 2. The Python client — `patches/ctrlspeak-1.8.0/models/whisper_cpp.py`
 
 ```python
-SUPPORTED_LANGUAGES = {"de", "en", "es"}
+LANGUAGES = ("de", "en", "es")
 ```
 
-This single set gates transcription *and* defines the candidate pool for
-`AUTO`: `detect_language()` compares exactly these languages' probabilities.
-
-## 2. The runtime validation — `patches/ctrlspeak-1.8.0/utils/localvoice_config.py`
+## 3. The runtime validation — `patches/ctrlspeak-1.8.0/utils/localvoice_config.py`
 
 Extend the one set the service validates every language setting against:
 
@@ -25,7 +31,7 @@ Extend the one set the service validates every language setting against:
 VALID_LANGUAGES = {"de", "en", "es", "auto"}
 ```
 
-## 3. The Models popup — `src/localvoice-model-library.swift`
+## 4. The Models popup — `src/localvoice-model-library.swift`
 
 The app's language menu lists its own enum; add the case and its title:
 

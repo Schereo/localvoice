@@ -28,13 +28,13 @@ The preview shows the Settings window on its own. It keeps its settings in a scr
 
 ## Offline Model Smoke Test
 
-Run with the private app's Python or another Python environment that already has its MLX runtime. The model must already be installed; the script never fetches it. It processes one second of synthetic silence by default, so it needs neither a microphone nor real audio.
+Run with the private app's Python (it needs NumPy) and the engine helper from `scripts/build-engine.sh`. The model must already be installed; the script never fetches it. It processes one second of synthetic silence by default, so it needs neither a microphone nor real audio.
 
 ```sh
-<runtime-python> -I -B scripts/smoke-model.py whisper-turbo-fp16
+<runtime-python> -I -B scripts/smoke-model.py whisper-turbo --engine build/engine/dist/localvoice-engine
 ```
 
-For a quality comparison, pass `--manifest clips.json` and run each model in a separate process. Each entry is `{"path":"sample.wav","language":"de","reference":"Referenztext"}` with `de` or `en` and a path relative to the manifest. The report gives model load time, decode time, peak process/MLX memory and normalized word error rate. It does not print the transcripts. This measures raw inference, not voice activity detection, transcript filtering or the hotkey-to-paste path.
+For a quality comparison, pass `--manifest clips.json` and run each model in a separate process. Each entry is `{"path":"sample.wav","language":"de","reference":"Referenztext"}` with `de`, `en` or `auto`, a 16 kHz mono WAV and a path relative to the manifest; `--vocabulary "Ada, MLX"` sends a prompt. The report gives model load time, decode time and normalized word error rate. It does not print the transcripts. This measures the Whisper client and helper, not voice activity detection or the hotkey-to-paste path.
 
 ## Release Gate
 
@@ -44,9 +44,9 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 - Check start/stop, cancellation, insertion and a successful and failed model switch. With networking disabled, restart and dictate using the installed model.
 - Check signing and notarization separately. Passing the staging verifier is not a release attestation.
 
-## Engine Helper (NVIDIA and Qwen3-ASR)
+## Engine Helper
 
-Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`; it also compiles MLX's `mlx.metallib` and needs Xcode's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). SwiftPM fetches the pinned build dependencies, not the speech models. The script stages the helper, `mlx.metallib` and the licenses in `build/engine/dist`; package them with `build-app.sh --engine ... --mlx-metallib ... --engine-license ... --engine-notices ...` and include the package resource bundle if produced. The app and every bundled native component target macOS 15. To check Qwen3-ASR through the helper, run `providers/engine/smoke-worker.rb` with the `qwen` variant and the installed `qwen3-asr-1.7b` directory (see [providers/engine](../providers/engine/README.md#offline-smoke-test)).
+Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`; it builds the pinned whisper.cpp release from source with CMake (`brew install cmake`) first, compiles MLX's `mlx.metallib` and needs Xcode's Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). SwiftPM and the script fetch the pinned build dependencies, not the speech models. The script stages the helper, `mlx.metallib` and the licenses in `build/engine/dist`; package them with `build-app.sh --engine ... --mlx-metallib ... --engine-license ... --engine-notices ...` and include the package resource bundle if produced. The app and every bundled native component target macOS 15. To check Whisper or Qwen3-ASR through the helper, run `providers/engine/smoke-worker.rb` with the `whisper` or `qwen` variant and an installed model directory (see [providers/engine](../providers/engine/README.md#offline-smoke-test)).
 
 Run `scripts/check-nvidia.sh --download /path/to/localvoice-engine` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the helper, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-engine` to skip the downloads.
 

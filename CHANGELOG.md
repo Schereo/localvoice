@@ -33,6 +33,23 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
 
 ### Changed
 
+- Whisper runs natively on [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+  v1.9.6 (ggml on Metal, built from source into the engine helper) instead of
+  mlx-whisper in Python. The models are new downloads: whisper.cpp's ggml
+  files of Whisper Large V3 Turbo, 874 MB in 8 bits (`whisper-turbo`, as
+  accurate as full precision on the benchmark set) and 574 MB in 5 bits
+  (`whisper-turbo-q5`), under new model IDs (were `whisper-turbo-fp16` and
+  `whisper-turbo-q4`). Download one again in the Model Library; the old MLX
+  folders are no longer used and can be deleted from
+  `~/Library/Application Support/LocalVoice/Models`, and a saved Whisper
+  selection or `language.whisper-turbo-*` setting has to be chosen again.
+  Speed and text are about as before: on an M5 Pro 10, 30 and 60 seconds of
+  speech take 0.28, 0.45 and 0.83 s (MLX: 0.23, 0.43 and 0.78 s), Auto costs
+  no extra time, and the word error rate on the benchmark set is 6.8 % (8-bit)
+  and 6.3 % (5-bit) against 6.7 %. Auto still chooses only between German and
+  English, and the retry and hallucination guards stay. Silence or faint
+  noise no longer turns into "Vielen Dank." or "Thank you.". The vocabulary
+  prompt holds the last 223 tokens, as before.
 - Qwen3-ASR runs natively: the helper that ran Parakeet and Nemotron is now
   one engine helper, `localvoice-engine` (was `localvoice-parakeet`), and runs
   Qwen3-ASR 1.7B (8-bit) on the GPU with
@@ -58,7 +75,9 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   streaming model, which was the least accurate for German. A saved choice of
   either opens the Models section once to pick another; their files stay in
   `~/Library/Application Support/LocalVoice/Models/` until removed by hand.
-
+- `mlx`, `mlx-whisper`, `tiktoken` and the packages only they needed
+  (`regex`, `more-itertools`, `tqdm`) are no longer in the bundled runtime;
+  no model runs in Python any more.
 - The legacy Homebrew installer (`install.sh --legacy-homebrew`,
   `uninstall.sh`) and the scripts that only served it (`doctor.sh`,
   `restart.sh`, `setup-permissions.sh`), along with the launcher's
