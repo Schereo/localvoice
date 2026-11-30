@@ -64,6 +64,12 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-model-library.swift tests/model_library_smoke.swift -o "$BUILD/model-library-smoke"
   "$BUILD/model-library-smoke" "$BUILD" "$PYTHON"
+  # The model store against a fake Hugging Face (a URLProtocol), never the network.
+  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    src/localvoice-model-catalog.swift src/localvoice-model-store.swift tests/model_store_tests.swift \
+    -o "$BUILD/model-store-tests"
+  "$BUILD/model-store-tests" "$BUILD"
   xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
