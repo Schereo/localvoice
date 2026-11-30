@@ -467,6 +467,38 @@ struct EngineClientTests {
                 try expect(context.utf8.count <= TranscriptFilters.maximumPromptBytes, "fits")
                 try expect(context.hasSuffix(many[context.filter { $0 == "," }.count]), "ends on a whole word")
             }),
+            ("a vocabulary that needs JSON escaping still fits the helper's header limit", {
+                // The helper's limits (providers/engine: Protocol.swift).
+                let maximumHeader = 16 * 1024 + 1024
+                // Quotes, backslashes and control characters double or sextuple on the
+                // wire; umlauts do not (the header is UTF-8, not ASCII escapes).
+                let escaped = (0..<4000).map { #"Sagte "Überprüfung\#($0)"\n"# + "\u{1}\t" }
+                let umlauts = (0..<4000).map { String(format: "Überprüfung%04d", $0) }
+                for (label, words) in [("escaped", escaped), ("umlauts", umlauts)] {
+                    for (kind, key, prompt) in [("Qwen", "context", TranscriptFilters.qwenContext(words)),
+                                                ("Whisper", "prompt", TranscriptFilters.whisperPrompt(words))] {
+                        let frame = try EngineConnection.headed(["language": "auto", key: prompt], Data())
+                        let header = Int(frame.prefix(4).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
+                        try expect(header <= maximumHeader, "\(kind), \(label): a \(header)-byte header exceeds the helper's limit")
+                        try expect(prompt.utf8.count <= TranscriptFilters.maximumPromptBytes, "\(kind), \(label): prompt too long")
+                        // Cut at a whole word, and not far below the limit.
+                        try expect(header > maximumHeader - 1024 - 200, "\(kind), \(label): only \(header) bytes used")
+                        let kept = prompt.components(separatedBy: ", ")
+                        try expect(kept.allSatisfy(Set(words).contains), "\(kind), \(label): a word was cut")
+                        try expect(kind == "Qwen" ? kept.first == words.first : kept.last == words.last,
+                                   "\(kind), \(label): the wrong end was cut")
+                    }
+                }
+                try expectEqual(TranscriptFilters.wireBytes("Überprüfung"), "Überprüfung".utf8.count, "umlauts are sent as UTF-8")
+                try expectEqual(TranscriptFilters.wireBytes(#"a"b\c"#), 7)
+                try expectEqual(TranscriptFilters.wireBytes("a/b\u{1}"), 9, "slashes stay, a control character takes six bytes")
+                // And such a vocabulary reaches the helper whole, in one request.
+                let fixture = EngineFixture()
+                let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: { escaped })
+                defer { backend.close() }
+                _ = try backend.transcribe(full(800, 0), language: "de")
+                try expectEqual(fixture.requests()[0]["context"] as? String, TranscriptFilters.qwenContext(escaped))
+            }),
             ("a crashed helper is restarted and unloading frees it", {
                 let fixture = EngineFixture()
                 for kind in [PromptedBackend.Kind.qwen, .whisper] {

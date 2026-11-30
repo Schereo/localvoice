@@ -401,33 +401,48 @@ enum TranscriptFilters {
 
     static let maximumPromptBytes = 16 * 1024
 
+    /// The bytes `text` takes inside the request's JSON header. The helper limits the
+    /// header as it arrives, and quotes, backslashes and control characters arrive
+    /// escaped (two to six bytes each), so a prompt is measured the way it is sent.
+    static func wireBytes(_ text: String) -> Int {
+        // ["…"]: the string with its quotes and the brackets around it.
+        guard let data = try? JSONSerialization.data(withJSONObject: [text], options: [.withoutEscapingSlashes]) else {
+            return .max
+        }
+        return data.count - 4
+    }
+
     /// Whisper's prompt: the vocabulary, newest words last. Whisper keeps the end of an
     /// oversized prompt, so the oldest words are the ones that fall off here too.
     static func whisperPrompt(_ vocabulary: [String]) -> String {
-        var prompt = ""
+        var words: [String] = []
+        var bytes = 0
         for word in vocabulary.reversed() {
-            let candidate = prompt.isEmpty ? word : "\(word), \(prompt)"
-            if candidate.utf8.count > maximumPromptBytes {
+            let cost = wireBytes(word) + (words.isEmpty ? 0 : 2)
+            if cost > maximumPromptBytes - bytes {
                 dictationLog.warning("Vocabulary exceeds the Whisper prompt limit; the oldest words are left out.")
                 break
             }
-            prompt = candidate
+            bytes += cost
+            words.append(word)
         }
-        return prompt
+        return words.reversed().joined(separator: ", ")
     }
 
     /// Qwen's context prompt: the vocabulary, cut at a whole word to fit the helper.
     static func qwenContext(_ vocabulary: [String]) -> String {
-        var context = ""
+        var words: [String] = []
+        var bytes = 0
         for word in vocabulary {
-            let candidate = context.isEmpty ? word : "\(context), \(word)"
-            if candidate.utf8.count > maximumPromptBytes {
+            let cost = wireBytes(word) + (words.isEmpty ? 0 : 2)
+            if cost > maximumPromptBytes - bytes {
                 dictationLog.warning("Vocabulary exceeds the Qwen3-ASR context limit; later words are left out.")
                 break
             }
-            context = candidate
+            bytes += cost
+            words.append(word)
         }
-        return context
+        return words.joined(separator: ", ")
     }
 }
 
