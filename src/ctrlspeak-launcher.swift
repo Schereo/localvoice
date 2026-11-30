@@ -3258,11 +3258,24 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         guard !players.isEmpty, askingPlayers.isEmpty else { updatePauseNote(); return }
         askingPlayers = players.map(\.name)
         updatePauseNote()
+        let wasKey = view.window?.isKeyWindow == true
         Task.detached {
-            for player in players { _ = mediaPlayerAccess(bundleID: player.bundleID, ask: true) }
+            var asked = false
+            for player in players {
+                if mediaPlayerAccess(bundleID: player.bundleID, ask: false) == .undetermined { asked = true }
+                _ = mediaPlayerAccess(bundleID: player.bundleID, ask: true)
+            }
+            let dialogShown = asked
             await MainActor.run { [weak self] in
-                self?.askingPlayers = []
-                self?.updatePauseNote()
+                guard let self else { return }
+                self.askingPlayers = []
+                self.updatePauseNote()
+                // macOS's dialog took the focus, and an accessory app does not get it back
+                // by itself: Settings would stay behind whatever was in front before.
+                if dialogShown, wasKey, let window = self.view.window, window.isVisible {
+                    NSApp.activate(ignoringOtherApps: true)
+                    window.makeKeyAndOrderFront(nil)
+                }
             }
         }
     }
