@@ -9,16 +9,18 @@ import OSLog
 // (Enter sent the half-written Slack message). The app detects the shortcuts itself
 // and hands dictation (DictationService) its commands directly:
 //
-//   * a modifier-tap gesture (Control three times) comes from a listen-only
-//     CGEventTap on a thread of its own, so a busy main thread never delays or
-//     disables it;
+//   * a modifier-tap gesture (Control three times) and a modifier chord come from
+//     a CGEventTap on a thread of its own, so a busy main thread never delays or
+//     disables it. It is an active tap that passes every event on unchanged:
+//     that needs Accessibility, which pasting needs anyway, where a listen-only
+//     tap would need Input Monitoring on top;
 //   * a key combination (⌥Space) is a Carbon hotkey: macOS delivers it to us
 //     instead of the frontmost app, and reports when another app holds it;
 //   * Insert and Discard (Enter and Esc by default) are Carbon hotkeys
 //     registered only while a recording runs, so they are swallowed then and
 //     untouched the rest of the time.
 //
-// If the tap cannot be created (no Input Monitoring), key combinations still work
+// If the tap cannot be created (no Accessibility), key combinations still work
 // through Carbon; tap gestures and modifier chords do not.
 
 private let shortcutLog = Logger(subsystem: "com.localvoice.app", category: "shortcuts")
@@ -415,8 +417,8 @@ enum ShortcutKey {
     static let escape: Int64 = 53
 }
 
-/// What the tap hands to the main thread. Only keys a shortcut uses leave the tap
-/// thread; ordinary typing is never forwarded.
+/// What the tap hands to the main thread. Only keys a shortcut uses leave the tap's
+/// queue; ordinary typing is never forwarded.
 enum TapEvent: Sendable {
     case gesture
     case chord(ChordEvent)
@@ -517,6 +519,20 @@ struct ModifierChordDetector {
     var isDown: Bool { down }
 }
 
+/// What the tap's callback copies out of an event. The tap is an active one, so every
+/// key stroke waits for the callback; it copies these fields and returns, and the
+/// gesture and chord logic runs on a queue behind it.
+struct TapInput: Sendable {
+    enum Kind: Sendable { case keyDown, keyUp, flagsChanged, mouseDown, tapDisabled }
+    var kind: Kind
+    var keyCode: Int64 = 0
+    var flags: UInt64 = 0
+    var autorepeat = false
+    /// When the callback saw the event (system uptime), so a busy queue does not
+    /// stretch the gaps between taps.
+    var time: TimeInterval = 0
+}
+
 final class KeyboardTap: @unchecked Sendable {
     /// What the tap looks for: the tap gesture (nil while dictation uses a key
     /// combination) and the key codes to forward.
@@ -526,15 +542,17 @@ final class KeyboardTap: @unchecked Sendable {
         var keys: Set<Int64>
     }
 
-    // Written on the main thread, read on the tap thread.
+    // Written on the main thread, read on the queue.
     private let lock = NSLock()
     private var pendingWatch: Watch?
-    // Tap thread only.
+    // Queue only.
     private var counter = ModifierTapCounter(hotkey: .standard)
     private var gestureEnabled = false
     private var chord: ModifierChordDetector?
     private var keys: Set<Int64> = []
+    // Set once in start(), before the tap thread exists.
     private var port: CFMachPort?
+    private let queue = DispatchQueue(label: "com.localvoice.keyboard-tap", qos: .userInteractive)
     private let deliver: @Sendable (TapEvent) -> Void
 
     init(watch: Watch, deliver: @escaping @Sendable (TapEvent) -> Void) {
@@ -548,9 +566,18 @@ final class KeyboardTap: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Creates the tap (needs Input Monitoring) and runs it on its own thread.
+    /// Creates the tap and runs it on its own thread; false without Accessibility.
+    ///
+    /// The tap is an active one (`.defaultTap`), which macOS allows with Accessibility,
+    /// the permission pasting needs anyway; a listen-only tap is what Input Monitoring
+    /// is for. It never changes or drops an event: the callback returns each one as it
+    /// came.
     func start() -> Bool {
         if port != nil { return true }
+        guard AXIsProcessTrusted() else {
+            shortcutLog.error("No keyboard event tap without Accessibility")
+            return false
+        }
         // Mouse buttons only void a modifier chord (⌃⌘-click is not dictation).
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
             .reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
@@ -558,17 +585,17 @@ final class KeyboardTap: @unchecked Sendable {
         // once it is installed.
         let context = Unmanaged.passRetained(self)
         guard let port = CGEvent.tapCreate(
-            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
             callback: { _, type, event, info in
                 if let info {
-                    Unmanaged<KeyboardTap>.fromOpaque(info).takeUnretainedValue().handle(type, event)
+                    Unmanaged<KeyboardTap>.fromOpaque(info).takeUnretainedValue().received(type, event)
                 }
                 return Unmanaged.passUnretained(event)
             },
             userInfo: context.toOpaque()
         ) else {
-            shortcutLog.error("Could not create the keyboard event tap (Input Monitoring missing?)")
+            shortcutLog.error("Could not create the keyboard event tap")
             context.release()
             return false
         }
@@ -582,6 +609,17 @@ final class KeyboardTap: @unchecked Sendable {
         let thread = Thread {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), box.source, .commonModes)
             CGEvent.tapEnable(tap: box.port, enable: true)
+            // An active tap must not stay in the event path of a process macOS no longer
+            // trusts: switch it off when Accessibility is withdrawn, and back on when it
+            // returns (or when a re-enable was missed).
+            let watchdog = Timer(timeInterval: 1, repeats: true) { _ in
+                let trusted = AXIsProcessTrusted()
+                if trusted != CGEvent.tapIsEnabled(tap: box.port) {
+                    CGEvent.tapEnable(tap: box.port, enable: trusted)
+                    shortcutLog.notice("Keyboard event tap \(trusted ? "enabled" : "disabled: Accessibility is off", privacy: .public)")
+                }
+            }
+            RunLoop.current.add(watchdog, forMode: .common)
             CFRunLoopRun()
         }
         thread.name = "LocalVoice keyboard tap"
@@ -590,19 +628,40 @@ final class KeyboardTap: @unchecked Sendable {
         return true
     }
 
-    private func handle(_ type: CGEventType, _ event: CGEvent) {
+    /// The tap's callback, on the tap thread: copy what the queue needs, nothing more.
+    private func received(_ type: CGEventType, _ event: CGEvent) {
+        var input: TapInput
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            // macOS switches a tap off after a slow callback or secure input; turn it back on.
-            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            // macOS switches a tap off after a slow callback or secure input; turn it
+            // back on, unless Accessibility is gone (the watchdog follows that).
+            if let port, AXIsProcessTrusted() { CGEvent.tapEnable(tap: port, enable: true) }
+            input = TapInput(kind: .tapDisabled)
+        case .keyDown: input = TapInput(kind: .keyDown)
+        case .keyUp: input = TapInput(kind: .keyUp)
+        case .flagsChanged: input = TapInput(kind: .flagsChanged)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: input = TapInput(kind: .mouseDown)
+        default: return
+        }
+        if input.kind == .keyDown || input.kind == .keyUp || input.kind == .flagsChanged {
+            input.keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            input.flags = event.flags.rawValue
+            input.autorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        }
+        input.time = ProcessInfo.processInfo.systemUptime
+        let copied = input
+        queue.async { self.process(copied) }
+    }
+
+    /// One event, in the order the tap saw them (the queue is serial).
+    func process(_ input: TapInput) {
+        if input.kind == .tapDisabled {
             counter.reset()
             // Events were lost meanwhile, the chord's release among them perhaps:
             // a hold must not be left running.
             if chord?.isDown == true { deliver(.chord(.released(clean: false))) }
             chord?.reset()
             return
-        default:
-            break
         }
         lock.lock()
         if let watch = pendingWatch {
@@ -615,36 +674,36 @@ final class KeyboardTap: @unchecked Sendable {
         }
         lock.unlock()
 
-        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+        let keyCode = input.keyCode
+        let flags = CGEventFlags(rawValue: input.flags)
+        switch input.kind {
+        case .tapDisabled:
+            break
+        case .mouseDown:
             chord?.otherInput()
-            return
-        }
-
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        let now = ProcessInfo.processInfo.systemUptime
-        if type == .flagsChanged {
+        case .flagsChanged:
             if modifierKeyMasks[keyCode] != nil {
-                for change in chord?.modifiersChanged(to: KeyModifiers(cgFlags: event.flags)) ?? [] {
+                for change in chord?.modifiersChanged(to: KeyModifiers(cgFlags: flags)) ?? [] {
                     deliver(.chord(change))
                 }
             } else {
                 chord?.otherInput()
             }
             // A modifier going up is not a press; caps lock, fn and unknown keys always count as one.
-            if let mask = modifierKeyMasks[keyCode], event.flags.rawValue & mask == 0 { return }
-            if keyCode == 63, !event.flags.contains(.maskSecondaryFn) { return }
-            if counter.press(isTapKey: counter.hotkey.modifier.keyCodes.contains(keyCode), at: now),
+            if let mask = modifierKeyMasks[keyCode], input.flags & mask == 0 { return }
+            if keyCode == 63, !flags.contains(.maskSecondaryFn) { return }
+            if counter.press(isTapKey: counter.hotkey.modifier.keyCodes.contains(keyCode), at: input.time),
                gestureEnabled {
                 deliver(.gesture)
             }
-        } else if type == .keyDown {
-            _ = counter.press(isTapKey: false, at: now)
+        case .keyDown:
+            _ = counter.press(isTapKey: false, at: input.time)
             chord?.otherInput()
-            if keys.contains(keyCode), event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                deliver(.key(keyCode: keyCode, flags: event.flags.rawValue, down: true))
+            if keys.contains(keyCode), !input.autorepeat {
+                deliver(.key(keyCode: keyCode, flags: input.flags, down: true))
             }
-        } else if type == .keyUp, keys.contains(keyCode) {
-            deliver(.key(keyCode: keyCode, flags: event.flags.rawValue, down: false))
+        case .keyUp:
+            if keys.contains(keyCode) { deliver(.key(keyCode: keyCode, flags: input.flags, down: false)) }
         }
     }
 }
@@ -897,7 +956,7 @@ final class ShortcutController {
         registerDictate()
     }
 
-    /// Starts watching the keyboard; false without Input Monitoring.
+    /// Starts watching the keyboard; false without Accessibility.
     @discardableResult
     func startWatching() -> Bool {
         let started = tap.start()

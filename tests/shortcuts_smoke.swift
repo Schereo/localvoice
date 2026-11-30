@@ -1,7 +1,8 @@
 import Foundation
 
 // Compiled with src/localvoice-shortcuts.swift by scripts/check.sh. Covers what
-// needs no keyboard: the config parser, tap counting and the service channel.
+// needs no keyboard: the config parser, tap counting, what the event tap makes of
+// the events its callback hands over, and the service channel.
 
 nonisolated(unsafe) var config: [String: String] = [:]
 func readSetting(_ key: String) -> String? { config[key] }
@@ -11,6 +12,92 @@ func check(_ condition: Bool, _ message: String, line: Int = #line) {
         FileHandle.standardError.write(Data("shortcuts_smoke.swift:\(line): \(message)\n".utf8))
         exit(1)
     }
+}
+
+/// The events a KeyboardTap delivered, in order.
+final class Delivered: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func append(_ event: TapEvent) {
+        let text: String
+        switch event {
+        case .gesture: text = "gesture"
+        case .chord(.pressed): text = "chord down"
+        case let .chord(.released(clean)): text = clean ? "chord up" : "chord up, unclean"
+        case let .chord(.ended(clean)): text = clean ? "chord ended" : "chord ended, unclean"
+        case let .key(keyCode, _, down): text = "key \(keyCode) \(down ? "down" : "up")"
+        }
+        lock.lock()
+        events.append(text)
+        lock.unlock()
+    }
+
+    func take() -> [String] {
+        lock.lock()
+        defer { events = []; lock.unlock() }
+        return events
+    }
+}
+
+/// The tap's logic behind its callback, fed the events a keyboard would produce.
+func checkKeyboardTap() {
+    // Each with its device-dependent bit, as a left Control or Command key sets it.
+    let control: UInt64 = 0x40001, command: UInt64 = 0x100008
+    func modifier(_ keyCode: Int64, _ flags: UInt64, at time: TimeInterval) -> TapInput {
+        TapInput(kind: .flagsChanged, keyCode: keyCode, flags: flags, time: time)
+    }
+    let delivered = Delivered()
+    let tap = KeyboardTap(watch: .init(gesture: .standard, chord: nil, keys: [53]), deliver: delivered.append)
+    // Control three times; the releases in between do not count.
+    for (index, time) in [0.0, 0.2, 0.4].enumerated() {
+        tap.process(modifier(59, control, at: time))
+        check(delivered.take() == (index == 2 ? ["gesture"] : []), "gesture after tap \(index + 1)")
+        tap.process(modifier(59, 0, at: time + 0.05))
+    }
+    // A key in between starts the count over, and ordinary typing is not forwarded.
+    tap.process(modifier(59, control, at: 2.0))
+    tap.process(modifier(59, 0, at: 2.05))
+    tap.process(TapInput(kind: .keyDown, keyCode: 0, time: 2.1))
+    tap.process(TapInput(kind: .keyUp, keyCode: 0, time: 2.15))
+    tap.process(modifier(59, control, at: 2.2))
+    tap.process(modifier(59, 0, at: 2.25))
+    tap.process(modifier(59, control, at: 2.4))
+    check(delivered.take().isEmpty, "a key between the taps voids the gesture")
+    // Watched keys are forwarded, their auto-repeats are not.
+    tap.process(TapInput(kind: .keyDown, keyCode: 53, time: 3.0))
+    tap.process(TapInput(kind: .keyDown, keyCode: 53, autorepeat: true, time: 3.1))
+    tap.process(TapInput(kind: .keyUp, keyCode: 53, time: 3.2))
+    check(delivered.take() == ["key 53 down", "key 53 up"], "watched key")
+    // Too slow is no gesture: the times are the callback's, not the queue's.
+    for time in [10.0, 10.6, 11.2] {
+        tap.process(modifier(59, control, at: time))
+        tap.process(modifier(59, 0, at: time + 0.05))
+    }
+    check(delivered.take().isEmpty, "slow taps are no gesture")
+
+    // A modifier chord: down when both are held, up when one is let go.
+    tap.setWatch(.init(gesture: nil, chord: [.control, .command], keys: []))
+    tap.process(modifier(59, control, at: 20.0))
+    tap.process(modifier(55, control | command, at: 20.1))
+    check(delivered.take() == ["chord down"], "chord down")
+    tap.process(modifier(55, control, at: 20.5))
+    check(delivered.take() == ["chord up"], "chord up")
+    tap.process(modifier(59, 0, at: 20.6))
+    check(delivered.take() == ["chord ended"], "chord ended")
+    // A click while it is held makes the release an unclean one.
+    tap.process(modifier(59, control, at: 21.0))
+    tap.process(modifier(55, control | command, at: 21.1))
+    tap.process(TapInput(kind: .mouseDown, time: 21.2))
+    tap.process(modifier(55, control, at: 21.3))
+    check(delivered.take() == ["chord down", "chord up, unclean"], "a click voids the chord")
+    tap.process(modifier(59, 0, at: 21.4))
+    check(delivered.take() == ["chord ended, unclean"], "the voided chord ends unclean")
+    // macOS switched the tap off while the chord was held: the hold must end.
+    tap.process(modifier(59, control, at: 22.0))
+    tap.process(modifier(55, control | command, at: 22.1))
+    tap.process(TapInput(kind: .tapDisabled, time: 22.2))
+    check(delivered.take() == ["chord down", "chord up, unclean"], "a disabled tap ends a held chord")
 }
 
 @MainActor
@@ -180,6 +267,8 @@ struct ShortcutsSmoke {
         check(!counter.press(isTapKey: true, at: 1.7), "another key in between starts over")
         _ = counter.press(isTapKey: true, at: 1.8)
         check(counter.press(isTapKey: true, at: 1.9), "three clean taps fire")
+
+        checkKeyboardTap()
 
         // The controller hands its commands to dictation directly, and only once the
         // model is ready; the recording events keep its press state in step.

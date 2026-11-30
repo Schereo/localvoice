@@ -47,7 +47,7 @@ LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
   "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice"
 ```
 
-Release builds ignore both variables; `scripts/localvoice-models.swift` always honours `LOCALVOICE_MODELS_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions; the setup window's **Reopen** passes both folders on to the copy it starts.
+Release builds ignore both variables; `scripts/localvoice-models.swift` always honours `LOCALVOICE_MODELS_DIR`. Dictation in the dev build still needs its own microphone and accessibility permissions.
 
 ### The whole pipeline from a file
 

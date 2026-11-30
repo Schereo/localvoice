@@ -33,6 +33,12 @@ does it in Swift.
 
 ### Changed
 
+- LocalVoice no longer asks for Input Monitoring: setup is Microphone and
+  Accessibility. Tap gestures (Control three times) and modifier chords are
+  noticed through an event tap that Accessibility covers and that passes every
+  key on unchanged; the grant applies at once, so **Reopen** and
+  **Quit & Reopen** are gone from setup. An existing Input Monitoring entry is
+  no longer used and can be removed in System Settings.
 - Dictation runs in the app, in Swift, and no Python process runs at all: the
   shortcuts hand their commands to the recording state machine directly, the
   app drives the microphone helper, runs Silero VAD v6.2.1 itself (same
@@ -62,7 +68,7 @@ does it in Swift.
   vocabulary, language, sounds, media pause or live preview applies from the
   next recording, not only after a relaunch. The global `language` key, read
   only by the service when it ran without the app, is no longer read.
-- Without Input Monitoring (no event tap), key-combination hotkeys still work
+- Without the keyboard event tap, key-combination hotkeys still work
   through Carbon; there is no pynput listener to fall back to for tap
   gestures and modifier chords any more.
 - `build-dev-app.py` always builds the portable app (`--portable` and

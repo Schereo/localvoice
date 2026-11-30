@@ -4,7 +4,6 @@ import AppKit
 import CoreAudio
 import CoreGraphics
 import Foundation
-import IOKit.hid
 import OSLog
 import Security
 import ServiceManagement
@@ -14,9 +13,8 @@ import ServiceManagement
 // macOS attributes TCC permissions to the *responsible process*, which is the
 // root of the process tree rather than whichever binary happens to call the
 // API. Running ctrlSPEAK straight from a LaunchAgent made that root /bin/bash,
-// so Microphone, Accessibility and Input Monitoring had to be granted to bash
-// or to the Homebrew Python symlink — a versioned Cellar path that Input
-// Monitoring will not accept and that breaks on every Python upgrade.
+// so Microphone and Accessibility had to be granted to bash or to the Homebrew
+// Python symlink — a versioned Cellar path that breaks on every Python upgrade.
 //
 // This launcher is that root instead. It is a real Mach-O binary inside a
 // bundle, so the permission panes show "LocalVoice", and every child it spawns
@@ -25,7 +23,7 @@ import ServiceManagement
 // Modes:
 //   (default)        the app: menu bar, Settings, Models, and dictation
 //                    (DictationService, in this process)
-//   --setup          the permission window on its own: it requests all three
+//   --setup          the permission window on its own: it requests both
 //                    permissions so macOS pre-lists the app in the privacy
 //                    panes; the user only confirms, never hunts for a path
 //
@@ -85,35 +83,24 @@ func accessibilityState() -> PermissionState {
     AXIsProcessTrusted() ? .granted : .denied
 }
 
-func inputMonitoringState() -> PermissionState {
-    // Check the same Core Graphics access the event tap actually needs.
-    if CGPreflightListenEventAccess() { return .granted }
-    switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
-    case kIOHIDAccessTypeUnknown: return .undetermined
-    default: return .denied
-    }
-}
-
 // MARK: - Permission checklist
 
 enum PermissionKind: Int, CaseIterable {
-    case microphone, accessibility, inputMonitoring
+    // No Input Monitoring: the keyboard tap for tap gestures and modifier chords is an
+    // active one (src/localvoice-shortcuts.swift), which Accessibility covers.
+    case microphone, accessibility
 
     var title: String {
         switch self {
         case .microphone: "Microphone"
         case .accessibility: "Accessibility"
-        case .inputMonitoring: "Input Monitoring"
         }
     }
 
     var explanation: String {
         switch self {
         case .microphone: "Records your voice while you dictate."
-        case .accessibility: "Types your words into the app you’re using."
-        case .inputMonitoring: MainActor.assumeIsolated {
-            "Notices when you \(hotkeyVerb().lowercased()) \(hotkeyDescription())."
-        }
+        case .accessibility: "Types your words and notices your shortcut."
         }
     }
 
@@ -125,8 +112,6 @@ enum PermissionKind: Int, CaseIterable {
             // "accessibility" exists from macOS 14, "figure.stand" from macOS 11.
             NSImage(systemSymbolName: "accessibility", accessibilityDescription: nil)
                 ?? NSImage(systemSymbolName: "figure.stand", accessibilityDescription: nil)
-        case .inputMonitoring:
-            NSImage(systemSymbolName: "keyboard", accessibilityDescription: nil)
         }
     }
 
@@ -134,7 +119,6 @@ enum PermissionKind: Int, CaseIterable {
         switch self {
         case .microphone: "Privacy_Microphone"
         case .accessibility: "Privacy_Accessibility"
-        case .inputMonitoring: "Privacy_ListenEvent"
         }
     }
 
@@ -142,7 +126,6 @@ enum PermissionKind: Int, CaseIterable {
         switch self {
         case .microphone: "Microphone"
         case .accessibility: "Accessibility"
-        case .inputMonitoring: "ListenEvent"
         }
     }
 
@@ -150,7 +133,6 @@ enum PermissionKind: Int, CaseIterable {
         switch self {
         case .microphone: "permissions.grantedBy.microphone"
         case .accessibility: "permissions.grantedBy.accessibility"
-        case .inputMonitoring: "permissions.grantedBy.inputMonitoring"
         }
     }
 
@@ -183,19 +165,15 @@ func bundleDisplayName() -> String {
     Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "LocalVoice"
 }
 
-/// One read of the three permissions. Every call here is a check, never a prompt.
+/// One read of the permissions. Every call here is a check, never a prompt.
 struct PermissionSnapshot: Equatable {
     var microphone: PermissionState
     var accessibility: Bool
-    var inputMonitoring: Bool
-    // IOHIDCheckAccess is only a hint (for "reopen needed"); granted means the CG check.
-    var listenAccess: IOHIDAccessType
 
     func isGranted(_ kind: PermissionKind) -> Bool {
         switch kind {
         case .microphone: microphone == .granted
         case .accessibility: accessibility
-        case .inputMonitoring: inputMonitoring
         }
     }
 
@@ -211,9 +189,7 @@ protocol PermissionProbe: AnyObject {
 @MainActor
 final class LivePermissionProbe: PermissionProbe {
     func read() -> PermissionSnapshot {
-        PermissionSnapshot(microphone: microphoneState(), accessibility: AXIsProcessTrusted(),
-                           inputMonitoring: CGPreflightListenEventAccess(),
-                           listenAccess: IOHIDCheckAccess(kIOHIDRequestTypeListenEvent))
+        PermissionSnapshot(microphone: microphoneState(), accessibility: AXIsProcessTrusted())
     }
 }
 
@@ -252,12 +228,7 @@ struct PermissionLedger {
         if let value { store.set(value, forKey: kind.ledgerKey) } else { store.removeObject(forKey: kind.ledgerKey) }
     }
 
-    var reopenedFor: String? {
-        get { store.string(forKey: "permissions.reopenedFor") }
-        nonmutating set { store.set(newValue, forKey: "permissions.reopenedFor") }
-    }
-
-    // Set while setup is unfinished; survives Quit & Reopen so the relaunch can resume.
+    // Set while setup is unfinished, so a copy opened again shortly after can resume.
     var resumeIsFresh: Bool {
         guard let date = store.object(forKey: "setup.resumeAt") as? Date else { return false }
         let age = Date().timeIntervalSince(date)
@@ -290,27 +261,20 @@ func resetPermission(service: String, bundle: String) -> Bool {
 }
 
 private enum PermissionRowState: Equatable {
-    // coveredByAccessibility: event listening is allowed through the Accessibility grant,
-    // so Input Monitoring works although its own list is empty.
-    case granted, coveredByAccessibility, restricted, clearing, pending, reopening, waiting, relaunchDetected,
-         oldEntry, relaunchReturned, needsAttention, off, notSetUp
+    case granted, restricted, clearing, pending, waiting, oldEntry, needsAttention, off, notSetUp
 
-    var showsSpinner: Bool { [.clearing, .pending, .reopening, .waiting].contains(self) }
-    var isDone: Bool { self == .granted || self == .coveredByAccessibility }
+    var showsSpinner: Bool { [.clearing, .pending, .waiting].contains(self) }
+    var isDone: Bool { self == .granted }
     var isOpen: Bool { !isDone && self != .restricted }
 
     func status(for kind: PermissionKind) -> (word: String, note: String) {
         switch self {
         case .granted: ("Allowed", "")
-        case .coveredByAccessibility: ("With Accessibility", "No switch needed")
         case .restricted: ("Managed", "By your organization")
         case .clearing: ("Clearing…", "Removing old entry")
         case .pending: ("Waiting…", "Answer the dialog")
-        case .reopening: ("Reopening…", "Starting a fresh copy")
         case .waiting: ("Waiting…", "In System Settings")
-        case .relaunchDetected: ("Reopen needed", "Applies after reopening")
         case .oldEntry: ("Old entry", "From an earlier build")
-        case .relaunchReturned: ("Not detected", "Reopen if switched on")
         case .needsAttention: ("Not on yet", "Old entries can block it")
         case .off: ("Off", "Switch on in Settings")
         case .notSetUp: ("Not set up", kind == .microphone ? "macOS asks once" : "Touch ID or password")
@@ -319,20 +283,17 @@ private enum PermissionRowState: Equatable {
 
     var statusColor: NSColor {
         switch self {
-        case .oldEntry, .relaunchDetected: .systemOrange
-        case .coveredByAccessibility: .secondaryLabelColor
+        case .oldEntry: .systemOrange
         default: .labelColor
         }
     }
 
     func button(for kind: PermissionKind) -> (title: String, enabled: Bool)? {
         switch self {
-        case .granted, .coveredByAccessibility, .restricted: nil
+        case .granted, .restricted: nil
         case .clearing: ("Re-add…", false)
         case .pending: ("Allow…", false)
-        case .reopening: ("Reopen", false)
         case .waiting, .off: ("Open Settings…", true)
-        case .relaunchDetected, .relaunchReturned: ("Reopen", true)
         case .oldEntry: ("Re-add…", true)
         case .needsAttention: ("Try Again…", true)
         case .notSetUp: (kind == .microphone ? "Allow…" : "Open Settings…", true)
@@ -539,8 +500,8 @@ private final class PermissionSetupRow: ModelLibraryLayerView {
         }
 
         setAccessibilityLabel(done
-            ? "\(kind.title), allowed\(state == .coveredByAccessibility ? " through Accessibility" : ""), \(kind.explanation)"
-            : "\(kind.title), step \(kind.step) of 3, \(word), \(kind.explanation)")
+            ? "\(kind.title), allowed, \(kind.explanation)"
+            : "\(kind.title), step \(kind.step) of \(PermissionKind.allCases.count), \(word), \(kind.explanation)")
     }
 
     private func accessibilityTitle(_ title: String, appName: String) -> String {
@@ -549,7 +510,6 @@ private final class PermissionSetupRow: ModelLibraryLayerView {
         case "Open Settings…": "Open Settings for \(kind.title)…"
         case "Try Again…": "Try Again for \(kind.title)…"
         case "Re-add…": "Re-add \(kind.title)…"
-        case "Reopen": "Reopen \(appName)"
         default: title
         }
     }
@@ -621,7 +581,7 @@ private final class AppBundleDragView: NSView, NSDraggingSource {
 @MainActor
 private final class PermissionGuidePanel: NSPanel {
     enum Content: Equatable {
-        case step(PermissionKind, instruction: String, tile: Bool, extra: String?)
+        case step(PermissionKind, instruction: String, tile: Bool)
         case success(text: String, detail: String?, button: String, enabled: Bool)
     }
 
@@ -631,7 +591,6 @@ private final class PermissionGuidePanel: NSPanel {
     private let instruction = NSTextField(wrappingLabelWithString: "")
     private let tile: AppBundleDragView
     private let footnote = NSTextField(wrappingLabelWithString: "")
-    private let extra = NSTextField(wrappingLabelWithString: "")
     private let finder = NSButton(title: "Show in Finder", target: nil, action: nil)
     private let successIcon = NSImageView()
     private let successText = NSTextField(wrappingLabelWithString: "")
@@ -664,7 +623,7 @@ private final class PermissionGuidePanel: NSPanel {
         headerRow.alignment = .centerY
         instruction.font = .systemFont(ofSize: 13, weight: .medium)
         instruction.maximumNumberOfLines = 2
-        for label in [footnote, extra, successDetail] {
+        for label in [footnote, successDetail] {
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
         }
@@ -695,7 +654,7 @@ private final class PermissionGuidePanel: NSPanel {
         successButtonRow.setViews([spacer, successButton], in: .leading)
 
         stack.orientation = .vertical
-        stack.setViews([headerRow, instruction, tile, footnote, extra, finder, successRow, successDetail,
+        stack.setViews([headerRow, instruction, tile, footnote, finder, successRow, successDetail,
                         successButtonRow], in: .top)
         stack.alignment = .leading
         stack.spacing = 8
@@ -713,7 +672,6 @@ private final class PermissionGuidePanel: NSPanel {
             tile.widthAnchor.constraint(equalTo: stack.widthAnchor),
             tile.heightAnchor.constraint(equalToConstant: 54),
             footnote.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            extra.widthAnchor.constraint(equalTo: stack.widthAnchor),
             successDetail.widthAnchor.constraint(equalTo: stack.widthAnchor),
             successButtonRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             successText.widthAnchor.constraint(lessThanOrEqualToConstant: Self.width - 28 - 28),
@@ -729,31 +687,29 @@ private final class PermissionGuidePanel: NSPanel {
         guard content != self.content else { return }
         self.content = content
         switch content {
-        case let .step(kind, text, showsTile, extraLine):
+        case let .step(kind, text, showsTile):
             headerIcon.image = kind.symbol
-            header.stringValue = "Step \(kind.step) of 3 · \(kind.title)"
+            header.stringValue = "Step \(kind.step) of \(PermissionKind.allCases.count) · \(kind.title)"
             instruction.stringValue = text
-            extra.stringValue = extraLine ?? ""
-            set(step: true, tile: showsTile, extra: extraLine != nil)
+            set(step: true, tile: showsTile)
             instruction.setAccessibilityLabel(text)
         case let .success(text, detail, button, enabled):
             successText.stringValue = text
             successDetail.stringValue = detail ?? ""
             successButton.title = button
             successButton.isEnabled = enabled
-            set(step: false, tile: false, extra: false)
+            set(step: false, tile: false)
             successDetail.isHidden = detail == nil
         }
         refit()
     }
 
-    private func set(step: Bool, tile showsTile: Bool, extra showsExtra: Bool) {
+    private func set(step: Bool, tile showsTile: Bool) {
         headerRow.isHidden = !step
         instruction.isHidden = !step
         tile.isHidden = !(step && showsTile)
         footnote.isHidden = !(step && showsTile)
         finder.isHidden = !(step && showsTile)
-        extra.isHidden = !(step && showsExtra)
         successRow.isHidden = step
         successDetail.isHidden = step
         successButtonRow.isHidden = step
@@ -846,12 +802,8 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     private var resetFailed: Set<PermissionKind> = []
     private var retrying: Set<PermissionKind> = []
     private var resetCompletions: [PermissionKind: (Bool) -> Void] = [:]
-    private var reopenFailed = false
-    private var reopening = false
     private var activation: (time: TimeInterval, shown: [PermissionRowState?])?
-    private var reopenLaunched = false
     private var successKind: PermissionKind?
-    private var listenDisagreement = 0
     private var resumed = false
     private var lastGranted: Set<PermissionKind>?
     private var guide: PermissionGuidePanel?
@@ -866,7 +818,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     private var wasReady = false
     var onReady: (() -> Void)?
     var onClose: ((Bool) -> Void)?
-    var onQuit: (() -> Void)?
     var serviceState: (() -> SetupServiceState)?
 
     init(probe: (any PermissionProbe)? = nil, identity: BuildIdentity = .current,
@@ -896,8 +847,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { nil }
-
-    private var buildKey: String { identity.cdhash ?? "unknown" }
 
     // MARK: Layout
 
@@ -1004,12 +953,9 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
 
     func present() {
         snapshot = probe.read()
-        if snapshot.listenAccess == kIOHIDAccessTypeGranted && !snapshot.inputMonitoring && listenDisagreement == 0 {
-            listenDisagreement = 1
-        }
         if !snapshot.allGranted {
             if !resumed && lastGranted == nil {
-                resumed = ledger.resumeIsFresh && (1...2).contains(snapshot.grantedCount)
+                resumed = ledger.resumeIsFresh && snapshot.grantedCount > 0
             }
             ledger.stampResume()
         }
@@ -1070,7 +1016,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         }
         closeGuide()
         stopPolling()
-        if !reopenLaunched { ledger.clearResume() }
+        ledger.clearResume()
         resumed = false
         lastGranted = nil
         if let previousActivationPolicy {
@@ -1091,42 +1037,20 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     }
 
     private func rowState(_ kind: PermissionKind) -> PermissionRowState {
-        if snapshot.isGranted(kind) {
-            if kind == .inputMonitoring && snapshot.accessibility && snapshot.listenAccess != kIOHIDAccessTypeGranted {
-                return .coveredByAccessibility
-            }
-            return .granted
-        }
+        if snapshot.isGranted(kind) { return .granted }
         if kind == .microphone && snapshot.microphone == .restricted { return .restricted }
         if clearing.contains(kind) { return .clearing }
         if kind == .microphone && microphonePending { return .pending }
-        if kind == .inputMonitoring && reopening { return .reopening }
-        let reopened = ledger.reopenedFor == buildKey
-        if kind == .inputMonitoring && snapshot.listenAccess == kIOHIDAccessTypeGranted {
-            // Switched on, but not in effect for this process yet. Never a resetting state:
-            // the entry is right, it only needs a relaunch (debounced; once per build).
-            if listenDisagreement >= 2 && !reopened { return .relaunchDetected }
-            return waiting.contains(kind) ? .waiting : .relaunchReturned
-        }
         if waiting.contains(kind) { return .waiting }
         if isOldEntry(kind) { return .oldEntry }
-        let listenKnown = snapshot.listenAccess != kIOHIDAccessTypeUnknown
-        if kind == .inputMonitoring && returned.contains(kind) && listenKnown && !reopened { return .relaunchReturned }
         if kind == .accessibility && returned.contains(kind) { return .needsAttention }
-        if kind == .inputMonitoring && listenKnown && reopened { return .needsAttention }
         if kind == .microphone && snapshot.microphone == .denied { return .off }
-        if kind == .inputMonitoring && snapshot.listenAccess == kIOHIDAccessTypeDenied { return .off }
         return .notSetUp
     }
 
     private func refresh() {
         guard window?.isVisible == true else { return }
         snapshot = probe.read()
-        if snapshot.listenAccess == kIOHIDAccessTypeGranted && !snapshot.inputMonitoring {
-            listenDisagreement += 1
-        } else {
-            listenDisagreement = 0
-        }
         let granted = Set(PermissionKind.allCases.filter(snapshot.isGranted))
         for kind in granted {
             waiting.remove(kind)
@@ -1135,7 +1059,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
             resetFailed.remove(kind)
             if let cdhash = identity.cdhash, ledger.grantedBy(kind) != cdhash { ledger.setGrantedBy(kind, cdhash) }
         }
-        let logLine = "microphone=\(snapshot.microphone.rawValue) accessibility=\(snapshot.accessibility ? "granted" : "denied") inputMonitoring=\(snapshot.inputMonitoring ? "granted" : "denied")"
+        let logLine = "microphone=\(snapshot.microphone.rawValue) accessibility=\(snapshot.accessibility ? "granted" : "denied")"
         if logLine != lastLogged {
             log.notice("Permission status: \(logLine, privacy: .public)")
             lastLogged = logLine
@@ -1156,8 +1080,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
             }
         }
         lastGranted = granted
-        if let kind = guideKind, case .step = guide?.content,
-           snapshot.isGranted(kind) || (kind == .inputMonitoring && states[kind.rawValue] == .relaunchDetected) {
+        if let kind = guideKind, case .step = guide?.content, snapshot.isGranted(kind) {
             showGuideSuccess(after: kind, states: states)
         } else if let kind = successKind, case .success = guide?.content {
             showGuideSuccess(after: kind, states: states)
@@ -1186,13 +1109,13 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
             let done = snapshot.grantedCount
             let next = highlight?.title ?? ""
             if ready {
-                subtitle.stringValue = "All three permissions are on."
+                subtitle.stringValue = "Both permissions are on."
             } else if states.contains(.oldEntry) {
                 subtitle.stringValue = "This copy of \(appName) is new to macOS, so it needs your OK again."
             } else if done == 0 {
-                subtitle.stringValue = "Allow three things in macOS, one at a time. Nothing is asked until you click."
+                subtitle.stringValue = "Allow two things in macOS, one at a time. Nothing is asked until you click."
             } else {
-                subtitle.stringValue = "\(resumed ? "Welcome back. " : "")\(done) of 3 done. Next: \(next)."
+                subtitle.stringValue = "\(resumed ? "Welcome back. " : "")\(done) of \(PermissionKind.allCases.count) done. Next: \(next)."
             }
         }
 
@@ -1226,29 +1149,20 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     }
 
     private func message(states: [PermissionRowState]) -> String? {
-        let im = states[PermissionKind.inputMonitoring.rawValue]
         let ax = states[PermissionKind.accessibility.rawValue]
         if !resetFailed.isEmpty {
             return "Couldn’t remove the old entry. In System Settings, select \(appName), click −, then add it again."
         }
-        if reopenFailed { return "Couldn’t reopen \(appName). Quit it from the menu bar and open it again." }
         if states[PermissionKind.microphone.rawValue] == .restricted {
             return "Your organization manages the microphone on this Mac, so \(appName) can’t dictate."
         }
         if states.contains(.clearing) { return "Removing the entry an earlier build left behind…" }
         if states.contains(.pending) { return "Choose Allow in the macOS dialog." }
         if states.contains(.waiting) { return "Waiting for you in System Settings. This window updates by itself." }
-        if im == .relaunchDetected { return "Input Monitoring is on. Reopen \(appName) so it can use it." }
-        if im == .relaunchReturned { return "Switched on \(appName) under Input Monitoring? Reopen to apply it." }
         if ax == .needsAttention {
             return identity.isAdhoc
                 ? "Accessibility isn’t on yet. Try Again removes an old entry, then add \(appName) once more."
                 : "Accessibility isn’t on yet. Add \(appName) to the list and switch it on."
-        }
-        if im == .needsAttention {
-            return identity.isAdhoc
-                ? "Input Monitoring is still off. Try Again removes an old entry, then add \(appName) once more."
-                : "Input Monitoring is still off. Add \(appName) to the list and switch it on."
         }
         return nil
     }
@@ -1344,7 +1258,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
 
     private func perform(for kind: PermissionKind, as shownState: PermissionRowState? = nil) {
         snapshot = probe.read()
-        reopenFailed = false
         let current = rowState(kind)
         // Act on the label the user saw. If it no longer applies (granted meanwhile), do nothing.
         let state = shownState ?? current
@@ -1374,9 +1287,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
                     self.openSettings(kind)
                 }
             }
-        case .relaunchDetected, .relaunchReturned:
-            reopen()
-        case .granted, .coveredByAccessibility, .restricted, .clearing, .pending, .reopening:
+        case .granted, .restricted, .clearing, .pending:
             break
         }
         refresh()
@@ -1417,7 +1328,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         ledger.stampResume()
         let current = probe.read()
         guard identity.isAdhoc, !current.isGranted(kind), let bundle = Bundle.main.bundleIdentifier,
-              !(kind == .inputMonitoring && current.listenAccess == kIOHIDAccessTypeGranted),
               resetCompletions[kind] == nil else {
             completion(false)
             return
@@ -1440,7 +1350,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         switch kind {
         case .microphone: cleared = snapshot.microphone == .undetermined
         case .accessibility: cleared = true
-        case .inputMonitoring: cleared = snapshot.listenAccess == kIOHIDAccessTypeUnknown
         }
         let success = exited && cleared
         if success { ledger.setGrantedBy(kind, nil) } else { resetFailed.insert(kind) }
@@ -1451,53 +1360,12 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         refresh()
     }
 
-    private func reopen() {
-        guard !reopening else { return }
-        reopening = true
-        reopenFailed = false
-        ledger.stampResume()
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
-        configuration.activates = true
-#if LOCALVOICE_DEV_BUILD
-        // A dev build started with its own data and model folders keeps them across the
-        // relaunch; without them the new copy would use the installed app's.
-        configuration.environment = ProcessInfo.processInfo.environment.filter { $0.key.hasPrefix("LOCALVOICE_") }
-#endif
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
-            let launched = error == nil && (app?.processIdentifier ?? -1) > 0
-            Task { @MainActor [weak self] in self?.reopenFinished(launched) }
-        }
-        refresh()
-    }
-
-    private func reopenFinished(_ launched: Bool) {
-        if launched {
-            // Only now: the new copy exists and will read this as "already reopened once".
-            // Stay in Reopening… until this copy exits (it may still be stopping its service),
-            // and keep the stamp fresh: the new copy waits for our lock only while it is.
-            reopenLaunched = true
-            ledger.reopenedFor = buildKey
-            ledger.stampResume()
-            closeGuide()
-            window?.orderOut(nil)
-            onQuit?()
-        } else {
-            reopening = false
-            reopenFailed = true
-            refresh()
-        }
-    }
-
     // MARK: Guide panel
 
     private func guideInstruction(for kind: PermissionKind) -> (text: String, tile: Bool) {
         if kind == .microphone { return ("Switch on \(appName) in the list.", false) }
         if resetFailed.contains(kind) { return ("Select the old \(appName), click −, then drag this one in.", true) }
         if retrying.contains(kind) { return ("Drag \(appName) into the list again, then switch it on.", true) }
-        if kind == .inputMonitoring && snapshot.listenAccess == kIOHIDAccessTypeDenied {
-            return ("Find \(appName) in the list and switch it on. Not there? Drag it in.", true)
-        }
         return ("Drag \(appName) into the list, then make sure its switch is on.", true)
     }
 
@@ -1515,16 +1383,13 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         panel.onSuccess = nil
         successKind = nil
         let (text, tile) = guideInstruction(for: kind)
-        panel.show(.step(kind, instruction: text, tile: tile,
-                         extra: kind == .inputMonitoring ? "If macOS offers Quit & Reopen, choose it." : nil))
+        panel.show(.step(kind, instruction: text, tile: tile))
     }
 
     private func showGuideSuccess(after kind: PermissionKind, states: [PermissionRowState]) {
         guard let guide else { return }
-        let imState = states[PermissionKind.inputMonitoring.rawValue]
-        let needsRelaunch = kind == .inputMonitoring && [.relaunchDetected, .reopening].contains(imState)
         // Switched off again: back to the step's instructions.
-        guard snapshot.isGranted(kind) || needsRelaunch else {
+        guard snapshot.isGranted(kind) else {
             showGuide(for: kind)
             return
         }
@@ -1532,13 +1397,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         successKind = kind
         let done = "\(kind.title) is on."
         let open = PermissionKind.allCases.filter { $0 != kind && states[$0.rawValue].isOpen }
-        if needsRelaunch && open.isEmpty {
-            let busy = imState == .reopening
-            guide.show(.success(text: "Input Monitoring is on.", detail: "\(appName) needs to reopen to use it.",
-                                button: busy ? "Reopening…" : "Reopen \(appName)", enabled: !busy))
-            guide.onSuccess = { [weak self] in self?.reopen() }
-            return
-        }
         guard let next = open.first else {
             guide.show(.success(text: "All set. \(appName) is ready.", detail: nil, button: "Back to \(appName)",
                                 enabled: true))
@@ -1554,12 +1412,11 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         let nextState = states[next.rawValue]
         let title: String
         switch nextState {
-        case .relaunchDetected, .relaunchReturned, .reopening: title = "Reopen \(appName)"
         case .needsAttention: title = "Try Again for \(next.title)…"
         case .oldEntry: title = "Re-add \(next.title)…"
         default: title = "Next: \(next.title)"
         }
-        let enabled = ![.clearing, .pending, .reopening].contains(nextState)
+        let enabled = ![.clearing, .pending].contains(nextState)
         guide.show(.success(text: done, detail: nil, button: title, enabled: enabled))
         guide.onSuccess = { [weak self] in
             guard let self else { return }
@@ -1614,7 +1471,6 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         switch scenario {
         case "waiting": waiting = [.accessibility]
         case "attention": returned = [.accessibility]
-        case "relaunch": listenDisagreement = 1
         case "resumed": resumed = true
         default: break
         }
@@ -1653,10 +1509,6 @@ private func runManagedSetup() -> Never {
     let checklist = PermissionChecklist()
     checklist.onClose = { granted in
         exit(granted ? 0 : 1)
-    }
-    // The relaunched copy runs as the normal managed service.
-    checklist.onQuit = {
-        exit(1)
     }
     checklist.present()
     withExtendedLifetime(checklist) { app.run() }
@@ -3624,7 +3476,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         if setupPermissions != nil {
             let granted = microphoneState() == .granted && accessibilityState() == .granted
-                && inputMonitoringState() == .granted
             menu.addItem(actionItem(title: granted ? "Permissions…" : "Finish Setup…",
                                     selector: #selector(openPermissions)))
             let login = actionItem(title: "Launch at Login", selector: #selector(toggleLogin))
@@ -3812,7 +3663,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         if permissionsGranted {
             startUpdater()
             start(savedModel ?? Self.defaultModel)
-            // Relaunched mid-setup (Quit & Reopen): finish on the setup window, which
+            // Opened again mid-setup: finish on the setup window, which
             // opens Models on Done if no model is chosen yet.
             if PermissionLedger.standard.resumeIsFresh {
                 setupPermissions()
@@ -3824,8 +3675,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
     }
 
-    // System Settings' Quit & Reopen terminates through AppKit; stop dictation first so
-    // the relaunched copy doesn't run beside an orphaned engine helper.
+    // A quit through AppKit (logout, an updater, another app): stop dictation first so
+    // no engine helper is left behind.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         quit()
         return .terminateLater
@@ -3861,7 +3712,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         // was read and checked gets here; an unusable one has ended the app.
         if DevPipelineTest.recording != nil { return true }
 #endif
-        return microphoneState() == .granted && accessibilityState() == .granted && inputMonitoringState() == .granted
+        return microphoneState() == .granted && accessibilityState() == .granted
     }
 
     /// Settings written in this app apply at once (dictation reads most of them per
@@ -3982,7 +3833,6 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 if granted && self.savedModel == nil { self.showModels() }
             }
-            checklist.onQuit = { [weak self] in self?.quit() }
             checklist.serviceState = { [weak self] in self?.setupServiceState ?? .stopped }
             permissionChecklist = checklist
         }
@@ -4193,7 +4043,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                 self.stopService()
             }
         }
-        // At every start, as Input Monitoring may have been granted since the last one.
+        // At every start, as Accessibility may have been granted since the last one.
         shortcuts.startWatching()
         service = dictation
         childModel = model
@@ -4349,7 +4199,7 @@ private func runManagedService(config: [String: String], arguments: [String]) ->
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     var instance: ManagedService?
-    // After Quit & Reopen or the setup window's Reopen, the old copy may still be
+    // Opened again right after a quit mid-setup, the old copy may still be
     // stopping its service; wait for its lock instead of exiting (setup stamp only).
     let deadline = Date().addingTimeInterval(12)
     while instance == nil {
@@ -4393,8 +4243,8 @@ enum LocalVoiceLauncher {
 
 #if PERMISSIONS_PREVIEW
 // Renders the permission window offscreen. Nothing here reads or changes real permissions:
-//   PERMISSIONS_PREVIEW_SCENARIO = fresh | resumed | waiting | attention | relaunch | oldentry |
-//                                  restricted | complete | covered | complete-model | panel | panel-success
+//   PERMISSIONS_PREVIEW_SCENARIO = fresh | resumed | waiting | attention | oldentry | restricted |
+//                                  complete | complete-model | panel | panel-success
 //   PERMISSIONS_PREVIEW_SNAPSHOT = <path without .png>   (omit to keep the window open)
 //   PERMISSIONS_PREVIEW_APPEARANCE = light | dark
 @MainActor
@@ -4414,8 +4264,7 @@ private enum PermissionPreview {
         if let appearance = environment["PERMISSIONS_PREVIEW_APPEARANCE"] {
             app.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
         }
-        let none = PermissionSnapshot(microphone: .undetermined, accessibility: false, inputMonitoring: false,
-                                      listenAccess: kIOHIDAccessTypeUnknown)
+        let none = PermissionSnapshot(microphone: .undetermined, accessibility: false)
         var snapshot = none
         switch scenario {
         case "resumed", "waiting", "attention", "panel":
@@ -4423,21 +4272,12 @@ private enum PermissionPreview {
         case "panel-success":
             snapshot.microphone = .granted
             snapshot.accessibility = true
-        case "relaunch":
-            snapshot.microphone = .granted
-            snapshot.accessibility = true
-            snapshot.listenAccess = kIOHIDAccessTypeGranted
         case "oldentry":
             snapshot.microphone = .denied
-            snapshot.listenAccess = kIOHIDAccessTypeDenied
         case "restricted":
             snapshot.microphone = .restricted
-        case "covered":
-            snapshot = PermissionSnapshot(microphone: .granted, accessibility: true, inputMonitoring: true,
-                                          listenAccess: kIOHIDAccessTypeUnknown)
         case "complete", "complete-model":
-            snapshot = PermissionSnapshot(microphone: .granted, accessibility: true, inputMonitoring: true,
-                                          listenAccess: kIOHIDAccessTypeGranted)
+            snapshot = PermissionSnapshot(microphone: .granted, accessibility: true)
         default:
             break
         }
@@ -4482,7 +4322,7 @@ private enum PermissionPreview {
         let checklist = PermissionChecklist(probe: PreviewPermissionProbe(snapshot),
                                             identity: BuildIdentity(cdhash: "preview", isAdhoc: true),
                                             ledger: ledger)
-        if scenario == "complete" || scenario == "covered" { checklist.serviceState = { .ready } }
+        if scenario == "complete" { checklist.serviceState = { .ready } }
         if scenario == "complete-model" { checklist.serviceState = { .needsModel } }
         checklist.previewConfigure(scenario)
         checklist.present()
