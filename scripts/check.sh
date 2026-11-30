@@ -41,10 +41,18 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     "${app_sources[@]}" -o "$BUILD/LocalVoice"
+  # A release build reads none of the dev-only overrides (data and model folders, the
+  # file test); the dev build below does, so the check is not vacuous.
+  dev_overrides='LOCALVOICE_(DATA_DIR|MODELS_DIR|TEST_WAV|TEST_RESULT|TEST_QUIT)'
+  if grep -a -q -E "$dev_overrides" "$BUILD/LocalVoice"; then
+    echo "The release build contains dev-only overrides" >&2
+    exit 1
+  fi
   # The app build scripts compile in the default (Swift 5) language mode; check that too.
   xcrun swiftc -parse-as-library -D OVERLAY_EMBEDDED -D LOCALVOICE_DEV_BUILD -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     "${app_sources[@]}" -o "$BUILD/LocalVoice-swift5"
+  [[ "$(grep -a -o -E "$dev_overrides" "$BUILD/LocalVoice-swift5" | sort -u | wc -l)" -eq 5 ]]
   # The release build links Sparkle (the in-app updater); without it the updater compiles
   # to a stub. Check the real one too once scripts/fetch-sparkle.sh has run (CI does).
   sparkle="build/sparkle/$(sed -nE 's/^SPARKLE_VERSION="([^"]+)"$/\1/p' scripts/fetch-sparkle.sh)"

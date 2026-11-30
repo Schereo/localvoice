@@ -40,7 +40,7 @@ The preview shows the Settings window on its own. It keeps its settings in a scr
 
 ## Dev Build Beside the Installed App
 
-The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py`, compiled with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, `service.log`) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models:
+The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py` under any bundle identifier but the release one, `com.localvoice.app`; it compiles with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, `service.log`) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models:
 
 ```sh
 LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
@@ -61,7 +61,7 @@ LOCALVOICE_TEST_WAV=speech.wav LOCALVOICE_TEST_RESULT="$data/result.txt" LOCALVO
 cat "$data/result.txt"; cat "$data/service.log"
 ```
 
-The release identity (`com.localvoice.app`) ignores `LOCALVOICE_TEST_WAV`.
+A build under the release identity (`com.localvoice.app`, as `build.yml` builds tagged releases) has none of these overrides: `build-dev-app.py` leaves out `LOCALVOICE_DEV_BUILD` for it and refuses the result if the executable still names one, and `check.sh` checks a release-configured build the same way.
 
 ## Offline Model Smoke Test
 

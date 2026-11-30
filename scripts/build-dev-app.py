@@ -4,9 +4,11 @@ with macOS 15, and is what CI publishes as a dev release).
 
 Every build embeds Sparkle.framework (scripts/fetch-sparkle.sh). Only with
 --feed-url does the app get an update feed and the key that update archives
-must be signed with; without it the updater stays off. Dev builds honour
-LOCALVOICE_DATA_DIR and LOCALVOICE_MODELS_DIR, so they run beside the installed
-app, and LOCALVOICE_TEST_WAV (src/localvoice-dev-seam.swift)."""
+must be signed with; without it the updater stays off. Builds under any
+identity but the release one (com.localvoice.app, as build.yml builds tags) are
+dev builds: they honour LOCALVOICE_DATA_DIR and LOCALVOICE_MODELS_DIR, so they
+run beside the installed app, and LOCALVOICE_TEST_WAV
+(src/localvoice-dev-seam.swift). A release-identity build has none of them."""
 
 import argparse
 import hashlib
@@ -35,6 +37,19 @@ SPEC.loader.exec_module(staging)
 SPARKLE_PUBLIC_KEY = "BWe3PVy/ap6CRQquFjr+TiR8+1UXLHb5gxoBpvyPBnM="
 # Parts of Sparkle.framework a non-sandboxed app never uses at run time.
 SPARKLE_UNUSED = ("XPCServices", "Headers", "PrivateHeaders", "Modules")
+# The identity of tagged releases (build.yml's release channel). Only other identities,
+# such as the dev pre-releases' com.localvoice.dev, get the dev-only overrides.
+RELEASE_IDENTIFIER = staging.SERVICE_ID
+
+
+def swift_flags(bundle_identifier):
+    """Compiler flags for the app executable. LOCALVOICE_DEV_BUILD turns on what a dev
+    build honours (LOCALVOICE_DATA_DIR, LOCALVOICE_MODELS_DIR, LOCALVOICE_TEST_WAV);
+    a build under the release identity never gets it."""
+    flags = ["-parse-as-library", "-D", "OVERLAY_EMBEDDED"]
+    if bundle_identifier != RELEASE_IDENTIFIER:
+        flags += ["-D", "LOCALVOICE_DEV_BUILD"]
+    return flags
 
 
 def fetch_checked(url, path, digest, limit):
@@ -82,6 +97,17 @@ def update_keys(feed_url):
         "SUEnableAutomaticChecks": True,
         "SUEnableSystemProfiling": False,
     }
+
+
+# The environment variables only a dev build reads.
+DEV_OVERRIDES = ("LOCALVOICE_DATA_DIR", "LOCALVOICE_MODELS_DIR", "LOCALVOICE_TEST_WAV",
+                 "LOCALVOICE_TEST_RESULT", "LOCALVOICE_TEST_QUIT")
+
+
+def dev_overrides(executable):
+    """The dev-only variables named in a built executable."""
+    data = Path(executable).read_bytes()
+    return [name for name in DEV_OVERRIDES if name.encode() in data]
 
 
 def engine_path(option):
@@ -173,16 +199,16 @@ def main():
         swift = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macosx15.0",
                  "-module-cache-path", str(scratch / "module-cache")]
         embed_sparkle(sparkle, bundle / "Contents/Frameworks")
-        # LOCALVOICE_DEV_BUILD: honour LOCALVOICE_DATA_DIR, LOCALVOICE_MODELS_DIR and the
-        # file test (never in release builds).
-        subprocess.run([*swift, "-parse-as-library", "-D", "OVERLAY_EMBEDDED", "-D", "LOCALVOICE_DEV_BUILD",
-                        "-F", str(sparkle), "-framework", "Sparkle",
+        subprocess.run([*swift, *swift_flags(args.bundle_identifier), "-F", str(sparkle), "-framework", "Sparkle",
                         "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                         *(str(path) for path in staging.app_sources()),
                         "-o", str(macos / "LocalVoice")], check=True)
         # The updater code compiles to a stub when Sparkle cannot be imported; refuse that build.
         links = subprocess.check_output(["/usr/bin/otool", "-L", str(macos / "LocalVoice")], text=True)
         staging.require("@rpath/Sparkle.framework/" in links, "The launcher does not link Sparkle.")
+        if args.bundle_identifier == RELEASE_IDENTIFIER:
+            staging.require(not dev_overrides(macos / "LocalVoice"),
+                            "A release build must not contain the dev-only overrides.")
         subprocess.run([*swift, str(ROOT / "src/ctrlspeak-mic.swift"),
                         "-o", str(helpers / "ctrlspeak-mic")], check=True)
         icon_generator = scratch / "ctrlspeak-icon"

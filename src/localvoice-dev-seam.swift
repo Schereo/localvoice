@@ -7,13 +7,13 @@ import Foundation
 // the VAD, the silence cuts and the pause decodes run as for speech), starts a recording
 // once the model is ready, ends it a second after the file, and writes the transcript to
 // LOCALVOICE_TEST_RESULT instead of inserting it. LOCALVOICE_TEST_QUIT=1 quits afterwards.
-// Release builds made by build-app.py compile none of this; the release identity
-// (com.localvoice.app) ignores it.
+// Release builds (build-app.py, and build-dev-app.py under com.localvoice.app, which is
+// how build.yml builds tags) compile none of this.
 
 enum DevPipelineTest {
     static var wav: URL? {
-        // CI builds the releases with build-dev-app.py too; the release identity never
-        // runs the file test.
+        // build-dev-app.py never compiles this for the release identity; this is a
+        // second lock on the same door.
         guard Bundle.main.bundleIdentifier != "com.localvoice.app" else { return nil }
         return ProcessInfo.processInfo.environment["LOCALVOICE_TEST_WAV"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
     }

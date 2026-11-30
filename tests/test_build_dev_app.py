@@ -44,6 +44,25 @@ class SparkleEmbeddingTests(unittest.TestCase):
         self.assertTrue((embedded / "Sparkle").is_symlink())
 
 
+class DevOverrideTests(unittest.TestCase):
+    def test_only_non_release_identities_get_the_dev_build_flag(self):
+        self.assertNotIn("LOCALVOICE_DEV_BUILD", build.swift_flags("com.localvoice.app"))
+        self.assertIn("LOCALVOICE_DEV_BUILD", build.swift_flags("com.localvoice.dev"))
+        self.assertIn("OVERLAY_EMBEDDED", build.swift_flags("com.localvoice.app"))
+
+    def test_release_identity_matches_the_workflow(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text()
+        self.assertIn(f"bundle_id={build.RELEASE_IDENTIFIER}", workflow)
+
+    def test_finds_overrides_in_an_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "LocalVoice"
+            binary.write_bytes(b"\0LOCALVOICE_DATA_DIR\0other\0")
+            self.assertEqual(build.dev_overrides(binary), ["LOCALVOICE_DATA_DIR"])
+            binary.write_bytes(b"nothing")
+            self.assertEqual(build.dev_overrides(binary), [])
+
+
 class UpdateKeyTests(unittest.TestCase):
     def test_no_feed_no_updater(self):
         self.assertEqual(build.update_keys(None), {})
