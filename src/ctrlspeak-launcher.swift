@@ -3858,8 +3858,9 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
 
     private var permissionsGranted: Bool {
 #if LOCALVOICE_DEV_BUILD
-        // The file test needs neither the microphone nor the keyboard.
-        if DevPipelineTest.wav != nil { return true }
+        // The file test needs neither the microphone nor the keyboard. Only a file that
+        // was read and checked gets here; an unusable one has ended the app.
+        if DevPipelineTest.recording != nil { return true }
 #endif
         return microphoneState() == .granted && accessibilityState() == .granted && inputMonitoringState() == .granted
     }
@@ -4113,12 +4114,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         var input: AudioInput = MicCapture(helper: URL(fileURLWithPath: mic))
         var insertion: InsertionSystem = SystemInsertion()
 #if LOCALVOICE_DEV_BUILD
-        let testInput: WavInput? = DevPipelineTest.wav.flatMap { wav in
-            do { return WavInput(samples: try DevPipelineTest.samples(wav)) } catch {
-                dictationLog.error("The test file could not be read (\(error)).")
-                return nil
-            }
-        }
+        let testInput: WavInput? = DevPipelineTest.recording.map { WavInput(samples: $0) }
         if let file = testInput {
             input = file
             insertion = FileInsertion(url: DevPipelineTest.result)
@@ -4156,7 +4152,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                 self.becameReady(model)
 #if LOCALVOICE_DEV_BUILD
                 if let testInput, let current = self.service {
-                    DevPipelineTest.run(current, input: testInput) {
+                    DevPipelineTest.run(current, input: testInput) { succeeded in
+                        if !succeeded { DevPipelineTest.exitStatus.value = 1 }
                         if DevPipelineTest.quitsAfterwards { onMainThread { [self] in self.quit() } }
                     }
                 }
@@ -4323,7 +4320,11 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private func exitCleanly() -> Never {
         releaseGate()
         close(instanceLock)
+#if LOCALVOICE_DEV_BUILD
+        exit(DevPipelineTest.exitStatus.value)
+#else
         exit(0)
+#endif
     }
 }
 

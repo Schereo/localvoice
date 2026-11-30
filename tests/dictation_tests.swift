@@ -736,6 +736,49 @@ struct DictationTests {
                 h.command(.discard)
                 try expect(!h.events.all.contains { $0.hasPrefix("restart") }, "once")
             }),
+            ("the file test takes only 16 kHz mono 16-bit PCM and gives up when its recording ends early", {
+                func wav(rate: Int = 16_000, channels: Int = 1, bits: Int = 16, encoding: Int = 1,
+                         samples: [Int16] = [0, 16_384, -32_768]) -> Data {
+                    func le<T: FixedWidthInteger>(_ value: T) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+                    let audio = samples.reduce(into: Data()) { $0.append(le($1)) }
+                    var data = Data("RIFF".utf8) + le(UInt32(36 + audio.count)) + Data("WAVE".utf8)
+                    data += Data("LIST".utf8) + le(UInt32(3)) + Data([1, 2, 3, 0])  // an odd chunk before fmt
+                    data += Data("fmt ".utf8) + le(UInt32(16)) + le(UInt16(encoding)) + le(UInt16(channels))
+                    data += le(UInt32(rate)) + le(UInt32(rate * channels * bits / 8)) + le(UInt16(channels * bits / 8)) + le(UInt16(bits))
+                    data += Data("data".utf8) + le(UInt32(audio.count)) + audio
+                    return data
+                }
+                let directory = scratchDirectory("wav")
+                func load(_ data: Data) throws -> [Float] {
+                    let url = directory.appendingPathComponent("\(UUID().uuidString).wav")
+                    try data.write(to: url)
+                    return try DevPipelineTest.samples(url)
+                }
+                try expectEqual(try load(wav()), [0, 0.5, -1])
+                for (label, data) in [("44.1 kHz", wav(rate: 44_100)), ("stereo", wav(channels: 2)),
+                                      ("24 bit", wav(bits: 24)), ("float", wav(encoding: 3)),
+                                      ("empty", wav(samples: [])), ("not a WAV", Data("RIFFxxxxAVI nothing".utf8)),
+                                      ("text", Data("hello".utf8))] {
+                    do {
+                        _ = try load(data)
+                        throw TestFailure(description: "\(label) was accepted")
+                    } catch is DevPipelineTest.InvalidFile {}
+                }
+                do {
+                    _ = try DevPipelineTest.samples(directory.appendingPathComponent("missing.wav"))
+                    throw TestFailure(description: "a missing file was accepted")
+                } catch is CocoaError {}
+
+                // The recording is refused (the gate is taken): the run ends, unsuccessfully.
+                let h = try Harness().start()
+                defer { h.stop() }
+                let claim = h.gate.tryAcquire()
+                let outcome = Shared<Bool?>(nil)
+                DevPipelineTest.run(h.service, input: WavInput(samples: [Float](repeating: 0, count: 160_000))) { outcome.value = $0 }
+                try expect(eventually(2) { outcome.value != nil }, "the run hangs when its recording never starts")
+                try expectEqual(outcome.value, false)
+                h.gate.release(claim!)
+            }),
             ("⌥Esc asks the app to stop dictation; stop releases everything", {
                 let h = try Harness().start()
                 let quit = Shared(false)
