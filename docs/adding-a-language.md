@@ -17,18 +17,21 @@ one among a fixed pool: `WhisperRules.restrictedLanguage` and
 and English language probabilities only. Add the case and the language code
 (`whisper_lang_id("es")`) to that comparison, then extend the protocol tests.
 
-## 2. The Python client — `patches/ctrlspeak-1.8.0/models/whisper_cpp.py`
+## 2. The engine client — `src/localvoice-engine-client.swift`
 
-```python
-LANGUAGES = ("de", "en", "es")
+The app asks Qwen and Whisper only for these (and keeps the language Whisper
+detected on a recording's first part only if it is one of them):
+
+```swift
+static let languages: Set<String> = ["de", "en", "es"]
 ```
 
-## 3. The runtime validation — `patches/ctrlspeak-1.8.0/utils/localvoice_config.py`
+## 3. The settings — `src/localvoice-dictation-settings.swift`
 
-Extend the one set the service validates every language setting against:
+Extend the set every `language.<model>` setting is validated against:
 
-```python
-VALID_LANGUAGES = {"de", "en", "es", "auto"}
+```swift
+static let languages: Set<String> = ["de", "en", "es", "auto"]
 ```
 
 ## 4. The Models popup — `src/localvoice-model-library.swift`
@@ -45,7 +48,8 @@ enum DictationLanguage: String, CaseIterable {
 ## Trying it
 
 Build a test app with `python3 -B scripts/build-dev-app.py` (see
-[setup](setup.md#local-test-app)).
+[setup](setup.md#local-test-app)), and run a Spanish recording through it with
+the [file test](development-checks.md#the-whole-pipeline-from-a-file).
 
 ## Notes
 

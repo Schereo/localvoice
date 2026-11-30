@@ -1,0 +1,20 @@
+# The Swift sources of Contents/MacOS/LocalVoice, compiled with -parse-as-library
+# -D OVERLAY_EMBEDDED. scripts/check.sh, build-app.py and build-dev-app.py read this list.
+ctrlspeak-launcher.swift
+localvoice-model-library.swift
+localvoice-model-catalog.swift
+localvoice-model-store.swift
+localvoice-updater.swift
+localvoice-shortcuts.swift
+localvoice-shortcut-recorder.swift
+ctrlspeak-overlay.swift
+localvoice-dictation-commands.swift
+localvoice-pipeline-support.swift
+localvoice-dictation-settings.swift
+localvoice-vad.swift
+localvoice-segmenter.swift
+localvoice-engine-client.swift
+localvoice-capture.swift
+localvoice-output.swift
+localvoice-dictation.swift
+localvoice-dev-seam.swift

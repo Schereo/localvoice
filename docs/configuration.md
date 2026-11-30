@@ -15,12 +15,14 @@ defaults write com.localvoice.app vocabulary "Ada, MLX, LocalVoice"
 defaults delete com.localvoice.app vocabulary          # back to the default
 ```
 
-**A `defaults write` from Terminal applies at the next launch of LocalVoice**
-(quit it from the menu bar and open it again). Unknown keys are ignored, and
-an invalid value falls back to the default rather than breaking anything.
-
-The app hands the speech service the settings it needs when it starts it and
-sends each change while it runs; the service has no file of its own.
+Dictation reads most of these where it uses them: the language, vocabulary,
+sounds, media pause and live preview at every recording, so **a `defaults
+write` from Terminal applies from the next recording**. The hotkey, the
+microphone, standby, idle unloading, the menu bar icon and the appearance
+follow a `defaults write` at the next launch of LocalVoice (quit it from the
+menu bar and open it again); changed in Settings, they apply at once. Unknown
+keys are ignored, and an invalid value falls back to the default rather than
+breaking anything.
 
 ## Keys
 
@@ -29,7 +31,6 @@ sends each change while it runs; the service has no file of its own.
 | `dictate` | tap gesture, modifiers or key combination | `hotkey` | LocalVoice.app: starts and stops dictation |
 | `dictate-mode` | `toggle` · `hold` · `hybrid` | `toggle` | LocalVoice.app: how `dictate` behaves |
 | `hotkey` | `<modifier>,<taps>` | `ctrl,3` | The recording toggle gesture (and `dictate`'s fallback) |
-| `language` | `de` · `en` · `auto` | `de` | The service run without the app only: transcription language |
 | `language.<model-id>` | `auto` · `de` · `en` | `auto` | Dictation language for Whisper, Nemotron or Qwen3-ASR |
 | `mic-standby` | `on` · `off` | `off` | Keep the microphone open while idle |
 | `microphone` | `built-in` · `system` · name | `built-in` | Which microphone records |
@@ -79,11 +80,10 @@ Settings writes the right name for you.
 A key combination needs ⌘, ⌥ or ⌃ unless it is a function key: a plain or
 Shift-only key would fire while typing. It is a system-wide hotkey: macOS hands
 it to LocalVoice instead of the app in front. Return, Esc and ⌥Esc are not available:
-during a recording Return and Esc insert and discard, and ⌥Esc quits
-LocalVoice. A value Settings would refuse is ignored, as if it were missing. Without
-`dictate`, LocalVoice uses `hotkey`; choosing a tap gesture in Settings writes
-both. The service's own listener — used only when it runs without the app —
-understands tap gestures only, and keeps `hotkey` otherwise.
+during a recording Return and Esc insert and discard, and ⌥Esc stops
+dictation (Restart in the menu brings it back). A value Settings would refuse is
+ignored, as if it were missing. Without `dictate`, LocalVoice uses `hotkey`;
+choosing a tap gesture in Settings writes both.
 
 ### `dictate-mode`
 
@@ -106,14 +106,15 @@ the engine helper once (a few seconds the first time, while Core ML compiles
 the model for that language; then about a tenth of a second).
 Choices for Whisper, Nemotron and Qwen3-ASR are stored per model (for example,
 `language.whisper-turbo-q5 = de`) and apply to the next dictation. Parakeet
-does not accept a language hint. The global `language` key is read only by
-the service when it runs without the app, which supports:
+does not accept a language hint. The values:
 
 - `de` / `en` — transcribe everything as German / English.
 - `auto` — Whisper detects the language per recording, deliberately restricted
   to the German/English pair (the full 99-language ranking readily mistakes
   German for Dutch). It decides on the first 30 seconds and keeps that choice
   for the rest of the recording.
+
+The global `language` key of earlier versions is no longer read.
 
 ### `microphone`
 
@@ -202,7 +203,7 @@ delays the actual transcription.
 
 By default the microphone opens when a recording starts and is released the
 moment it ends, so the macOS indicator tracks dictation exactly. `on` keeps
-the stream open while the service runs: recording starts become instant, at
+the stream open while dictation is on: recording starts become instant, at
 the price of an always-lit indicator. Idle audio is held only as a rolling
 0.45 s in memory and never stored or sent anywhere. Details:
 [usage.md](usage.md#microphone-standby).

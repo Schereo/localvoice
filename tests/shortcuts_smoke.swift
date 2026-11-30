@@ -120,52 +120,52 @@ struct ShortcutsSmoke {
         check(DictationShortcut.mode() == .toggle, "unknown mode toggles")
 
         var hold = DictationPress(mode: .hold)
-        check(hold.pressed(at: 0) == "start", "hold: press starts")
-        check(hold.released(at: 0.1, clean: true) == "stop", "hold: even a short release stops")
+        check(hold.pressed(at: 0) == .start, "hold: press starts")
+        check(hold.released(at: 0.1, clean: true) == .stop, "hold: even a short release stops")
         _ = hold.pressed(at: 1)
-        check(hold.released(at: 2, clean: false) == "cancel", "hold: an unclean release cancels, queued")
+        check(hold.released(at: 2, clean: false) == .cancel, "hold: an unclean release cancels, queued")
         check(hold.released(at: 3, clean: true) == nil, "a stray release does nothing")
         _ = hold.pressed(at: 4)
-        check(hold.settle() == "stop" && hold.released(at: 5, clean: true) == nil,
+        check(hold.settle() == .stop && hold.released(at: 5, clean: true) == nil,
               "hold: cut off from its release, it stops then")
 
         var hybrid = DictationPress(mode: .hybrid)
-        check(hybrid.pressed(at: 0) == "start", "hybrid: press starts")
+        check(hybrid.pressed(at: 0) == .start, "hybrid: press starts")
         check(hybrid.released(at: 0.2, clean: true) == nil, "hybrid: a short press latches")
         hybrid.recordingStarted()
-        check(hybrid.pressed(at: 5) == "stop", "hybrid: the next press inserts")
+        check(hybrid.pressed(at: 5) == .stop, "hybrid: the next press inserts")
         check(hybrid.released(at: 5.1, clean: true) == nil, "its release is ignored")
-        check(hybrid.pressed(at: 5.2) == "start", "a press before recording 0 starts the next one")
+        check(hybrid.pressed(at: 5.2) == .start, "a press before recording 0 starts the next one")
         hybrid.recordingEnded()  // the earlier recording's end: not this press's
         check(hybrid.released(at: 5.3, clean: true) == nil, "short again: latched")
         hybrid.recordingStarted()
-        check(hybrid.pressed(at: 6) == "stop", "the latch survived the earlier recording 0")
+        check(hybrid.pressed(at: 6) == .stop, "the latch survived the earlier recording 0")
         _ = hybrid.released(at: 6.1, clean: true)
-        check(hybrid.pressed(at: 9) == "start", "hybrid: press starts again")
-        check(hybrid.released(at: 10, clean: true) == "stop", "hybrid: a long press was hold-to-talk")
+        check(hybrid.pressed(at: 9) == .start, "hybrid: press starts again")
+        check(hybrid.released(at: 10, clean: true) == .stop, "hybrid: a long press was hold-to-talk")
         _ = hybrid.pressed(at: 11)
         _ = hybrid.released(at: 11.1, clean: true)
         hybrid.recordingStarted()
         hybrid.recordingEnded()  // Esc while latched
-        check(hybrid.pressed(at: 12) == "start", "hybrid: after Esc a press starts anew")
+        check(hybrid.pressed(at: 12) == .start, "hybrid: after Esc a press starts anew")
         _ = hybrid.released(at: 12.1, clean: true)
         hybrid.startFailed()  // the microphone did not open
-        check(hybrid.pressed(at: 13) == "start", "hybrid: after a failed start a press starts anew")
+        check(hybrid.pressed(at: 13) == .start, "hybrid: after a failed start a press starts anew")
         _ = hybrid.released(at: 13.1, clean: true)
         hybrid.recordingStarted()
         check(hybrid.pressed(at: 14, deferStop: true) == nil, "hybrid chord: latched, the press waits")
         check(hybrid.released(at: 14.1, clean: false) == nil, "⌃⌘Q keeps the recording")
-        check(hybrid.pressed(at: 15, deferStop: true) == nil && hybrid.released(at: 15.1, clean: true) == "stop",
+        check(hybrid.pressed(at: 15, deferStop: true) == nil && hybrid.released(at: 15.1, clean: true) == .stop,
               "a clean release inserts")
 
         _ = hybrid.pressed(at: 20)
         hybrid.recordingStarted()
         hybrid.recordingEnded()  // Esc while held
-        check(hybrid.released(at: 20.1, clean: true) == nil && hybrid.pressed(at: 21) == "start",
+        check(hybrid.released(at: 20.1, clean: true) == nil && hybrid.pressed(at: 21) == .start,
               "hybrid: Esc while held leaves no latch")
 
         var toggle = DictationPress(mode: .toggle)
-        check(toggle.pressed(at: 0) == "toggle" && toggle.released(at: 1, clean: true) == nil,
+        check(toggle.pressed(at: 0) == .toggle && toggle.released(at: 1, clean: true) == nil,
               "toggle: press toggles, release is nothing")
 
         var counter = ModifierTapCounter(hotkey: .standard)
@@ -181,35 +181,32 @@ struct ShortcutsSmoke {
         _ = counter.press(isTapKey: true, at: 1.8)
         check(counter.press(isTapKey: true, at: 1.9), "three clean taps fire")
 
-        var lines: [String] = []
-        var closed = false
-        guard let channel = ServiceChannel(onLine: { lines.append($0) }, onClose: { closed = true }) else {
-            check(false, "socketpair failed")
-            return
-        }
-        let service = channel.childEnd.fileDescriptor
-        func serviceWrite(_ text: String) {
-            let bytes = Array(text.utf8)
-            _ = bytes.withUnsafeBytes { write(service, $0.baseAddress, $0.count) }
-        }
-        serviceWrite("ready\nrecording ")
-        serviceWrite("1\n")
-        spin { lines.count == 2 }
-        check(lines == ["ready", "recording 1"], "lines are reassembled: \(lines)")
-
-        channel.send("toggle")
-        var buffer = [UInt8](repeating: 0, count: 64)
-        let count = buffer.withUnsafeMutableBytes { read(service, $0.baseAddress, $0.count) }
-        check(count > 0 && String(decoding: buffer[..<count], as: UTF8.self) == "toggle\n", "command reaches the service")
-
-        // The service exiting closes its end: the app hears EOF.
-        let peer = dup(service)
-        channel.childStarted()
-        check(!closed, "closing the app's copy of the child end is not EOF")
-        close(peer)
-        spin { closed }
-        check(closed, "EOF reports the service gone")
-        channel.send("toggle")  // after close: a no-op, and no SIGPIPE
+        // The controller hands its commands to dictation directly, and only once the
+        // model is ready; the recording events keep its press state in step.
+        config["dictate"] = "alt+space"
+        config["dictate-mode"] = "hold"
+        let controller = ShortcutController()
+        var performed: [DictationCommand] = []
+        controller.perform = { performed.append($0) }
+        controller.dictationShortcut(pressed: true)
+        controller.dictationShortcut(pressed: false)
+        check(performed.isEmpty, "nothing reaches dictation before it is ready")
+        controller.dictation(.ready)
+        controller.dictationShortcut(pressed: true)
+        controller.dictation(.recording(true))
+        controller.dictationShortcut(pressed: false)
+        check(performed == [.start, .stop], "hold: start, then stop: \(performed)")
+        controller.dictation(.recording(false))
+        controller.dictationShortcut(pressed: true)
+        controller.dictation(.idle)
+        controller.dictationShortcut(pressed: false)
+        check(performed == [.start, .stop, .start], "a failed start leaves the release nothing to end: \(performed)")
+        controller.dictationShortcut(pressed: true)
+        controller.dictationShortcut(pressed: false, clean: false)
+        check(performed.last == .cancel, "an unclean release cancels: \(performed)")
+        controller.dictation(.stopped)
+        controller.dictationShortcut(pressed: true)
+        check(performed.count == 5, "nothing reaches dictation once it stopped")
         print("shortcuts smoke: ok")
     }
 }

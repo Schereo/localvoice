@@ -1011,13 +1011,19 @@ final class OverlayController: NSObject {
     private static let controlBandHeight: CGFloat = 44
 
     var isVisible: Bool { !isStandby }
+    private let readsCommands: Bool
+    /// Called once a pill that is not reusable has closed.
+    var onClosed: (() -> Void)?
 
     convenience init(embedded: Bool) {
         self.init(application: nil, launchMode: "standby", embedded: embedded)
     }
 
-    init(application: NSApplication?, launchMode: String, embedded: Bool = false) {
+    /// `readsCommands: false`: a status pill shown from inside the app, which reads no
+    /// stdin and only runs its course.
+    init(application: NSApplication?, launchMode: String, embedded: Bool = false, readsCommands: Bool = true) {
         self.application = application
+        self.readsCommands = readsCommands
         self.embedded = embedded
         self.reusable = embedded || launchMode == "standby"
 
@@ -1118,7 +1124,7 @@ final class OverlayController: NSObject {
             // instead of after a process launch (~0.15-0.25 s).
             isStandby = true
             hudView.stopAnimating()
-            if !embedded {
+            if !embedded && readsCommands {
                 startReadingCommands()
             }
             return
@@ -1144,7 +1150,7 @@ final class OverlayController: NSObject {
                     hudView.setProgress(nil)
                 }
             }
-            startReadingCommands()
+            if readsCommands { startReadingCommands() }
         }
     }
 
@@ -1710,8 +1716,24 @@ final class OverlayController: NSObject {
         growTimer = nil
         grow(to: seedSize, duration: 0.26, collapse: true) { [weak self] in
             self?.panel.alphaValue = 0
+            self?.panel.orderOut(nil)
+            self?.onClosed?()
             self?.application?.terminate(nil)
         }
+    }
+
+    /// Status pills shown from inside the app, kept until they have closed.
+    private static var statusPills: [ObjectIdentifier: OverlayController] = [:]
+
+    /// A short-lived pill beside the recording one: "empty" with a detail when a start
+    /// failed, "error" when the watchdog found dictation wedged. It closes by itself.
+    static func showStatus(_ mode: String, detail: String?) {
+        let pill = OverlayController(application: nil, launchMode: mode, readsCommands: false)
+        let key = ObjectIdentifier(pill)
+        statusPills[key] = pill
+        pill.onClosed = { statusPills[key] = nil }
+        if let detail { pill.handleCommand("detail \(detail)") }
+        if mode != "error" { pill.handleCommand("state \(mode)") }
     }
 }
 

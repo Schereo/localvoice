@@ -5,9 +5,9 @@ All notable changes to LocalVoice are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Versions refer to LocalVoice itself. The ctrlSPEAK release the patch set is
-built against is pinned separately, in `UPSTREAM_VERSION` in
-`scripts/build-app.py`, and moves on its own schedule.
+Versions refer to LocalVoice itself. Up to 1.5 the dictation service was a
+patched copy of ctrlSPEAK 1.8.0 on a bundled Python runtime; since then the app
+does it in Swift.
 
 ## [Unreleased]
 
@@ -33,6 +33,44 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
 
 ### Changed
 
+- Dictation runs in the app, in Swift, and no Python process runs at all: the
+  shortcuts hand their commands to the recording state machine directly, the
+  app drives the microphone helper, runs Silero VAD v6.2.1 itself (same
+  weights, the same speech decisions as the NumPy version on every block of
+  the benchmark recordings), cuts the segments, talks to the engine helper,
+  inserts the text and drives the pill in-process. The rules are the
+  service's: the 0.45 s onset roll, 512-sample VAD blocks with the 0.012 RMS
+  fallback, the one-second silence cut, the decode at each pause and its
+  reuse, the live preview, the queued stop and cancel of hold to talk,
+  media pause beside the microphone open, idle unload with a background
+  reload. The bundle has no Python runtime, no ctrlSPEAK copy and no
+  `run-ctrlspeak`, and drops the `ctrlspeak-overlay` helper: the dev build
+  is 155 MB instead of 201 MB. The engine helper and the microphone helper
+  stay separate processes (the microphone because CoreAudio's teardown
+  deadlock cannot be broken from inside the process, in Swift either; see
+  [how it works](docs/how-it-works.md#the-microphone-lives-in-its-own-process)).
+- After a paste the clipboard gets back what it held before, one second
+  later and only if nothing else was copied meanwhile. The transcript used to
+  stay on the clipboard; it still does when no text field can take it
+  ("Copied").
+- ⌥Esc stops dictation without opening the Model Library with a "could not
+  start" error; **Restart** in the menu turns it back on.
+- A wedged dictation (a command stuck for 90 s) no longer ends a process:
+  the app shows the pill, ends the microphone and engine helpers and starts
+  dictation afresh, once; a second wedge right after shows the start error.
+- Settings are read where dictation uses them, so a `defaults write` of the
+  vocabulary, language, sounds, media pause or live preview applies from the
+  next recording, not only after a relaunch. The global `language` key, read
+  only by the service when it ran without the app, is no longer read.
+- Without Input Monitoring (no event tap), key-combination hotkeys still work
+  through Carbon; there is no pynput listener to fall back to for tap
+  gestures and modifier chords any more.
+- `build-dev-app.py` always builds the portable app (`--portable` and
+  `--python` are gone); `build-app.sh` needs only the engine build, a
+  deployment target and optionally the Silero weights, and `--verify` refuses
+  a bundle with Python in it. `scripts/localvoice-transcribe.swift` replaces
+  `smoke-model.py` and `smoke-parakeet.py`. Dev builds can run a whole
+  dictation from a WAV file without permissions (`LOCALVOICE_TEST_WAV`).
 - Whisper runs natively on [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
   v1.9.6 (ggml on Metal, built from source into the engine helper) instead of
   mlx-whisper in Python. The models are new downloads: whisper.cpp's ggml
@@ -88,6 +126,14 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   streaming model, which was the least accurate for German. A saved choice of
   either opens the Models section once to pick another; their files stay in
   `~/Library/Application Support/LocalVoice/Models/` until removed by hand.
+- The Python dictation service (`patches/ctrlspeak-1.8.0`), the bundled
+  Python runtime and everything that built or verified it (`build-runtime`,
+  the runtime archive and its pins, the ctrlSPEAK source archive and
+  `UPSTREAM_VERSION`, the Python entitlements), `run-ctrlspeak`, the command
+  channel between app and service (`LOCALVOICE_SETTINGS`, `set`, the
+  `LOCALVOICE_*` start environment), the overlay socket, the session lock
+  file and the ready file. The Python tests are ported to Swift test
+  executables that `check.sh` runs; the Python build and release tools stay.
 - `mlx`, `mlx-whisper`, `tiktoken` and the packages only they needed
   (`regex`, `more-itertools`, `tqdm`) are no longer in the bundled runtime;
   no model runs in Python any more.

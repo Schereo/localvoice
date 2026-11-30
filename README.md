@@ -17,7 +17,7 @@
 
 ## Why
 
-LocalVoice runs **Whisper Large V3 Turbo**, **Parakeet**, **Nemotron Unified** and **Qwen3-ASR** on your Mac for free. Dictation audio and text are processed locally. The private app's Model Library contacts Hugging Face only when you request a model download, and the app looks for updates on GitHub once a day (Settings › General › Updates turns that off). Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak), with a native recording pill, automatic speech recognition, and a configurable hotkey.
+LocalVoice runs **Whisper Large V3 Turbo**, **Parakeet**, **Nemotron Unified** and **Qwen3-ASR** on your Mac for free. Dictation audio and text are processed locally. The private app's Model Library contacts Hugging Face only when you request a model download, and the app looks for updates on GitHub once a day (Settings › General › Updates turns that off). A native Swift app with no Python inside, a recording pill, automatic speech recognition and a configurable hotkey; its dictation logic began as [ctrlSPEAK](https://github.com/patelnav/ctrlspeak).
 
 ## Install
 
@@ -31,7 +31,7 @@ Requires an Apple Silicon Mac with macOS 15 or later. The cask lives in [Schereo
 
 Releases after 1.3.0 update themselves: a new version shows up in the menu bar menu and under **Settings › General › Updates**, and installs in place, usually as a patch of a few MB. Permissions, models and settings stay. LocalVoice checks GitHub once a day; **Check for Updates…** looks right away, and the switch under **Settings › General › Updates** turns the daily check off. More: [In-app updates](docs/setup.md#in-app-updates).
 
-To build it yourself: the private ARM64 app is staged with [`scripts/build-app.sh`](scripts/build-app.sh). It keeps its runtime inside the app and does not use or change Homebrew on the target Mac. Build the [engine helper](docs/development-checks.md#engine-helper-nvidia-and-qwen3-asr) to include the NVIDIA models and Qwen3-ASR. In the app, use **Models…** to download or select a model, **Set Up Permissions…** to enable dictation, and optionally **Launch at Login**. See [Setup](docs/setup.md) for build inputs and release checks.
+To build it yourself: build the [engine helper](docs/development-checks.md#engine-helper) with `scripts/build-engine.sh`, then stage the ARM64 app with [`scripts/build-app.sh`](scripts/build-app.sh) (or a test build with `scripts/build-dev-app.py`). The app is native code throughout and does not use or change Homebrew on the target Mac. In the app, use **Models…** to download or select a model, **Set Up Permissions…** to enable dictation, and optionally **Launch at Login**. See [Setup](docs/setup.md) for build inputs and release checks.
 
 ## Use
 
@@ -49,11 +49,11 @@ For the private app, disable **Launch at Login**, quit LocalVoice, and move the 
 - **[docs/setup.md](docs/setup.md)** — building the app, permissions, releases and in-app updates, uninstall
 - **[docs/configuration.md](docs/configuration.md)** — every setting and its `defaults` key
 - **[docs/usage.md](docs/usage.md)** — keys, language modes, insertion behaviour
-- **[docs/how-it-works.md](docs/how-it-works.md)** — architecture: app identity, pill protocol, download pipeline, onset buffer
+- **[docs/how-it-works.md](docs/how-it-works.md)** — architecture: one native app and its two helpers, shortcuts, pill protocol, engine, download pipeline, onset buffer
 - **[docs/development-checks.md](docs/development-checks.md)** — automated checks, UI preview, offline model smoke test
 - **[docs/adding-a-language.md](docs/adding-a-language.md)** — how to add a third language beyond DE/EN
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — project layout and how to hack on it
 
 ## Credits & license
 
-Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel (MIT), [Whisper Large V3 Turbo](https://huggingface.co/openai/whisper-large-v3-turbo) by OpenAI, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) by the ggml authors, [speech-swift](https://github.com/soniqo/speech-swift), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) by Alibaba's Qwen team and NVIDIA's [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Nemotron](https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b) models. MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Dictation logic and sounds derived from [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel (MIT); built with [Whisper Large V3 Turbo](https://huggingface.co/openai/whisper-large-v3-turbo) by OpenAI, [whisper.cpp](https://github.com/ggml-org/whisper.cpp) by the ggml authors, [speech-swift](https://github.com/soniqo/speech-swift) [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) by Alibaba's Qwen team and NVIDIA's [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Nemotron](https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b) models. MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

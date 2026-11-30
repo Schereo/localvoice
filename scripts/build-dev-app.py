@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Build an ad-hoc-signed test app.
-
-By default the runtime remains under build/dev and the app only works on the
-machine that built it. With --portable, a pinned standalone CPython is embedded
-in the app so the bundle can be zipped and run on another Apple Silicon Mac
-(this is what CI publishes as a dev release).
+"""Build an ad-hoc-signed test app (portable: it runs on any Apple Silicon Mac
+with macOS 15, and is what CI publishes as a dev release).
 
 Every build embeds Sparkle.framework (scripts/fetch-sparkle.sh). Only with
 --feed-url does the app get an update feed and the key that update archives
-must be signed with; without it the updater stays off."""
+must be signed with; without it the updater stays off. Builds under any
+identity but the release one (com.localvoice.app, as build.yml builds tags) are
+dev builds: they honour LOCALVOICE_DATA_DIR and LOCALVOICE_MODELS_DIR, so they
+run beside the installed app, and LOCALVOICE_TEST_WAV
+(src/localvoice-dev-seam.swift). A release-identity build has none of them."""
 
 import argparse
 import hashlib
@@ -30,23 +30,6 @@ staging = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(staging)
 
 
-# Whisper, Parakeet, Nemotron and Qwen3-ASR run in the native engine helper, so the
-# Python runtime carries no inference package: numpy (VAD and audio) and the macOS
-# input and UI glue. Models are downloaded by the app (src/localvoice-model-store.swift).
-# Audio capture uses native ctrlspeak-mic, beeps use NSSound, and the service runs
-# headless — so sounddevice, soundfile, textual, pygments, and rich are omitted too.
-DEPENDENCIES = [
-    "numpy",
-    "pynput", "pyperclip",
-    "pyobjc-framework-Cocoa", "pyobjc-framework-Quartz",
-    "pyobjc-framework-ApplicationServices", "pyobjc-framework-CoreText",
-]
-# Relocatable CPython for --portable (astral-sh/python-build-standalone).
-STANDALONE_PYTHON = (
-    "https://github.com/astral-sh/python-build-standalone/releases/download/20250918/"
-    "cpython-3.11.13%2B20250918-aarch64-apple-darwin-install_only.tar.gz"
-)
-STANDALONE_PYTHON_SHA256 = "dcd46cddff1501b65edbcc6a2b2e11ad5f81cf56d3ce82b50ed9d817f102161d"
 # Public half of the EdDSA key that signs update archives and delta patches (see
 # docs/setup.md, "In-app updates"). The private half is the SPARKLE_ED_PRIVATE_KEY
 # secret of the `release` environment. Changing it strands every installed copy:
@@ -54,71 +37,19 @@ STANDALONE_PYTHON_SHA256 = "dcd46cddff1501b65edbcc6a2b2e11ad5f81cf56d3ce82b50ed9
 SPARKLE_PUBLIC_KEY = "BWe3PVy/ap6CRQquFjr+TiR8+1UXLHb5gxoBpvyPBnM="
 # Parts of Sparkle.framework a non-sandboxed app never uses at run time.
 SPARKLE_UNUSED = ("XPCServices", "Headers", "PrivateHeaders", "Modules")
+# The identity of tagged releases (build.yml's release channel). Only other identities,
+# such as the dev pre-releases' com.localvoice.dev, get the dev-only overrides.
+RELEASE_IDENTIFIER = staging.SERVICE_ID
 
 
-def pip_install(python):
-    base = [
-        str(python), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
-        "--no-cache-dir", "install", "--only-binary=:all:", "--no-compile",
-    ]
-    subprocess.run([*base, *DEPENDENCIES], check=True)
-
-
-def prune_embedded_runtime(runtime):
-    """Strip build tools, bytecode caches, test suites, Tcl/Tk, and C headers
-    that the headless LocalVoice runtime never imports."""
-    lib = runtime / "lib"
-    pylib = lib / "python3.11"
-    site = pylib / "site-packages"
-
-    def drop(path):
-        if path.is_symlink() or path.is_file():
-            path.unlink(missing_ok=True)
-        elif path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-
-    # Bytecode caches (~50 MB uncompressed).
-    for cache in list(runtime.rglob("__pycache__")):
-        drop(cache)
-    for pyc in list(runtime.rglob("*.pyc")) + list(runtime.rglob("*.pyo")):
-        drop(pyc)
-
-    # Packaging/build tools not needed at runtime (~18 MB).
-    for pattern in ("pip", "pip-*", "setuptools", "setuptools-*", "wheel", "wheel-*",
-                    "build", "build-*", "pkg_resources", "_distutils_hack*", "distutils-precedence.pth"):
-        for match in site.glob(pattern):
-            drop(match)
-    drop(pylib / "ensurepip")
-
-    # Test suites inside packages and stdlib (~17 MB).
-    drop(pylib / "test")
-    for test_dir in list(site.rglob("*")):
-        if test_dir.is_dir() and test_dir.name in {"tests", "test", "testing"}:
-            drop(test_dir)
-
-    # Unused GUI/doc/header trees (~15 MB).
-    for rel in (
-        "include",
-        "share",
-        "lib/python3.11/idlelib",
-        "lib/python3.11/tkinter",
-        "lib/python3.11/lib2to3",
-        "lib/python3.11/pydoc_data",
-        "lib/python3.11/turtledemo",
-        "lib/python3.11/turtle.py",
-        "lib/python3.11/distutils",
-    ):
-        drop(runtime / rel)
-    for pattern in ("tcl*", "tk*", "itcl*", "libtcl*", "libtk*", "tdbc*", "thread*"):
-        for match in lib.glob(pattern):
-            drop(match)
-    # Remove unused console scripts in bin/ (keep python binaries/symlinks).
-    bin_dir = runtime / "bin"
-    if bin_dir.is_dir():
-        keep = {"python3.11", "python3", "python", "ffmpeg"}
-        for item in bin_dir.iterdir():
-            if item.name not in keep:
-                drop(item)
+def swift_flags(bundle_identifier):
+    """Compiler flags for the app executable. LOCALVOICE_DEV_BUILD turns on what a dev
+    build honours (LOCALVOICE_DATA_DIR, LOCALVOICE_MODELS_DIR, LOCALVOICE_TEST_WAV);
+    a build under the release identity never gets it."""
+    flags = ["-parse-as-library", "-D", "OVERLAY_EMBEDDED"]
+    if bundle_identifier != RELEASE_IDENTIFIER:
+        flags += ["-D", "LOCALVOICE_DEV_BUILD"]
+    return flags
 
 
 def fetch_checked(url, path, digest, limit):
@@ -168,6 +99,17 @@ def update_keys(feed_url):
     }
 
 
+# The environment variables only a dev build reads.
+DEV_OVERRIDES = ("LOCALVOICE_DATA_DIR", "LOCALVOICE_MODELS_DIR", "LOCALVOICE_TEST_WAV",
+                 "LOCALVOICE_TEST_RESULT", "LOCALVOICE_TEST_QUIT")
+
+
+def dev_overrides(executable):
+    """The dev-only variables named in a built executable."""
+    data = Path(executable).read_bytes()
+    return [name for name in DEV_OVERRIDES if name.encode() in data]
+
+
 def engine_path(option):
     """localvoice-engine in the layout scripts/build-engine.sh stages (its dist/ folder)."""
     if option:
@@ -199,15 +141,11 @@ def embed_engine(engine, helpers, legal):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", default=shutil.which("python3.11"),
-                        help="existing ARM64 Python 3.11 (not installed by this script)")
     parser.add_argument("--engine", type=Path,
                         help="reuse localvoice-engine from build-engine.sh's dist/ folder")
     parser.add_argument("--output", default="LocalVoice.app", help="app bundle name inside build/dev")
     parser.add_argument("--bundle-identifier", default="com.localvoice.dev")
     parser.add_argument("--display-name", default="LocalVoice Test")
-    parser.add_argument("--portable", action="store_true",
-                        help="embed a pinned standalone Python so the app runs on other Macs")
     parser.add_argument("--version", default="1.0", help="CFBundleShortVersionString")
     parser.add_argument("--build-number", default="1", help="CFBundleVersion")
     parser.add_argument("--feed-url", help="Sparkle appcast URL; turns on in-app updates")
@@ -217,8 +155,6 @@ def main():
     args = parser.parse_args()
     if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
         parser.error("Apple Silicon macOS is required.")
-    if not args.portable and not args.python:
-        parser.error("An existing Python 3.11 is required (or pass --portable).")
     for value in (args.version, args.build_number):
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", value):
             parser.error(f"Expected a dotted numeric version, got {value!r}.")
@@ -235,22 +171,6 @@ def main():
     staging.require(destination.resolve() == destination, "Expected a physical build/dev directory.")
     staging.require(not app.exists(), f"App already exists: {app}; move it out of the build directory before rebuilding.")
     destination.mkdir(parents=True, exist_ok=True)
-    if args.portable:
-        standalone = fetch_checked(
-            STANDALONE_PYTHON, destination / "cpython-3.11-standalone.tar.gz",
-            STANDALONE_PYTHON_SHA256, 64 * 1024 * 1024,
-        )
-    else:
-        runtime = destination / "venv"
-        python = runtime / "bin/python3.11"
-        if not python.is_file():
-            subprocess.run([args.python, "-I", "-m", "venv", str(runtime)], check=True)
-        print("Installing binary dependencies into build/dev/venv (no system packages changed)…", flush=True)
-        pip_install(python)
-    archive = fetch_checked(
-        "https://codeload.github.com/patelnav/ctrlspeak/tar.gz/refs/tags/v1.8.0",
-        destination / "ctrlspeak-1.8.0.tar.gz", staging.UPSTREAM_SHA256, 10 * 1024 * 1024,
-    )
     vad = fetch_checked(
         "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1/src/silero_vad/data/silero_vad.jit",
         destination / "silero_vad.jit", staging.VAD_SHA256, 2_272_526,
@@ -265,56 +185,37 @@ def main():
         resources = bundle / "Contents/Resources"
         helpers = bundle / "Contents/Helpers"
         macos = bundle / "Contents/MacOS"
-        for folder in (resources / "Legal", helpers, macos):
+        legal = resources / "Legal"
+        for folder in (legal, helpers, macos):
             folder.mkdir(parents=True)
-        # This is not a distribution: upstream v1.8.0 references MIT in its
-        # README but omits the linked license file from the tagged archive.
-        staging.copy_source(archive, scratch, resources / "ctrlspeak", resources / "Legal",
-                            require_license=False)
         shutil.copy2(vad, resources / "silero_vad.jit")
-        embed_engine(engine, helpers, resources / "Legal")
-        if args.portable:
-            embedded = resources / "runtime"
-            embedded.mkdir()
-            subprocess.run(["/usr/bin/tar", "-xzf", str(standalone), "--strip-components", "1",
-                            "-C", str(embedded)], check=True)
-            print("Installing binary dependencies into the embedded runtime…", flush=True)
-            pip_install(embedded / "bin/python3.11")
-            prune_embedded_runtime(embedded)
+        for name in staging.SOUNDS:
+            shutil.copy2(ROOT / "assets/sounds" / name, resources / name)
+        for name in ("LICENSE", "NOTICE.md"):
+            shutil.copy2(ROOT / name, legal / f"LocalVoice-{name}")
+        shutil.copy2(ROOT / "assets/licenses/ctrlSPEAK-LICENSE", legal / "ctrlSPEAK-LICENSE")
+        embed_engine(engine, helpers, legal)
 
         swift = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macosx15.0",
                  "-module-cache-path", str(scratch / "module-cache")]
         embed_sparkle(sparkle, bundle / "Contents/Frameworks")
-        # LOCALVOICE_DEV_BUILD: honour LOCALVOICE_DATA_DIR (never in release builds).
-        subprocess.run([*swift, "-parse-as-library", "-D", "OVERLAY_EMBEDDED", "-D", "LOCALVOICE_DEV_BUILD", "-F", str(sparkle), "-framework", "Sparkle",
+        subprocess.run([*swift, *swift_flags(args.bundle_identifier), "-F", str(sparkle), "-framework", "Sparkle",
                         "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
-                        str(ROOT / "src/ctrlspeak-launcher.swift"), str(ROOT / "src/localvoice-model-library.swift"),
-                        str(ROOT / "src/localvoice-model-catalog.swift"), str(ROOT / "src/localvoice-model-store.swift"),
-                        str(ROOT / "src/localvoice-updater.swift"), str(ROOT / "src/localvoice-shortcuts.swift"),
-                        str(ROOT / "src/localvoice-shortcut-recorder.swift"), str(ROOT / "src/ctrlspeak-overlay.swift"),
+                        *(str(path) for path in staging.app_sources()),
                         "-o", str(macos / "LocalVoice")], check=True)
         # The updater code compiles to a stub when Sparkle cannot be imported; refuse that build.
         links = subprocess.check_output(["/usr/bin/otool", "-L", str(macos / "LocalVoice")], text=True)
         staging.require("@rpath/Sparkle.framework/" in links, "The launcher does not link Sparkle.")
-        subprocess.run([*swift, str(ROOT / "src/ctrlspeak-overlay.swift"),
-                         "-o", str(helpers / "ctrlspeak-overlay")], check=True)
+        if args.bundle_identifier == RELEASE_IDENTIFIER:
+            staging.require(not dev_overrides(macos / "LocalVoice"),
+                            "A release build must not contain the dev-only overrides.")
         subprocess.run([*swift, str(ROOT / "src/ctrlspeak-mic.swift"),
-                         "-o", str(helpers / "ctrlspeak-mic")], check=True)
+                        "-o", str(helpers / "ctrlspeak-mic")], check=True)
         icon_generator = scratch / "ctrlspeak-icon"
         subprocess.run([*swift, str(ROOT / "src/ctrlspeak-icon.swift"),
                         "-o", str(icon_generator)], check=True)
         staging.install_app_icon(icon_generator, scratch, resources)
-        wrapper = resources / "run-ctrlspeak"
-        runtime_prefix = 'RUNTIME="$RESOURCES/runtime"'
-        original = (ROOT / "scripts/run-bundled-ctrlspeak.sh").read_text()
-        staging.require(runtime_prefix in original, "Unexpected bundled runner layout.")
-        if args.portable:
-            # The embedded runtime sits where the release layout expects it.
-            wrapper.write_text(original)
-        else:
-            wrapper.write_text(original.replace(runtime_prefix, f"RUNTIME={shlex.quote(str(runtime))}", 1))
-        wrapper.chmod(0o755)
-        (resources / "launch.conf").write_text(staging.LAUNCH_CONFIG + staging.VAD_CONFIG + staging.ENGINE_CONFIG)
+        (resources / "launch.conf").write_text(staging.LAUNCH_CONFIG + staging.VAD_CONFIG)
         (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": args.bundle_identifier,
             "CFBundleExecutable": "LocalVoice",

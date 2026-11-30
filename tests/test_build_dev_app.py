@@ -44,6 +44,25 @@ class SparkleEmbeddingTests(unittest.TestCase):
         self.assertTrue((embedded / "Sparkle").is_symlink())
 
 
+class DevOverrideTests(unittest.TestCase):
+    def test_only_non_release_identities_get_the_dev_build_flag(self):
+        self.assertNotIn("LOCALVOICE_DEV_BUILD", build.swift_flags("com.localvoice.app"))
+        self.assertIn("LOCALVOICE_DEV_BUILD", build.swift_flags("com.localvoice.dev"))
+        self.assertIn("OVERLAY_EMBEDDED", build.swift_flags("com.localvoice.app"))
+
+    def test_release_identity_matches_the_workflow(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/build.yml").read_text()
+        self.assertIn(f"bundle_id={build.RELEASE_IDENTIFIER}", workflow)
+
+    def test_finds_overrides_in_an_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "LocalVoice"
+            binary.write_bytes(b"\0LOCALVOICE_DATA_DIR\0other\0")
+            self.assertEqual(build.dev_overrides(binary), ["LOCALVOICE_DATA_DIR"])
+            binary.write_bytes(b"nothing")
+            self.assertEqual(build.dev_overrides(binary), [])
+
+
 class UpdateKeyTests(unittest.TestCase):
     def test_no_feed_no_updater(self):
         self.assertEqual(build.update_keys(None), {})
@@ -57,48 +76,6 @@ class UpdateKeyTests(unittest.TestCase):
 
     def test_public_key_is_an_ed25519_key(self):
         self.assertEqual(len(base64.b64decode(build.SPARKLE_PUBLIC_KEY, validate=True)), 32)
-
-
-class RuntimePruningTests(unittest.TestCase):
-    def test_prunes_unused_runtime_bloat_and_keeps_core_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            rt = Path(tmp) / "runtime"
-            pylib = rt / "lib/python3.11"
-            site = pylib / "site-packages"
-            for rel in (
-                "bin/python3.11",
-                "bin/pip3",
-                "include/python3.11/Python.h",
-                "lib/tcl8.6/init.tcl",
-                "lib/libtk8.6.dylib",
-                "lib/python3.11/os.py",
-                "lib/python3.11/encodings/__init__.py",
-                "lib/python3.11/ensurepip/__init__.py",
-                "lib/python3.11/idlelib/idle.py",
-                "lib/python3.11/tkinter/__init__.py",
-                "lib/python3.11/site-packages/pip/__init__.py",
-                "lib/python3.11/site-packages/numpy/__init__.py",
-                "lib/python3.11/site-packages/numpy/tests/test_core.py",
-                "lib/python3.11/site-packages/numpy/__pycache__/__init__.cpython-311.pyc",
-            ):
-                p = rt / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("x")
-
-            build.prune_embedded_runtime(rt)
-
-            self.assertTrue((rt / "bin/python3.11").is_file())
-            self.assertTrue((pylib / "os.py").is_file())
-            self.assertTrue((pylib / "encodings/__init__.py").is_file())
-            self.assertTrue((site / "numpy/__init__.py").is_file())
-            for gone in (
-                "bin/pip3", "include", "lib/tcl8.6", "lib/libtk8.6.dylib",
-                "lib/python3.11/ensurepip", "lib/python3.11/idlelib",
-                "lib/python3.11/tkinter", "lib/python3.11/site-packages/pip",
-                "lib/python3.11/site-packages/numpy/tests",
-                "lib/python3.11/site-packages/numpy/__pycache__",
-            ):
-                self.assertFalse((rt / gone).exists(), f"{gone} should have been pruned")
 
 
 if __name__ == "__main__":
