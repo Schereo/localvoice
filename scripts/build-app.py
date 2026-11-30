@@ -51,13 +51,14 @@ ENTRYPOINTS = (
     f"{RUNTIME}/bin/python3.11",
     f"{RUNTIME}/bin/ffmpeg",
 )
+# Every speech model runs in the engine helper; Python only orchestrates dictation.
 REQUIRED_PACKAGES = {
-    "certifi", "mlx", "mlx-whisper", "numpy", "pynput",
+    "certifi", "numpy", "pynput",
     "pyobjc-core", "pyobjc-framework-applicationservices", "pyobjc-framework-cocoa",
-    "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip", "tqdm",
+    "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip",
 }
-# The Whisper backend relies on this exact release's loading and decoding behavior.
-PINNED_PACKAGES = {"mlx-whisper": "0.4.3"}
+# Packages LocalVoice needs at one exact release (none since Whisper left Python).
+PINNED_PACKAGES = {}
 MACH_MAGICS = set(bytes.fromhex(x) for x in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca",
     "cafebabf", "bfbafeca",

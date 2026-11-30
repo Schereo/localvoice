@@ -331,7 +331,6 @@ def produce(args, work):
         "lib/python3.11/turtledemo",
         "lib/python3.11/turtle.py",
         "lib/python3.11/test",
-        "lib/python3.11/site-packages/mlx/include",
     ):
         target = runtime / rel
         if target.is_symlink() or target.is_file():
