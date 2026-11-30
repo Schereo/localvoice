@@ -1,6 +1,6 @@
 # Development Checks
 
-Run `./scripts/check.sh` after a change. It checks shell and Python syntax, runs isolated tests, builds the AppKit code on Apple Silicon, and exercises the Model Library with a fake store. The test runner needs Python 3.9 or later; override it with `LOCALVOICE_CHECK_PYTHON=/path/to/python3` if needed. The check does not open the GUI, contact a model host, request permissions or touch the installed app.
+Run `./scripts/check.sh` after a change. It checks shell and Python syntax, runs isolated tests, builds the AppKit code on Apple Silicon, exercises the Model Library with a fake store, and tests the model store (`tests/model_store_tests.swift`) against a fake Hugging Face. The test runner needs Python 3.9 or later; override it with `LOCALVOICE_CHECK_PYTHON=/path/to/python3` if needed. The check does not open the GUI, contact a model host, request permissions or touch the installed app.
 
 ## Model Library Preview
 
@@ -42,7 +42,7 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 
 - Verify and relocate the staged bundle with `scripts/build-app.sh --verify`.
 - On a clean Apple Silicon install of the declared minimum macOS, run the signed build. Ensure it does not use Homebrew or enable login launch by default.
-- Test denied permissions, deferred onboarding, a missing model, and an interrupted or corrupt download. Confirm an existing cache is reused without a copy.
+- Test denied permissions, deferred onboarding, a missing model, and an interrupted, cancelled or corrupt download (a corrupt copy shows Download again and is repaired).
 - Check start/stop, cancellation, insertion and a successful and failed model switch. With networking disabled, restart and dictate using the installed model.
 - Check signing and notarization separately. Passing the staging verifier is not a release attestation.
 
@@ -52,11 +52,22 @@ Build the engine helper (`localvoice-engine`) with `scripts/build-engine.sh`; it
 
 Run `scripts/check-nvidia.sh --download /path/to/localvoice-engine` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the helper, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-engine` to skip the downloads.
 
-To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_ENGINE` to the built helper. Request `download parakeet-ultra` (or `parakeet-redux` / `nemotron-unified-0.6b`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
+To test without installing the app, build the store's command-line tool and point it at a fresh temporary directory and the built helper:
+
+```sh
+out="$(mktemp -d)"
+xcrun swiftc -O -parse-as-library src/localvoice-model-catalog.swift src/localvoice-model-store.swift \
+  scripts/localvoice-models.swift -o "$out/localvoice-models"
+export LOCALVOICE_MODELS_DIR="$(mktemp -d)" LOCALVOICE_ENGINE=/path/to/localvoice-engine
+"$out/localvoice-models" download parakeet-ultra   # or parakeet-redux / nemotron-unified-0.6b
+```
+
+It also has `status`, `resolve MODEL` (prints the verified directory) and `remove MODEL`; Ctrl-C cancels a download. Then run:
 
 ```sh
 python3 -I -B scripts/smoke-parakeet.py parakeet-ultra \
-  --worker "$LOCALVOICE_ENGINE" --wav speech-16k-mono.wav --expect "Guten Morgen"
+  --worker "$LOCALVOICE_ENGINE" --model-dir "$("$out/localvoice-models" resolve parakeet-ultra)" \
+  --wav speech-16k-mono.wav --expect "Guten Morgen"
 ```
 
 Run with network access blocked to verify the offline path. The test uses the app's store and worker bridge, not the microphone or pasteboard. The picker uses automatic language selection when Parakeet is active. To test Nemotron Unified, request `download nemotron-unified-0.6b` and use that ID in the same smoke test, optionally with `--language de|en|auto`; each language runs in its own worker.
