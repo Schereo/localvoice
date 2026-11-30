@@ -21,7 +21,11 @@ private struct LocalVoiceModels {
         let arguments = Array(CommandLine.arguments.dropFirst())
         let environment = ProcessInfo.processInfo.environment
         let engine = environment["LOCALVOICE_ENGINE"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-        let store = ModelStore(engine: engine)
+        // This tool always honours LOCALVOICE_MODELS_DIR; the app only in dev builds.
+        let directory = environment["LOCALVOICE_MODELS_DIR"].flatMap {
+            $0.isEmpty ? nil : URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        let store = ModelStore(directory: directory ?? ModelStore.defaultDirectory(), engine: engine)
         do {
             switch (arguments.first, arguments.count) {
             case ("status"?, 1):

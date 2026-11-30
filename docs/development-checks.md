@@ -30,14 +30,14 @@ The preview shows the Settings window on its own. It keeps its settings in a scr
 
 ## Dev Build Beside the Installed App
 
-The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py`, compiled with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, service state); together with `LOCALVOICE_MODELS_DIR` it runs beside the installed app without touching its models:
+The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py`, compiled with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, service state) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models:
 
 ```sh
 LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
   "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice"
 ```
 
-Release builds ignore `LOCALVOICE_DATA_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions.
+Release builds ignore both variables; `scripts/localvoice-models.swift` always honours `LOCALVOICE_MODELS_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions.
 
 ## Offline Model Smoke Test
 

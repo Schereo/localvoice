@@ -122,12 +122,15 @@ final class ModelStore: @unchecked Sendable {
         self.configuration = configuration
     }
 
-    /// `LOCALVOICE_MODELS_DIR` overrides ~/Library/Application Support/LocalVoice/Models
-    /// (development and test runs; the app's own store is never touched then).
+    /// ~/Library/Application Support/LocalVoice/Models. In dev builds (LOCALVOICE_DEV_BUILD)
+    /// `LOCALVOICE_MODELS_DIR` overrides it, so a test build never touches the app's store;
+    /// release builds ignore it.
     static func defaultDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+#if LOCALVOICE_DEV_BUILD
         if let override = environment["LOCALVOICE_MODELS_DIR"], !override.isEmpty {
             return URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
         }
+#endif
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LocalVoice/Models", isDirectory: true)
     }

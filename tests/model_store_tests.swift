@@ -271,6 +271,10 @@ private func testPublicCatalog(_ fixture: Fixture) throws {
         try expect(row.availabilityReason?.contains("not configured") == true, "\(row.id) must be unavailable")
     }
     try expect(!FileManager.default.fileExists(atPath: fixture.app.path), "status must not create the store")
+    // Compiled without LOCALVOICE_DEV_BUILD, like the release app: the override is ignored.
+    try expect(ModelStore.defaultDirectory(environment: ["LOCALVOICE_MODELS_DIR": fixture.root.path]).path
+               == FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/LocalVoice/Models",
+               "release builds must ignore LOCALVOICE_MODELS_DIR")
     for model in ModelCatalog.all {
         try expect(Set(model.assets.map(\.name)).count == model.assets.count, "\(model.id) has duplicate paths")
         try expect(model.revision.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,

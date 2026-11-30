@@ -79,6 +79,7 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   shows **Download** again, which repairs it. For development,
   `scripts/localvoice-models.swift` is the store on the command line;
   `smoke-model.py` and `smoke-parakeet.py` take `--model-dir`.
+  `LOCALVOICE_MODELS_DIR` now only works in dev builds (and in that tool).
 
 ### Removed
 
