@@ -7,7 +7,10 @@ per model in its **Models** section. Changes made in Settings apply at once.
 
 LocalVoice keeps these choices in its macOS user defaults (domain
 `com.localvoice.app`), except launch at login, which macOS keeps. Every value
-is a string, so you can read and change them in Terminal as well:
+is a string, so you can read and change them in Terminal as well. A dev build
+(**LocalVoice Test**, from a dev release or `scripts/build-dev-app.py`) has its
+own domain, `com.localvoice.dev`: use that name in the commands below when you
+are testing one, or the installed app's settings are what you change.
 
 ```sh
 defaults read com.localvoice.app                       # everything set so far
@@ -33,6 +36,7 @@ breaking anything.
 | `hotkey` | `<modifier>,<taps>` | `ctrl,3` | The recording toggle gesture (and `dictate`'s fallback) |
 | `language.<model-id>` | `auto` · `de` · `en` | `auto` | Dictation language for Whisper, Nemotron or Qwen3-ASR |
 | `mic-standby` | `on` · `off` | `off` | Keep the microphone open while idle |
+| `model` | a model ID (`whisper-turbo`, `whisper-turbo-q5`, `parakeet-ultra`, `parakeet-redux`, `nemotron-unified-0.6b`, `qwen3-asr-1.7b`) | none: Whisper Large V3 Turbo once installed | The model dictation starts with. **Settings › Models › Use** writes it once the model has loaded; a `defaults write` applies at the next launch and needs the model installed |
 | `microphone` | `built-in` · `system` · name | `built-in` | Which microphone records |
 | `menubar` | `on` · `off` | `on` | Show the menu bar icon |
 | `pause-media` | `on` · `off` | `off` | Pause Spotify/Music while recording |

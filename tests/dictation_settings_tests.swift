@@ -55,6 +55,38 @@ struct DictationSettingsTests {
                 try expectEqual(DictationSettings.parseVocabulary("東京、大阪，札幌 , ,"), ["東京", "大阪", "札幌"])
                 try expectEqual(DictationSettings.parseVocabulary("#hashtag, x"), ["#hashtag", "x"])
             }),
+            ("the selected model is a user default; an earlier build's file is taken over once", {
+                let suite = "com.localvoice.tests.\(UUID().uuidString)"
+                let store = UserDefaults(suiteName: suite)!
+                defer { store.removePersistentDomain(forName: suite) }
+                let file = scratchDirectory("selection").appendingPathComponent("selected-model")
+                try expect(SelectedModel.current(in: store) == nil, "nothing chosen yet")
+                // The file of an earlier build becomes the setting, and goes.
+                try Data("parakeet-ultra\n".utf8).write(to: file)
+                SelectedModel.migrate(from: file, into: store)
+                try expectEqual(SelectedModel.current(in: store), "parakeet-ultra")
+                try expectEqual(store.string(forKey: "model"), "parakeet-ultra", "`defaults read … model` shows it")
+                try expect(!FileManager.default.fileExists(atPath: file.path), "the file stays behind")
+                // Clearing the defaults resets the model: nothing brings the old choice back.
+                store.removeObject(forKey: "model")
+                SelectedModel.migrate(from: file, into: store)
+                try expect(SelectedModel.current(in: store) == nil, "the reset choice came back")
+                // A choice in the defaults wins over a leftover file.
+                SelectedModel.save("qwen3-asr-1.7b", in: store)
+                try Data("whisper-turbo".utf8).write(to: file)
+                SelectedModel.migrate(from: file, into: store)
+                try expectEqual(SelectedModel.current(in: store), "qwen3-asr-1.7b")
+                try expect(!FileManager.default.fileExists(atPath: file.path), "the leftover file stays behind")
+                // An unknown model, in the file or written by hand, is no choice.
+                store.removeObject(forKey: "model")
+                try Data("whisper-turbo-coreml".utf8).write(to: file)
+                SelectedModel.migrate(from: file, into: store)
+                try expect(SelectedModel.current(in: store) == nil, "an unknown model was taken over")
+                store.set("../../etc", forKey: "model")
+                try expect(SelectedModel.current(in: store) == nil, "an invalid value was accepted")
+                store.set(" whisper-turbo-q5 ", forKey: "model")
+                try expectEqual(SelectedModel.current(in: store), "whisper-turbo-q5")
+            }),
         ])
     }
 }

@@ -44,7 +44,7 @@ Hold to talk needs the release as well: Carbon reports a hotkey's release (`kEve
 
 The shortcuts drop gestures until dictation is ready: a tap while the model loads must not start a recording seconds later. The recording state comes from the segmenter's collecting flag, whatever ended the recording (Esc, the watchdog, a failed start), so the app never keeps Enter after the recording is gone. When the event tap cannot be created (no Input Monitoring), key combinations still work through Carbon; tap gestures and modifier chords do not.
 
-Settings live in the app's user defaults (`com.localvoice.app`). Dictation reads them where it uses them — the language, the vocabulary, sounds, media pause and the live preview at every recording — and applies a change to the microphone, standby or idle unloading to the running dictation at once.
+Settings live in the app's user defaults (`com.localvoice.app`; a dev build, **LocalVoice Test**, has its own domain, `com.localvoice.dev`), the selected model among them (`model`, written once the chosen model has loaded). Dictation reads them where it uses them — the language, the vocabulary, sounds, media pause and the live preview at every recording — and applies a change to the microphone, standby or idle unloading to the running dictation at once.
 
 ## The pill
 
@@ -106,7 +106,7 @@ Two mechanisms used to eat word onsets: audio arriving before the recording flag
 
 ## Naming
 
-The app appears everywhere as **LocalVoice** (`com.localvoice.app`). Its dictation logic began as [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel, patched and run on a private Python runtime until 1.5; the rules came along into Swift, as did the start and stop sounds. The helpers retain their `ctrlspeak-*` names. Settings are in the app's user defaults; the app keeps its selected model, owned models and a bounded log (`service.log`, never transcripts) under `~/Library/Application Support/LocalVoice`.
+The app appears everywhere as **LocalVoice** (`com.localvoice.app`). Its dictation logic began as [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel, patched and run on a private Python runtime until 1.5; the rules came along into Swift, as did the start and stop sounds. The helpers retain their `ctrlspeak-*` names. Settings, the selected model included, are in the app's user defaults; the app keeps its owned models and a bounded log (`service.log`, never transcripts) under `~/Library/Application Support/LocalVoice`.
 
 ## Fast paths in the stop path
 

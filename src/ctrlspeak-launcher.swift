@@ -1459,6 +1459,11 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = true
+#if LOCALVOICE_DEV_BUILD
+        // A dev build started with its own data and model folders keeps them across the
+        // relaunch; without them the new copy would use the installed app's.
+        configuration.environment = ProcessInfo.processInfo.environment.filter { $0.key.hasPrefix("LOCALVOICE_") }
+#endif
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
             let launched = error == nil && (app?.processIdentifier ?? -1) > 0
             Task { @MainActor [weak self] in self?.reopenFinished(launched) }
@@ -3707,7 +3712,6 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private static let defaultModel = "whisper-turbo"
     private let config: [String: String]
     private let arguments: [String]
-    private let selection: URL
     private let instanceLock: Int32
     private let menuBar = MenuBarController()
     private var library: StoreModelLibraryBackend?
@@ -3756,14 +3760,13 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         var data = files.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LocalVoice", isDirectory: true)
 #if LOCALVOICE_DEV_BUILD
-        // Dev builds only: another data directory (lock, selected model, service state),
+        // Dev builds only: another data directory (lock, service log),
         // so a test build runs beside the installed app.
         if let override = ProcessInfo.processInfo.environment["LOCALVOICE_DATA_DIR"], !override.isEmpty {
             data = URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
         }
 #endif
         try files.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        selection = data.appendingPathComponent("selected-model")
         let descriptor = open(data.appendingPathComponent("app.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
         guard descriptor >= 0 else { throw POSIXError(.EIO) }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
@@ -3771,21 +3774,16 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             throw POSIXError(.EWOULDBLOCK)
         }
         instanceLock = descriptor
+        // With the lock held: no other copy reads or writes the choice meanwhile.
+        SelectedModel.migrate(from: data.appendingPathComponent("selected-model"), into: settingsStore)
         // Dictation's log (never transcripts), where the Python service kept its own.
         DictationLog.shared = DictationLog(file: data.appendingPathComponent("service.log"))
         super.init()
     }
 
-    private var savedModel: String? {
-        guard let value = try? String(contentsOf: selection, encoding: .utf8),
-              Self.allowedModel(value) else { return nil }
-        return value
-    }
+    private var savedModel: String? { SelectedModel.current(in: settingsStore) }
 
-    private static func allowedModel(_ id: String) -> Bool {
-        [defaultModel, "whisper-turbo-q5", "parakeet-v3", "parakeet-ultra", "parakeet-redux",
-         "nemotron-streaming", "qwen3-asr-1.7b"].contains(id)
-    }
+    private static func allowedModel(_ id: String) -> Bool { SelectedModel.allowed.contains(id) }
 
     func begin() {
         library = StoreModelLibraryBackend(store: modelStore, selectedModel: nil) { [weak self] model, complete in
@@ -4223,15 +4221,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private func becameReady(_ model: String) {
         readyTimeout?.cancel()
         readyTimeout = nil
-        if let operation = pending, !operation.recovering {
-            do {
-                try FileManager.default.createDirectory(at: selection.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data(model.utf8).write(to: selection, options: .atomic)
-            } catch {
-                stopService()
-                return
-            }
-        }
+        // The choice is kept once the model it names has loaded, never before.
+        if let operation = pending, !operation.recovering { SelectedModel.save(model, in: settingsStore) }
         runningModel = model
         readySince = ProcessInfo.processInfo.systemUptime
         overlay.prepare()
@@ -4516,7 +4507,7 @@ private enum PermissionPreview {
 #if SETTINGS_PREVIEW
 // Renders the Settings window without launching LocalVoice or opening the microphone:
 //   SETTINGS_PREVIEW_SNAPSHOT = <path without .png>   (omit to keep the window open)
-//   SETTINGS_PREVIEW_APPEARANCE = light | dark
+//   SETTINGS_PREVIEW_APPEARANCE = light | dark   (overrides the stored Appearance setting)
 //   SETTINGS_PREVIEW_SCENARIO = off | pending | denied | allowed   (the Pause Media line)
 //   SETTINGS_PREVIEW_STATUS = ready | loading | permissions | off  (the sidebar's state line)
 //   SETTINGS_PREVIEW_PAGE = general | dictation | recording | models
@@ -4558,8 +4549,21 @@ private enum SettingsPreview {
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
+        // The stored Appearance decides, as in the app, also when it is changed in the
+        // open window; SETTINGS_PREVIEW_APPEARANCE overrides it for a snapshot.
         if let appearance = environment["SETTINGS_PREVIEW_APPEARANCE"] {
             app.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
+        } else {
+            applyAppearance()
+            // Never removed: the preview lives until its process ends.
+            _ = NotificationCenter.default.addObserver(
+                forName: .localVoiceSettingsChanged, object: nil, queue: .main
+            ) { note in
+                let keys = note.object as? [String] ?? []
+                MainActor.assumeIsolated {
+                    if keys.contains(AppAppearance.key) { applyAppearance() }
+                }
+            }
         }
         if let icon = environment["SETTINGS_PREVIEW_ICON"].flatMap({ NSImage(contentsOfFile: $0) }) {
             app.applicationIconImage = icon

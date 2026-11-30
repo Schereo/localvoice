@@ -36,30 +36,32 @@ xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
 SETTINGS_PREVIEW_ICON=assets/icon.png "$out/settings-preview"
 ```
 
-The preview shows the Settings window on its own. It keeps its settings in a scratch defaults suite (`com.localvoice.settings-preview`), emptied at every start, so it never touches the app's own, and it does not open the microphone. `SETTINGS_PREVIEW_SETTINGS='{"sounds":"off","appearance":"dark"}'` starts it from those settings. Set `SETTINGS_PREVIEW_SNAPSHOT=/path/name` to render `name.png` offscreen and quit, with `SETTINGS_PREVIEW_APPEARANCE=light|dark`, `SETTINGS_PREVIEW_SCENARIO=off|pending|denied|allowed` for the Pause Media line, `SETTINGS_PREVIEW_STATUS=ready|loading|permissions|off` for the sidebar's state line, `SETTINGS_PREVIEW_PAGE=general|dictation|recording|models` for the section, `SETTINGS_PREVIEW_MODEL=<model id>` for the model in use (`parakeet-ultra` shows Vocabulary greyed out), and `SETTINGS_PREVIEW_UPDATES=auto|off|available|none` for the Updates row. `SETTINGS_PREVIEW_RECORDER=1` renders the hotkey recorder popover instead of the window, and `SETTINGS_PREVIEW_PRESS=<shortcut>` (e.g. `shift+d`) shows what it says after that press. The Models section uses the demo library, so its actions are simulated.
+The preview shows the Settings window on its own. It keeps its settings in a scratch defaults suite (`com.localvoice.settings-preview`), emptied at every start, so it never touches the app's own, and it does not open the microphone. `SETTINGS_PREVIEW_SETTINGS='{"sounds":"off","appearance":"dark"}'` starts it from those settings; the stored `appearance` is applied as in the app, and changing it in the open window switches the preview. Set `SETTINGS_PREVIEW_SNAPSHOT=/path/name` to render `name.png` offscreen and quit, with `SETTINGS_PREVIEW_APPEARANCE=light|dark` to override the stored appearance, `SETTINGS_PREVIEW_SCENARIO=off|pending|denied|allowed` for the Pause Media line, `SETTINGS_PREVIEW_STATUS=ready|loading|permissions|off` for the sidebar's state line, `SETTINGS_PREVIEW_PAGE=general|dictation|recording|models` for the section, `SETTINGS_PREVIEW_MODEL=<model id>` for the model in use (`parakeet-ultra` shows Vocabulary greyed out), and `SETTINGS_PREVIEW_UPDATES=auto|off|available|none` for the Updates row. `SETTINGS_PREVIEW_RECORDER=1` renders the hotkey recorder popover instead of the window, and `SETTINGS_PREVIEW_PRESS=<shortcut>` (e.g. `shift+d`) shows what it says after that press. The Models section uses the demo library, so its actions are simulated.
 
 ## Dev Build Beside the Installed App
 
-The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py` under any bundle identifier but the release one, `com.localvoice.app`; it compiles with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, `service.log`) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models:
+The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py` under any bundle identifier but the release one, `com.localvoice.app`; it compiles with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, `service.log`) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models. Its settings, the selected model among them, are in its own defaults domain (`defaults read com.localvoice.dev`), not the installed app's:
 
 ```sh
 LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
   "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice"
 ```
 
-Release builds ignore both variables; `scripts/localvoice-models.swift` always honours `LOCALVOICE_MODELS_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions.
+Release builds ignore both variables; `scripts/localvoice-models.swift` always honours `LOCALVOICE_MODELS_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions; the setup window's **Reopen** passes both folders on to the copy it starts.
 
 ### The whole pipeline from a file
 
-A dev build can record a WAV file (16 kHz mono, 16-bit) instead of the microphone: it starts a recording once the model is ready, plays the file into it at real-time pace (so the VAD, the silence cuts and the pause decodes run as for speech), stops a second after it and writes the transcript to a file instead of inserting it. It needs no permissions and takes no keys from other apps:
+A dev build can record a WAV file (16 kHz mono, 16-bit PCM) instead of the microphone: it starts a recording once the model is ready, plays the file into it at real-time pace (so the VAD, the silence cuts and the pause decodes run as for speech), stops a second after it and writes the transcript to a file instead of inserting it. It needs no permissions and takes no keys from other apps. The model is the `model` setting; `-model <id>` on the command line sets it for this run only:
 
 ```sh
-data="$(mktemp -d)"; printf parakeet-ultra > "$data/selected-model"
+data="$(mktemp -d)"
 LOCALVOICE_DATA_DIR="$data" LOCALVOICE_MODELS_DIR=/path/to/Models \
 LOCALVOICE_TEST_WAV=speech.wav LOCALVOICE_TEST_RESULT="$data/result.txt" LOCALVOICE_TEST_QUIT=1 \
-  "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice"
+  "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice" -model parakeet-ultra
 cat "$data/result.txt"; cat "$data/service.log"
 ```
+
+A file that is not 16 kHz mono 16-bit PCM, or cannot be read, ends the app at once with status 66; the test never falls back to the real microphone and clipboard. With `LOCALVOICE_TEST_QUIT=1` the app exits with status 1 if the recording did not run to the end of the file (refused, cancelled, or dictation stopped).
 
 A build under the release identity (`com.localvoice.app`, as `build.yml` builds tagged releases) has none of these overrides: `build-dev-app.py` leaves out `LOCALVOICE_DEV_BUILD` for it and refuses the result if the executable still names one, and `check.sh` checks a release-configured build the same way.
 
