@@ -21,6 +21,34 @@ LANGUAGES = {"de", "en", "auto"}
 MAX_SAMPLES = 30 * 16_000
 MAX_REPLY = 1024 * 1024
 _BINARY_PCM_TAG = 0x01
+_SPLIT_WINDOW = 1_600  # 0.1 s
+_SPLIT_SEARCH = 2 * 16_000
+
+
+def split_at_quiet_points(samples):
+    """Cut audio longer than one request at quiet points near equal parts."""
+    total = len(samples)
+    count = -(-total // MAX_SAMPLES)
+    if count <= 1:
+        return [samples]
+    chunks, start = [], 0
+    for remaining in range(count, 1, -1):
+        target = start + (total - start) // remaining
+        # Every part, including the ones still to come, must fit in one request.
+        low = max(start + 1, total - (remaining - 1) * MAX_SAMPLES, target - _SPLIT_SEARCH)
+        high = min(start + MAX_SAMPLES, target + _SPLIT_SEARCH)
+        cut = target if low <= target <= high else low
+        if high - low > _SPLIT_WINDOW:
+            windows = (high - low) // _SPLIT_WINDOW
+            region = samples[low:low + windows * _SPLIT_WINDOW]
+            values = region.tolist() if hasattr(region, "tolist") else list(region)
+            energy = [sum(v * v for v in values[i * _SPLIT_WINDOW:(i + 1) * _SPLIT_WINDOW])
+                      for i in range(windows)]
+            cut = low + energy.index(min(energy)) * _SPLIT_WINDOW + _SPLIT_WINDOW // 2
+        chunks.append(samples[start:cut])
+        start = cut
+    chunks.append(samples[start:])
+    return chunks
 
 
 class ParakeetCoreMLModel:
@@ -44,7 +72,7 @@ class ParakeetCoreMLModel:
     def load_model(self):
         with self._guard:
             if self._closed:
-                raise RuntimeError("The Parakeet backend has closed.")
+                raise RuntimeError("The engine backend has closed.")
             if self.process is not None and self.process.poll() is None:
                 return
             # A worker that crashed or was killed is replaced, not mourned.
@@ -54,7 +82,7 @@ class ParakeetCoreMLModel:
             if not self.worker.is_absolute() or not self.worker.is_file() or not os.access(self.worker, os.X_OK):
                 raise RuntimeError("The bundled engine helper is unavailable.")
             if not self.model_path.is_absolute() or not self.model_path.is_dir():
-                raise RuntimeError("The verified Parakeet directory is unavailable.")
+                raise RuntimeError("The verified model directory is unavailable.")
             process = subprocess.Popen(
                 self._arguments(),
                 stdin=subprocess.PIPE,
@@ -128,6 +156,10 @@ class ParakeetCoreMLModel:
         return process
 
     def _exchange_bytes(self, payload):
+        return self._exchange_reply(payload)["text"].strip()
+
+    def _exchange_reply(self, payload):
+        """Send one request; returns the helper's result event."""
         process = self._ensure_process()
         try:
             data = memoryview(payload)
@@ -146,7 +178,7 @@ class ParakeetCoreMLModel:
             raise
         if reply.get("event") != "result" or not isinstance(reply.get("text"), str):
             raise RuntimeError("The engine helper could not complete the audio request.")
-        return reply["text"].strip()
+        return reply
 
     def _exchange(self, request):
         return self._exchange_bytes(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")

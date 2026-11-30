@@ -30,14 +30,14 @@ enum DictationLanguage: String, CaseIterable {
     }
 
     static func canSelect(for model: String) -> Bool {
-        ["whisper-turbo-fp16", "whisper-turbo-q4", "nemotron-unified-0.6b", "qwen3-asr-1.7b"].contains(model)
+        ["whisper-turbo", "whisper-turbo-q5", "nemotron-unified-0.6b", "qwen3-asr-1.7b"].contains(model)
     }
 }
 
 /// The models that read the `vocabulary` list: Whisper as its initial prompt, Qwen3-ASR as
 /// its context. Parakeet and Nemotron take no prompt and ignore it.
 enum DictationVocabulary {
-    static let models: Set<String> = ["whisper-turbo-fp16", "whisper-turbo-q4", "qwen3-asr-1.7b"]
+    static let models: Set<String> = ["whisper-turbo", "whisper-turbo-q5", "qwen3-asr-1.7b"]
 
     static func isSupported(by model: String) -> Bool { models.contains(model) }
 }
@@ -65,13 +65,14 @@ private struct ModelLibraryDetails {
 
     static func of(_ id: String) -> ModelLibraryDetails {
         switch id {
-        case "whisper-turbo-fp16":
-            ModelLibraryDetails(maker: "OpenAI", released: "Oct 2024", summary: "Full precision. Runs on the GPU.",
-                                german: .init(errorRate: 6.12, estimate: nil),
-                                english: .init(errorRate: 8.75, estimate: nil))
-        case "whisper-turbo-q4":
+        case "whisper-turbo":
             ModelLibraryDetails(maker: "OpenAI", released: "Oct 2024",
-                                summary: "4-bit version of Whisper Large V3 Turbo. Under a third the size.",
+                                summary: "8-bit, as accurate as full precision. Runs on the GPU.",
+                                german: .init(errorRate: 6.12, estimate: "the full-precision model"),
+                                english: .init(errorRate: 8.75, estimate: "the full-precision model"))
+        case "whisper-turbo-q5":
+            ModelLibraryDetails(maker: "OpenAI", released: "Oct 2024",
+                                summary: "5-bit version of Whisper Large V3 Turbo. The smallest download.",
                                 german: .init(errorRate: 6.12, estimate: "the full-precision model"),
                                 english: .init(errorRate: 8.75, estimate: "the full-precision model"))
         case "parakeet-ultra":
@@ -98,7 +99,7 @@ private struct ModelLibraryDetails {
     }
 
     static let ratedIDs = [
-        "whisper-turbo-fp16", "whisper-turbo-q4", "parakeet-ultra", "parakeet-redux",
+        "whisper-turbo", "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux",
         "nemotron-unified-0.6b", "qwen3-asr-1.7b",
     ]
 
@@ -1211,12 +1212,12 @@ private final class ModelStoreCommand: @unchecked Sendable {
 @MainActor
 final class DemoModelLibraryBackend: NSObject, ModelLibraryBackend {
     private(set) var models = [
-        ModelLibraryEntry(id: "whisper-turbo-fp16", name: "Whisper Large V3 Turbo", size: "1.61 GB",
-                          source: "Hugging Face · mlx-community/whisper-large-v3-turbo", state: .active,
-                          removable: false, bytes: 1_614_000_000, shared: true),
-        ModelLibraryEntry(id: "whisper-turbo-q4", name: "Whisper Large V3 Turbo Q4", size: "464 MB",
-                          source: "Hugging Face · mlx-community/whisper-large-v3-turbo-q4", state: .installed,
-                          bytes: 464_000_000),
+        ModelLibraryEntry(id: "whisper-turbo", name: "Whisper Large V3 Turbo", size: "874 MB",
+                          source: "Hugging Face · ggerganov/whisper.cpp", state: .active,
+                          removable: false, bytes: 874_188_075, shared: true),
+        ModelLibraryEntry(id: "whisper-turbo-q5", name: "Whisper Large V3 Turbo (Q5)", size: "574 MB",
+                          source: "Hugging Face · ggerganov/whisper.cpp", state: .installed,
+                          bytes: 574_041_195),
         ModelLibraryEntry(id: "parakeet-ultra", name: "Parakeet Ultra", size: "632 MB",
                           source: "FluidInference · parakeet-ultra-coreml", state: .notInstalled,
                           bytes: 632_000_000),
@@ -1327,7 +1328,7 @@ private final class ModelLibraryPreview: NSObject, NSApplicationDelegate {
         self.window = window
         // MODEL_LIBRARY_READY=1 switches models once, as a user would, to show the ready banner.
         if ProcessInfo.processInfo.environment["MODEL_LIBRARY_READY"] == "1" {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { backend.perform(.use, modelID: "whisper-turbo-q4") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { backend.perform(.use, modelID: "whisper-turbo-q5") }
         }
         if let path = ProcessInfo.processInfo.environment["MODEL_LIBRARY_SNAPSHOT"] {
             snapshot(window, to: path)

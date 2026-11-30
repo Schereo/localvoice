@@ -58,12 +58,10 @@ def get_model(*, managed_model_path=None):
 
             state.stt_model = Qwen3ASRMLXModel(managed_model_path, worker=engine_path(state.model_type))
         else:
-            # Never pass the stable ID (or a Hub repo ID) to Whisper.
-            from models.whisper_mlx import WhisperMLXModel
+            from localvoice_models import engine_path
+            from models.whisper_cpp import WhisperCppModel
 
-            state.stt_model = WhisperMLXModel(
-                model_name=str(managed_model_path), verbose=state.DEBUG_MODE
-            )
+            state.stt_model = WhisperCppModel(managed_model_path, worker=engine_path(state.model_type))
         state.model_loaded = False
         return state.stt_model
 
@@ -92,7 +90,7 @@ def get_model(*, managed_model_path=None):
         # MLX 0.32 streams are thread-local. MLX inference happens in
         # ctrlSPEAK's transcription worker, so weights must be loaded in that
         # same worker rather than here on the main thread.
-        if state.stt_model.__class__.__name__ in {"ParakeetMLXModel", "WhisperMLXModel"}:
+        if state.stt_model.__class__.__name__ in {"ParakeetMLXModel"}:
             logger.info("Deferring MLX weight loading to the transcription worker thread.")
             state.model_loaded = False
             return state.stt_model

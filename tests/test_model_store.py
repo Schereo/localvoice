@@ -33,15 +33,22 @@ class ModelStoreTests(unittest.TestCase):
         self.root = Path(temporary).resolve()
         self.app = self.root / "App Models"
         self.hub = self.root / "HF Cache"
+        # Every model runs in the engine helper; this one stands in for any of them.
+        self.engine = self.root / "Engine Helper"
+        self.engine.write_text("#!/bin/sh\n")
+        self.engine.chmod(0o700)
         self.env = {"HOME": str(self.root), "LOCALVOICE_MODELS_DIR": str(self.app),
-                    "HF_HUB_CACHE": str(self.hub)}
+                    "HF_HUB_CACHE": str(self.hub), "LOCALVOICE_ENGINE": str(self.engine)}
         stack.enter_context(patch.dict(os.environ, self.env, clear=True))
-        self.data = {"config.json": b'{"model_type":"whisper"}', "weights.npz": b"fake weights"}
-        q4 = store.MODELS["whisper-turbo-q4"]
-        self.model = store.Model(q4.id, q4.name, q4.repo, q4.revision, tuple(
+        stack.enter_context(patch.object(store.sys, "platform", "darwin"))
+        stack.enter_context(patch.object(store.platform, "machine", return_value="arm64"))
+        stack.enter_context(patch.object(store.platform, "mac_ver", return_value=("15.0", (), "arm64")))
+        self.data = {"config.json": b'{"model_type":"qwen3_asr"}', "model.safetensors": b"fake weights"}
+        qwen = store.MODELS["qwen3-asr-1.7b"]
+        self.model = store.Model("qwen3-asr-fixture", qwen.name, qwen.repo, qwen.revision, tuple(
             store.Asset(name, len(data), hashlib.sha256(data).hexdigest())
             for name, data in self.data.items()
-        ))
+        ), minimum_macos=qwen.minimum_macos)
         stack.enter_context(patch.dict(store.MODELS, {self.model.id: self.model}))
         store._digest.cache_clear()
         self.addCleanup(store._digest.cache_clear)
@@ -90,23 +97,24 @@ class ModelStoreTests(unittest.TestCase):
         self.assertEqual(list(self.app.glob(f".{self.model.id}.download-*")), [])
 
     def test_public_catalog_in_clean_subprocess(self):
+        env = {name: value for name, value in self.env.items() if name != "LOCALVOICE_ENGINE"}
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), "status"], env=self.env,
+            [sys.executable, str(SCRIPT), "status"], env=env,
             capture_output=True, text=True, check=True,
         )
         rows = json.loads(result.stdout)["models"]
         self.assertEqual(
             [(row["id"], row["bytes"], row["status"]) for row in rows],
-            [("whisper-turbo-fp16", 1_613_977_880, "not-installed"),
-             ("whisper-turbo-q4", 463_665_005, "not-installed"),
+            [("whisper-turbo", 874_188_075, "not-installed"),
+             ("whisper-turbo-q5", 574_041_195, "not-installed"),
              ("parakeet-ultra", 632_162_964, "not-installed"),
              ("parakeet-redux", 220_304_193, "not-installed"),
              ("nemotron-unified-0.6b", 626_478_903, "not-installed"),
              ("qwen3-asr-1.7b", 2_467_775_902, "not-installed")],
         )
         for row in rows:
-            # Without LOCALVOICE_ENGINE only the Whisper models (MLX in Python) can run.
-            self.assertEqual(row["available"], row["id"].startswith("whisper-"))
+            # Every model runs in the engine helper; without one, none can.
+            self.assertFalse(row["available"])
             self.assertIsInstance(row["available"], bool)
             self.assertIsInstance(row["availability_reason"], str)
             self.assertEqual(bool(row["availability_reason"]), not row["available"])
@@ -291,6 +299,36 @@ class ModelStoreTests(unittest.TestCase):
         weights = next(asset for asset in model.assets if asset.name == "model.safetensors")
         self.assertEqual(weights.sha256, "bf304b009cc7eca79283056f787b44c952d24ac22cec787b39732bba3c23c13c")
 
+    def test_whisper_manifests_pin_one_ggml_file_each(self):
+        for model_id, name, size in (
+            ("whisper-turbo", "ggml-large-v3-turbo-q8_0.bin", 874188075),
+            ("whisper-turbo-q5", "ggml-large-v3-turbo-q5_0.bin", 574041195),
+        ):
+            with self.subTest(model_id=model_id):
+                model = store.MODELS[model_id]
+                self.assertEqual((model.repo, model.revision, model.minimum_macos),
+                                 ("ggerganov/whisper.cpp", "5359861c739e955e79d9a303bcbc70fb988958b1", 15))
+                (asset,) = model.assets
+                self.assertEqual((asset.name, asset.size), (name, size))
+                self.assertRegex(asset.sha256, "^[0-9a-f]{64}$")
+
+    def test_whisper_rejects_a_second_ggml_file(self):
+        self.data = {"ggml-large-v3-turbo-q5_0.bin": b"fake ggml"}
+        original = store.MODELS["whisper-turbo-q5"]
+        self.model = store.Model(original.id, original.name, original.repo, original.revision,
+                                 tuple(store.Asset(name, len(data), hashlib.sha256(data).hexdigest())
+                                       for name, data in self.data.items()),
+                                 minimum_macos=original.minimum_macos)
+        self.stack.enter_context(patch.dict(store.MODELS, {self.model.id: self.model}))
+        self.install()
+        self.assertEqual(self.status_row()["status"], "installed")
+        # The engine refuses a directory with more than one ggml-*.bin.
+        shadow = self.app / self.model.id / "ggml-large-v3-turbo.bin"
+        shadow.write_bytes(b"another model")
+        self.assertEqual(self.status_row()["status"], "not-installed")
+        shadow.unlink()
+        self.assertEqual(self.status_row()["status"], "installed")
+
     def test_qwen_rejects_any_unverified_safetensors_file(self):
         self.data = {"config.json": b'{"model_type":"qwen3_asr"}', "model.safetensors": b"fake weights",
                      "vocab.json": b"{}", "merges.txt": b"#version", "tokenizer_config.json": b"{}"}
@@ -300,6 +338,7 @@ class ModelStoreTests(unittest.TestCase):
                                        for name, data in self.data.items()),
                                  minimum_macos=original.minimum_macos)
         self.stack.enter_context(patch.dict(store.MODELS, {self.model.id: self.model}))
+        del os.environ["LOCALVOICE_ENGINE"]
         self.assertFalse(self.status_row()["available"])
         engine = self.root / "localvoice-engine"
         engine.write_text("#!/bin/sh\n")
@@ -467,12 +506,12 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_legacy_rejects_loader_shadowing_corruption_and_external_symlinks(self):
         snapshot = self.legacy_snapshot()
-        shadow = snapshot / "weights.safetensors"
+        shadow = snapshot / "weights.safetensors"  # the engine merges every *.safetensors
         shadow.write_bytes(b"another weight file")
         self.assertEqual(self.status_row()["status"], "not-installed")
         shadow.unlink()
         self.assertEqual(self.status_row()["status"], "installed")
-        weights = snapshot / "weights.npz"
+        weights = snapshot / "model.safetensors"
         blob = weights.resolve()
         before = blob.stat()
         blob.write_bytes(b"X" * len(self.data[weights.name]))
@@ -485,7 +524,7 @@ class ModelStoreTests(unittest.TestCase):
         self.assertEqual(self.status_row()["status"], "not-installed")
 
     def test_download_failures_clean_staging(self):
-        data = self.data["weights.npz"]
+        data = self.data["model.safetensors"]
         failures = [
             (b"short", "Incorrect file size"),
             (data + b"extra", "File exceeds expected size"),
@@ -509,7 +548,7 @@ class ModelStoreTests(unittest.TestCase):
         self.app.mkdir(parents=True)
         stale = self.app / f".{self.model.id}.download-deadbeef"
         (stale / "nested").mkdir(parents=True)
-        (stale / "nested" / "weights.npz").write_bytes(b"partial")
+        (stale / "nested" / "model.safetensors").write_bytes(b"partial")
         other = self.app / ".some-other-model.download-cafe"
         other.mkdir()
         self.install()
@@ -550,7 +589,7 @@ class ModelStoreTests(unittest.TestCase):
     def test_corrupt_owned_copy_can_be_repaired(self):
         self.install()
         destination = self.app / self.model.id
-        (destination / "weights.npz").write_bytes(b"bad")
+        (destination / "model.safetensors").write_bytes(b"bad")
         self.assertEqual(self.status_row()["status"], "not-installed")
         # Unlike the initial install, repair tolerates an existing (broken) path.
         with patch.object(store, "_open_https", side_effect=[
@@ -584,14 +623,16 @@ urllib.request.build_opener = lambda *args: Opener()
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
-        command = [sys.executable, "-c", stub, str(SCRIPT), "download", self.model.id]
+        # The child sees the real catalog, not this test's fixture.
+        model_id = "qwen3-asr-1.7b"
+        command = [sys.executable, "-c", stub, str(SCRIPT), "download", model_id]
         with subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as child:
             try:
                 ready, _, _ = select.select([child.stderr], [], [], 5)
                 self.assertTrue(ready, "child did not enter fake transport")
                 self.assertEqual(child.stderr.readline().strip(), "transport ready")
-                self.assertTrue(list(self.app.glob(f".{self.model.id}.download-*")))
+                self.assertTrue(list(self.app.glob(f".{model_id}.download-*")))
                 child.terminate()
                 stdout, _ = child.communicate(timeout=5)
             finally:
@@ -600,8 +641,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     child.communicate()
         self.assertEqual(child.returncode, 143)
         self.assertEqual(json.loads(stdout.splitlines()[-1])["error"], "Cancelled")
-        self.assert_no_staging()
-        self.assertFalse((self.app / self.model.id).exists())
+        self.assertEqual(list(self.app.glob(f".{model_id}.download-*")), [])
+        self.assertFalse((self.app / model_id).exists())
 
     def test_cache_environment_precedence(self):
         with patch.dict(os.environ, {

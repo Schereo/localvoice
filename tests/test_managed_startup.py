@@ -36,7 +36,7 @@ class ManagedStartupTests(unittest.TestCase):
         self.model_path.mkdir()
         self.ready = temp / "ready"
         contexts.enter_context(patch.dict(os.environ, {
-            "LOCALVOICE_MODEL_ID": "whisper-turbo-q4",
+            "LOCALVOICE_MODEL_ID": "whisper-turbo-q5",
             "LOCALVOICE_READY_FILE": str(self.ready),
             "LOCALVOICE_PERMISSIONS_PREFLIGHT": "0",
             "HF_HUB_OFFLINE": "0",
@@ -105,7 +105,7 @@ class ManagedStartupTests(unittest.TestCase):
                             cancel_recording=Mock(), finish_recording=Mock()),
             "localvoice_models": stub("localvoice_models", resolve_model=self.resolve_model,
                                       engine_path=self.engine),
-            "models.whisper_mlx": stub("models.whisper_mlx", WhisperMLXModel=self.whisper),
+            "models.whisper_cpp": stub("models.whisper_cpp", WhisperCppModel=self.whisper),
         }))
         load_patch("model_loader")
         self.app = load_patch("ctrlspeak")
@@ -124,14 +124,14 @@ class ManagedStartupTests(unittest.TestCase):
     def _resolve_model(self, model_id):
         self.events.append("verify")
         self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
-        self.assertIn(model_id, {"whisper-turbo-fp16", "whisper-turbo-q4", "parakeet-ultra"})
+        self.assertIn(model_id, {"whisper-turbo", "whisper-turbo-q5", "parakeet-ultra"})
         return self.model_path
 
     def _permissions(self):
         self.events.append("permissions")
         return True
 
-    def _whisper(self, **_):
+    def _whisper(self, *_, **__):
         self.events.append("create")
         return object()
 
@@ -154,9 +154,10 @@ class ManagedStartupTests(unittest.TestCase):
         self.assertEqual(self.events, [
             "verify", "create", "load", "permissions", "hotkeys", "event tap", "ready",
         ])
-        self.resolve_model.assert_called_once_with("whisper-turbo-q4")
-        self.whisper.assert_called_once_with(model_name=str(self.model_path), verbose=False)
-        self.assertEqual(self.state.model_type, "whisper-turbo-q4")
+        self.resolve_model.assert_called_once_with("whisper-turbo-q5")
+        self.whisper.assert_called_once_with(self.model_path, worker=self.engine.return_value)
+        self.engine.assert_called_once_with("whisper-turbo-q5")
+        self.assertEqual(self.state.model_type, "whisper-turbo-q5")
         self.assertEqual((self.state.source_lang, self.state.target_lang), ("auto", "auto"))
         self.assertFalse(self.state.history_enabled)
         self.assertEqual(self.ready.read_text(), f"{os.getpid()}\n")
@@ -268,9 +269,9 @@ class ManagedStartupTests(unittest.TestCase):
 
     def test_managed_check_only_validates_without_loading(self):
         self.args.check_only = True
-        os.environ["LOCALVOICE_MODEL_ID"] = "whisper-turbo-fp16"
+        os.environ["LOCALVOICE_MODEL_ID"] = "whisper-turbo"
         self.assertEqual(self.app.main(), 0)
-        self.resolve_model.assert_called_once_with("whisper-turbo-fp16")
+        self.resolve_model.assert_called_once_with("whisper-turbo")
         self.whisper.assert_not_called()
         self.permissions.assert_not_called()
         self.assertFalse(self.ready.exists())

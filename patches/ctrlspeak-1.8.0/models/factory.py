@@ -63,16 +63,9 @@ class ModelFactory:
                                   "uv pip install -r requirements-mlx.txt")
 
         elif backend == "mlx_whisper":
-            if sys.platform != "darwin" or platform.machine() != "arm64":
-                logger.error("MLX Whisper is only supported on Apple Silicon (macOS arm64).")
-                raise ValueError("MLX Whisper is only supported on Apple Silicon (macOS arm64).")
-            try:
-                import mlx_whisper  # noqa: F401
-                from models.whisper_mlx import WhisperMLXModel
-                logger.debug("Initializing WhisperMLXModel")
-                return WhisperMLXModel(model_name=meta.repo_id, **kwargs)
-            except ImportError as e:
-                raise ImportError("MLX Whisper is missing. Install mlx-whisper in the ctrlSPEAK environment.") from e
+            # LocalVoice runs Whisper in its engine helper (whisper.cpp), only for a
+            # verified model the app selected; there is no in-process MLX backend.
+            raise ValueError("Whisper runs in the LocalVoice engine; select it in LocalVoice.app.")
 
         elif backend == "nemo_nemotron":
             try:
