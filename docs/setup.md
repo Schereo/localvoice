@@ -84,7 +84,7 @@ The first release with the updater still has to be installed by hand once; from 
 
 ## Coming from the old Homebrew installer
 
-Versions before 1.5 could also be installed from source with `./install.sh --legacy-homebrew`, which patched a Homebrew copy of ctrlSPEAK and ran it as a LaunchAgent. That installer is gone. To switch to the app:
+Versions before 2.0 could also be installed from source with `./install.sh --legacy-homebrew`, which patched a Homebrew copy of ctrlSPEAK and ran it as a LaunchAgent. That installer is gone. To switch to the app:
 
 Quit the old LocalVoice first if you opened it by hand, then:
 

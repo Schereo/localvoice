@@ -11,6 +11,8 @@ does it in Swift.
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-11-30
+
 ### Added
 
 - The hotkey is recorded, not picked: click the field in **Settings ›
@@ -599,7 +601,8 @@ core and grows its error log by gigabytes a day.
 - Pre-speech onset buffer, so a soft word onset is no longer clipped.
 - Clipboard fallback when no focused field can take the text.
 
-[Unreleased]: https://github.com/Schereo/localvoice/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/Schereo/localvoice/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/Schereo/localvoice/compare/v1.4.0...v2.0.0
 [1.4.0]: https://github.com/Schereo/localvoice/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/Schereo/localvoice/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Schereo/localvoice/compare/v1.1.0...v1.2.0
