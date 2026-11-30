@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # Cut a release: bump VERSION, promote the Unreleased section of the changelog
-# to the new version, commit, tag.
+# to the new version, commit. Merging the commit into main tags it
+# (.github/workflows/release-tag.yml), and the tag publishes the release.
 #
 # Kept deliberately dumb — it refuses rather than guesses, because the failure
 # mode of a clever release script is a tag that does not match what shipped.
@@ -23,17 +24,16 @@ usage() {
 Usage: ./scripts/release.sh <version>
 
 Bumps VERSION, moves everything under "## [Unreleased]" in CHANGELOG.md into a
-section for the new version, commits both, and creates an annotated tag.
+section for the new version, and commits both. Run it on a branch:
 
+  git switch -c release-1.2.0 origin/main
   ./scripts/release.sh 1.2.0
 
-Push the commit and the tag afterwards:
-
-  git push && git push origin v1.2.0
-
-The tag starts the Build workflow, which builds, signs and notarizes the app,
-publishes the GitHub release with the changelog section as its notes, and then
-redeploys the website so its download points at the new release.
+and open a pull request with the commit. Merging it into main is the release:
+the Release tag workflow tags the commit v1.2.0, and the tag starts the Build
+workflow, which builds, signs and notarizes the app, publishes the GitHub
+release with the changelog section as its notes, and then redeploys the
+website so its download points at the new release.
 
 Options:
   --notes <version>   Print the changelog section for a version and exit.
@@ -125,10 +125,8 @@ PY
 
 git add "$VERSION_FILE" "$CHANGELOG"
 git commit -q -m "Release $NEW_VERSION"
-git tag -a "v$NEW_VERSION" -m "LocalVoice $NEW_VERSION"
 
-echo "Released $NEW_VERSION."
+echo "Committed the release of $NEW_VERSION."
 echo
-echo "  git push && git push origin v$NEW_VERSION"
-echo
-echo "The tag starts the Build workflow, which signs, notarizes and publishes the release."
+echo "Open a pull request with it. Merging it into main tags v$NEW_VERSION, and the"
+echo "Build workflow then signs, notarizes and publishes the release."

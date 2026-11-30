@@ -1,0 +1,63 @@
+# Tags a release once its version reaches main. The commit that bumps VERSION
+# (scripts/release.sh) goes through a pull request like any other change, and
+# merging it is the release: this workflow tags that commit v<VERSION>, and the
+# tag starts the Build workflow, which signs, notarizes and publishes it.
+#
+# A ruleset lets only admins and deploy keys create, move or delete release tags.
+# The tag is pushed with a deploy key of this repository: a tag pushed with the
+# job's own token would not get past the ruleset and would start no workflow
+# (GitHub's loop guard). The key is a secret of the `release` environment, which
+# only main and release tags may use, so only code on main can push a release tag.
+name: Release tag
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    concurrency:
+      group: release-tag
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ssh-key: ${{ secrets.RELEASE_TAG_DEPLOY_KEY }}
+          fetch-depth: 0 # all tags, to compare with the released versions
+
+      - name: Tag the release
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v$version"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION must be MAJOR.MINOR.PATCH, got '$version'."
+            exit 1
+          fi
+          # An admin may have tagged it by hand already.
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag exists already; nothing to tag."
+            exit 0
+          fi
+          # Only forward: a VERSION set back by mistake must not become a release.
+          latest="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [[ -n "$latest" && "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -n 1)" != "$tag" ]]; then
+            echo "::error::VERSION $version is lower than the latest release $latest."
+            exit 1
+          fi
+          # The changelog section becomes the release notes; the build stops without one.
+          if ! ./scripts/release.sh --notes "$version" >/dev/null; then
+            echo "::error::CHANGELOG.md has no section for $version. Cut releases with scripts/release.sh."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "LocalVoice $version" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+          echo "Tagged $tag at ${GITHUB_SHA::7}; the Build workflow publishes it."

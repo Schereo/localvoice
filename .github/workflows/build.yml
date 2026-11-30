@@ -9,6 +9,8 @@
 #                                       is redeployed with the new download and the
 #                                       Homebrew cask in Schereo/homebrew-tap moved to it
 #
+# release-tag.yml pushes the release tag once a new VERSION is merged into main.
+#
 # Each build also publishes the Sparkle update feed (appcast.xml) the app's updater
 # reads, with delta patches from the last two builds of its channel that have the
 # updater. Releases are found through releases/latest/download/appcast.xml, dev
