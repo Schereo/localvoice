@@ -28,6 +28,17 @@ SETTINGS_PREVIEW_ICON=assets/icon.png "$out/settings-preview"
 
 The preview shows the Settings window on its own. It keeps its settings in a scratch defaults suite (`com.localvoice.settings-preview`), emptied at every start, so it never touches the app's own, and it does not open the microphone. `SETTINGS_PREVIEW_SETTINGS='{"sounds":"off","appearance":"dark"}'` starts it from those settings. Set `SETTINGS_PREVIEW_SNAPSHOT=/path/name` to render `name.png` offscreen and quit, with `SETTINGS_PREVIEW_APPEARANCE=light|dark`, `SETTINGS_PREVIEW_SCENARIO=off|pending|denied|allowed` for the Pause Media line, `SETTINGS_PREVIEW_STATUS=ready|loading|permissions|off` for the sidebar's state line, `SETTINGS_PREVIEW_PAGE=general|dictation|recording|models` for the section, `SETTINGS_PREVIEW_MODEL=<model id>` for the model in use (`parakeet-ultra` shows Vocabulary greyed out), and `SETTINGS_PREVIEW_UPDATES=auto|off|available|none` for the Updates row. `SETTINGS_PREVIEW_RECORDER=1` renders the hotkey recorder popover instead of the window, and `SETTINGS_PREVIEW_PRESS=<shortcut>` (e.g. `shift+d`) shows what it says after that press. The Models section uses the demo library, so its actions are simulated.
 
+## Dev Build Beside the Installed App
+
+The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py`, compiled with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, service state); together with `LOCALVOICE_MODELS_DIR` it runs beside the installed app without touching its models:
+
+```sh
+LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
+  "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice"
+```
+
+Release builds ignore `LOCALVOICE_DATA_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions.
+
 ## Offline Model Smoke Test
 
 Run with the private app's Python (it needs NumPy) and the engine helper from `scripts/build-engine.sh`. The model must already be installed; the script never fetches it. It processes one second of synthetic silence by default, so it needs neither a microphone nor real audio.

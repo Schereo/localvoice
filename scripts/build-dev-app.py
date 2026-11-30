@@ -285,7 +285,8 @@ def main():
         swift = ["xcrun", "swiftc", "-O", "-target", "arm64-apple-macosx15.0",
                  "-module-cache-path", str(scratch / "module-cache")]
         embed_sparkle(sparkle, bundle / "Contents/Frameworks")
-        subprocess.run([*swift, "-parse-as-library", "-D", "OVERLAY_EMBEDDED", "-F", str(sparkle), "-framework", "Sparkle",
+        # LOCALVOICE_DEV_BUILD: honour LOCALVOICE_DATA_DIR (never in release builds).
+        subprocess.run([*swift, "-parse-as-library", "-D", "OVERLAY_EMBEDDED", "-D", "LOCALVOICE_DEV_BUILD", "-F", str(sparkle), "-framework", "Sparkle",
                         "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                         str(ROOT / "src/ctrlspeak-launcher.swift"), str(ROOT / "src/localvoice-model-library.swift"),
                         str(ROOT / "src/localvoice-model-catalog.swift"), str(ROOT / "src/localvoice-model-store.swift"),

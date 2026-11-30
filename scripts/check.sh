@@ -55,7 +55,7 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     -module-cache-path "$BUILD/module-cache" -D MODEL_LIBRARY_PREVIEW \
     src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift -o "$BUILD/model-library"
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
-    -module-cache-path "$BUILD/module-cache" -D PERMISSIONS_PREVIEW \
+    -module-cache-path "$BUILD/module-cache" -D PERMISSIONS_PREVIEW -D LOCALVOICE_DEV_BUILD \
     src/ctrlspeak-launcher.swift src/localvoice-model-library.swift src/localvoice-model-catalog.swift src/localvoice-model-store.swift src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift src/ctrlspeak-overlay.swift -o "$BUILD/permissions-preview"
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D SETTINGS_PREVIEW \

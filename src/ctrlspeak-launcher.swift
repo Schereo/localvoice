@@ -3973,8 +3973,15 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         self.arguments = arguments
         modelStore = ModelStore(engine: config["engine"].map { URL(fileURLWithPath: $0) })
         let files = FileManager.default
-        let data = files.homeDirectoryForCurrentUser
+        var data = files.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LocalVoice", isDirectory: true)
+#if LOCALVOICE_DEV_BUILD
+        // Dev builds only: another data directory (lock, selected model, service state),
+        // so a test build runs beside the installed app.
+        if let override = ProcessInfo.processInfo.environment["LOCALVOICE_DATA_DIR"], !override.isEmpty {
+            data = URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
+        }
+#endif
         try files.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         selection = data.appendingPathComponent("selected-model")
         let descriptor = open(data.appendingPathComponent("app.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))
