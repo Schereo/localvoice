@@ -49,7 +49,7 @@ Dev releases up to `v1.2.0-dev.5` were ad-hoc signed and need `xattr -dr com.app
 
 ### Signing secrets
 
-The signing job runs in the `release` environment (Settings → Environments), which only `main` and release tags (`vX.Y.Z`, not the `-dev.N` tags) may use. Two repository rulesets guard those refs: changes reach `main` only through a pull request with one approval, and only admins can create, move or delete release tags. Admins can bypass both, so `scripts/release.sh` can still push the release commit and tag. The environment needs these secrets:
+The signing job runs in the `release` environment (Settings → Environments), which only `main` and release tags (`vX.Y.Z`, not the `-dev.N` tags) may use. Two repository rulesets guard those refs: changes reach `main` only through a pull request (no approval needed), and only admins and the repository's deploy keys can create, move or delete release tags. Admins can bypass both. The environment needs these secrets:
 
 | Secret | Content |
 | --- | --- |
@@ -58,6 +58,7 @@ The signing job runs in the `release` environment (Settings → Environments), w
 | `APPLE_API_KEY_P8` | App Store Connect API key (Team key, role Developer), the `.p8` file's content |
 | `APPLE_API_KEY_ID` | That key's ID |
 | `APPLE_API_ISSUER_ID` | The issuer ID shown above the key list in App Store Connect |
+| `RELEASE_TAG_DEPLOY_KEY` | Private half of an SSH deploy key with write access to this repository (Settings → Deploy keys); the release tag ruleset lets deploy keys through |
 | `HOMEBREW_TAP_DEPLOY_KEY` | Private half of an SSH deploy key with write access to [Schereo/homebrew-tap](https://github.com/Schereo/homebrew-tap) (its Settings → Deploy keys) |
 | `SPARKLE_ED_PRIVATE_KEY` | Private half of the EdDSA (ed25519) key that signs update archives and delta patches: the 32-byte seed in base64, as `generate_appcast --ed-key-file` reads it. See [In-app updates](#in-app-updates). |
 
@@ -65,7 +66,7 @@ The `build` job runs the checks and the build without any secrets and hands the 
 
 Dev releases use the bundle identifier `com.localvoice.dev` and the name **LocalVoice Test**, the same as local test builds, so they install next to a release.
 
-A release is cut with `./scripts/release.sh <version>` (it moves the Unreleased changelog section under the version and tags `v<version>`). Pushing the tag runs the same workflow, which builds **LocalVoice** with the bundle identifier `com.localvoice.app`, signs and notarizes it, and publishes the GitHub release `v<version>` with `LocalVoice-v<version>-arm64.dmg` and the changelog section as notes. The tag must match `VERSION`. Once the release is published, the workflow starts the website deploy ([`.github/workflows/cloudflare-workers.yml`](../.github/workflows/cloudflare-workers.yml)), which points the download button and its version label at the latest published release ([`scripts/stamp-site-release.py`](../scripts/stamp-site-release.py)); pre-releases are skipped. The link in `site/index.html` therefore never needs a manual bump; the committed page keeps the version it was written with.
+A release is cut with `./scripts/release.sh <version>` on a branch: it sets `VERSION`, moves the Unreleased changelog section under the version and commits both. The commit goes through a pull request like any other change, so anyone who can merge into `main` can release; merging it is the release. [`.github/workflows/release-tag.yml`](../.github/workflows/release-tag.yml) then tags the commit on `main` `v<version>`, unless the version is lower than the latest release or has no changelog section. It pushes the tag with the `RELEASE_TAG_DEPLOY_KEY` deploy key, because a tag pushed with the workflow's own token would start no workflow. An admin can still push a release tag by hand; the tag workflow leaves an existing tag alone. The tag runs the same build workflow, which builds **LocalVoice** with the bundle identifier `com.localvoice.app`, signs and notarizes it, and publishes the GitHub release `v<version>` with `LocalVoice-v<version>-arm64.dmg` and the changelog section as notes. The tag must match `VERSION`. Once the release is published, the workflow starts the website deploy ([`.github/workflows/cloudflare-workers.yml`](../.github/workflows/cloudflare-workers.yml)), which points the download button and its version label at the latest published release ([`scripts/stamp-site-release.py`](../scripts/stamp-site-release.py)); pre-releases are skipped. The link in `site/index.html` therefore never needs a manual bump; the committed page keeps the version it was written with.
 
 After the release is published, the `homebrew` job moves the cask in [Schereo/homebrew-tap](https://github.com/Schereo/homebrew-tap) (`Casks/localvoice.rb`) to the new version and checksum and pushes it with the deploy key, so `brew install --cask schereo/tap/localvoice` and `brew upgrade` get the release within minutes. Dev releases don't touch the cask. If the job fails, the release itself is fine: re-run the job, or edit `version` and `sha256` in the cask by hand (the checksum is in the release's `.sha256` file).
 
