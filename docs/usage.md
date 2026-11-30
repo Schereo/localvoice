@@ -23,9 +23,9 @@ Any other key pressed between taps voids the sequence, so `Cmd+C` quickly follow
 
 ## Microphone standby
 
-By default the microphone is opened when a recording starts and released the moment it ends, so the macOS indicator tracks your dictation exactly. Capture runs in its own process (see [how it works](how-it-works.md#staying-alive)), which makes the release a `kill` — instant, and immune to the CoreAudio deadlock that a normal teardown can hit. The trade-off is roughly 0.2 s to spin capture up at the start of a recording, and no pre-tap audio in the onset buffer (the in-recording protection against swallowed first syllables remains).
+By default the microphone is opened when a recording starts and released the moment it ends, so the macOS indicator tracks your dictation exactly. Capture runs in its own small process (see [how it works](how-it-works.md#the-microphone-lives-in-its-own-process)), which makes the release a `kill` — instant, and immune to the CoreAudio deadlock that a normal teardown can hit. A capture process is started ahead of the hotkey with no stream open, so opening the microphone takes a few tens of milliseconds (longer for a Bluetooth input). The trade-off: no pre-tap audio in the onset buffer (the in-recording protection against swallowed first syllables remains).
 
-If you prefer instant starts, enable **Microphone Standby** in Settings. The stream then stays open while the service runs, and the indicator with it. Idle audio is held only as a rolling 0.45 s in memory and never stored or sent anywhere.
+If you prefer instant starts, enable **Microphone Standby** in Settings. The stream then stays open while dictation is on, and the indicator with it. Idle audio is held only as a rolling 0.45 s in memory and never stored or sent anywhere.
 
 ## Language modes
 

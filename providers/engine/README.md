@@ -1,6 +1,6 @@
 # LocalVoice Engine
 
-`localvoice-engine` is the Apple Silicon helper that runs LocalVoice's speech models offline: Whisper Large V3 Turbo through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6 (ggml on Metal), Parakeet and Nemotron Unified through [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.18.4 (Core ML), and Qwen3-ASR 1.7B through [speech-swift](https://github.com/soniqo/speech-swift) 0.0.30 (only its `Qwen3ASR` product, on MLX). Requires Swift 6.2 or later, CMake and Xcode's Metal toolchain to build; runs on macOS 15 or later. The Python service starts one helper per loaded model and talks to it over stdin and stdout.
+`localvoice-engine` is the Apple Silicon helper that runs LocalVoice's speech models offline: Whisper Large V3 Turbo through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6 (ggml on Metal), Parakeet and Nemotron Unified through [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.18.4 (Core ML), and Qwen3-ASR 1.7B through [speech-swift](https://github.com/soniqo/speech-swift) 0.0.30 (only its `Qwen3ASR` product, on MLX). Requires Swift 6.2 or later, CMake and Xcode's Metal toolchain to build; runs on macOS 15 or later. The app starts one helper per loaded model (`src/localvoice-engine-client.swift`) and talks to it over stdin and stdout.
 
 ## Build
 
@@ -97,7 +97,7 @@ whisper.cpp's `whisper_full` runs openai-whisper's decoding loop; the helper con
 - A segment whose text still fails openai's repetition test (zlib compression ratio above 2.4) after the ladder is decoded again from scratch over its time span, without the prompt. The retry is trusted, silence included; if it fails, the original stays.
 - Whisper Large V3 Turbo never scores silence as non-speech: its no-speech probability stays near 1e-10, in mlx-whisper too. A request without a single 100 ms frame at an RMS of 0.01 (about -40 dBFS, the level LocalVoice's recorder treats as speech without its VAD) is therefore answered with empty text and not decoded.
 
-The log-mel spectrogram is computed once per request; language detection, the decode and any repair read it from whisper.cpp's state. Auto costs one extra encoder pass for the detection. Collapsing short loops and the prompt-echo filter stay in Python. Before ready, the helper detects the language of and decodes a second of quiet noise with a short prompt, so Metal has compiled its shader library and built every pipeline before the first dictation.
+The log-mel spectrogram is computed once per request; language detection, the decode and any repair read it from whisper.cpp's state. Auto costs one extra encoder pass for the detection. Collapsing short loops and the prompt-echo filter run in the app's client. Before ready, the helper detects the language of and decodes a second of quiet noise with a short prompt, so Metal has compiled its shader library and built every pipeline before the first dictation.
 
 ## Offline Smoke Test
 

@@ -16,16 +16,24 @@ Please include:
 
 | Path | What it is |
 |---|---|
-| `src/ctrlspeak-overlay.swift` | The pill UI — a standalone AppKit process driven by a line protocol on stdin. |
-| `src/ctrlspeak-launcher.swift` | The native launcher inside `LocalVoice.app`, including the permission wizard (`--setup`). |
+| `src/ctrlspeak-launcher.swift` | The app: menu bar, Settings, setup (including the permission wizard, `--setup`), and the dictation it hosts. |
+| `src/localvoice-dictation.swift` | `DictationService`: the recording state machine, the transcription worker, the segment ticker, the watchdog. |
+| `src/localvoice-segmenter.swift`, `src/localvoice-vad.swift` | The onset roll, Silero VAD (Swift, over the pinned `silero_vad.jit`), segments and the quiet tail. |
+| `src/localvoice-capture.swift`, `src/ctrlspeak-mic.swift` | The microphone: the app's driver and the native helper process that owns the stream. |
+| `src/localvoice-engine-client.swift` | The clients of the engine helper: framing, restarts, splitting long audio, prompt and echo filters. |
+| `src/localvoice-output.swift` | Inserting the text (pasteboard, ⌘V, Accessibility check), media pause, sounds. |
+| `src/localvoice-dictation-settings.swift`, `src/localvoice-dictation-commands.swift`, `src/localvoice-pipeline-support.swift` | Settings as dictation reads them, the commands between shortcuts and dictation, and shared pieces (work queue, log, helper processes). |
+| `src/localvoice-dev-seam.swift` | Dev builds only: dictation from a WAV file into a text file, for tests without permissions. |
+| `src/ctrlspeak-overlay.swift` | The pill UI, driven by a line protocol; in the app, and as a standalone process for previews. |
 | `src/localvoice-model-store.swift`, `src/localvoice-model-catalog.swift` | The model store (status, download, verify, remove) and the pinned catalogue of models and their files. |
 | `src/localvoice-updater.swift` | In-app updates through [Sparkle](https://sparkle-project.org); a stub in builds without Sparkle. |
-| `src/localvoice-shortcuts.swift` | The shortcut model and config format, global shortcuts (event tap, Carbon hotkeys) and the command channel to the service. |
+| `src/localvoice-shortcuts.swift` | The shortcut model and config format, and global shortcuts (event tap, Carbon hotkeys). |
 | `src/localvoice-shortcut-recorder.swift` | The shortcut recorder in Settings: keycaps, field and popover. |
-| `src/ctrlspeak-icon.swift` | Generates the app icon at install time. |
+| `src/ctrlspeak-icon.swift` | Generates the app icon at build time. |
+| `src/app-sources.txt` | The sources of the app executable, read by `check.sh` and the build scripts. |
 | `providers/engine/` | `localvoice-engine`, the native helper that runs Whisper (whisper.cpp), Parakeet, Nemotron (FluidAudio) and Qwen3-ASR (speech-swift, MLX); built by `scripts/build-engine.sh`. |
-| `patches/ctrlspeak-1.8.0/` | Files that replace their [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) counterparts when the app is built. |
-| `scripts/` | Building, signing and releasing the app (`build-app`, `build-dev-app`, `build-runtime`, `sign-app`, …), `check.sh`, and `preview-overlay.sh`. |
+| `tests/*.swift` | The test executables `check.sh` builds and runs (dictation, segmentation, VAD, engine clients, capture, output, settings, shortcuts, model store). |
+| `scripts/` | Building, signing and releasing the app (`build-app`, `build-dev-app`, `build-engine`, `sign-app`, `make-appcast`, …; the Python ones are developer tools and never ship), `check.sh`, `localvoice-models.swift`, `localvoice-transcribe.swift` and `preview-overlay.sh`. |
 
 ## Working on the pill UI
 
@@ -38,21 +46,23 @@ You never need to record to see your changes:
 compiles `src/ctrlspeak-overlay.swift` into a temporary directory and drives
 that build, so it always shows your current source.
 
-The pill speaks a line protocol on stdin — `state <mode>`, `level <0..1>`,
+The standalone pill speaks a line protocol on stdin — `state <mode>`, `level <0..1>`,
 `progress <0..1>` (negative = indeterminate), `detail <text>`, `quit` — so you
 can also puppet it directly from a shell.
 
-## Working on the patches
+## Working on dictation
 
-Keep diffs against upstream ctrlSPEAK as small as possible: the patch set is
-re-verified against one exact upstream version (see `UPSTREAM_VERSION` in
-`scripts/build-app.py`), and every extra divergence makes the next version bump harder.
-New functionality that does not need to live inside upstream files should be a
-new module (like `overlay.py` or `model_download.py`).
+The behaviour lives in Swift and is covered by test executables that need no
+microphone, keyboard or model: `tests/dictation_tests.swift` drives
+`DictationService` with fakes for the model, the microphone, the pill, sounds,
+media and insertion; the engine and capture tests start the test binary itself
+as a stand-in helper. Add a test with the change.
 
 To try a change in the app, build a test app with `python3 -B scripts/build-dev-app.py`
-(see [setup](docs/setup.md#local-test-app)); `./scripts/check.sh` runs the tests and
-every native build without launching anything.
+(see [setup](docs/setup.md#local-test-app)). It can run a whole dictation from a
+WAV file without permissions (`LOCALVOICE_TEST_WAV`, see
+[development checks](docs/development-checks.md#the-whole-pipeline-from-a-file)).
+`./scripts/check.sh` runs the tests and every native build without launching anything.
 
 ## Pull requests
 

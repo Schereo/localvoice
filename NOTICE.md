@@ -1,8 +1,12 @@
 # Third-party notice
 
-This repository includes modified files from [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) version 1.8.0.
+LocalVoice's dictation began as a patched copy of [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) version 1.8.0. The Swift code that replaced it (the recording state machine, segmentation and the onset roll, the engine clients, insertion, media pause, the Silero VAD port) is derived from those files, and the start and stop sounds (`assets/sounds/on.wav`, `off.wav`) are ctrlSPEAK's.
 
-ctrlSPEAK is Copyright (c) Nav Patel and distributed under the MIT License. The modified files are included under the same terms. The custom Swift recording overlay and installation scripts are also distributed under the repository's MIT License.
+ctrlSPEAK is Copyright (c) Nav Patel and distributed under the MIT License; its license text is in `assets/licenses/ctrlSPEAK-LICENSE`, and the app ships it as `Contents/Resources/Legal/ctrlSPEAK-LICENSE`. The derived code and the rest of the repository are distributed under the repository's MIT License.
+
+## Silero VAD
+
+The app bundles the [Silero VAD](https://github.com/snakers4/silero-vad) v6.2.1 weights (`silero_vad.jit`, MIT) and runs them with its own Swift implementation of the model.
 
 ## The engine helper
 

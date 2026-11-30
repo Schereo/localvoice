@@ -1,6 +1,18 @@
 # Development Checks
 
-Run `./scripts/check.sh` after a change. It checks shell and Python syntax, runs isolated tests, builds the AppKit code on Apple Silicon, exercises the Model Library with a fake store, and tests the model store (`tests/model_store_tests.swift`) against a fake Hugging Face. The test runner needs Python 3.9 or later; override it with `LOCALVOICE_CHECK_PYTHON=/path/to/python3` if needed. The check does not open the GUI, contact a model host, request permissions or touch the installed app.
+Run `./scripts/check.sh` after a change. It checks shell syntax and the build tools' Python, runs their tests, builds the app (both Swift language modes, the previews, the Sparkle build when fetched) on Apple Silicon, exercises the Model Library with a fake store, tests the model store (`tests/model_store_tests.swift`) against a fake Hugging Face, and runs the dictation test suites:
+
+| Suite | Covers |
+|---|---|
+| `tests/dictation_tests.swift` | The recording state machine: toggle, hold and its queued stop and cancel, finish and discard, Esc dropping queued audio and late decodes, media pause beside the microphone open, the pill only once capture is live, the pause decode and its reuse, the live preview, streaming chunks, the session gate, sounds, delivery outcomes, idle unload and reload, settings applied while running, the watchdog, ⌥Esc, a model that does not load |
+| `tests/segmenter_tests.swift` | The onset roll, the silence cut, the quiet tail and preview reuse, the RMS fallback, streaming chunks |
+| `tests/vad_tests.swift` | Silero VAD: the digest check, the ZIP reader, and the probabilities of the NumPy implementation it replaced (`tests/fixtures/silero-vad-vectors.json`, with the weights from `build/dev`) |
+| `tests/engine_client_tests.swift` | The engine clients against a stand-in helper: framing, restarts, splitting, language, vocabulary, loop and echo filters |
+| `tests/capture_tests.swift` | The microphone driver against a stand-in `ctrlspeak-mic`: standby, fallback, failures, device resolution |
+| `tests/output_tests.swift` | Insertion decisions, the clipboard round trip on a private pasteboard, media pause, sounds |
+| `tests/dictation_settings_tests.swift` | Defaults and parsing of the settings dictation reads |
+
+The Python build tool tests need Python 3.9 or later; override it with `LOCALVOICE_CHECK_PYTHON=/path/to/python3` if needed. The check does not open the GUI, contact a model host, request permissions or touch the installed app.
 
 ## Model Library Preview
 
@@ -19,10 +31,8 @@ The preview simulates model actions without using your installed models.
 ```sh
 out="$(mktemp -d)"
 xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
-  -D SETTINGS_PREVIEW -D OVERLAY_EMBEDDED src/ctrlspeak-launcher.swift src/localvoice-model-library.swift \
-  src/localvoice-model-catalog.swift src/localvoice-model-store.swift \
-  src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift \
-  src/ctrlspeak-overlay.swift -o "$out/settings-preview"
+  -D SETTINGS_PREVIEW -D OVERLAY_EMBEDDED $(grep -v '^#' src/app-sources.txt | sed 's|^|src/|') \
+  -o "$out/settings-preview"
 SETTINGS_PREVIEW_ICON=assets/icon.png "$out/settings-preview"
 ```
 
@@ -30,7 +40,7 @@ The preview shows the Settings window on its own. It keeps its settings in a scr
 
 ## Dev Build Beside the Installed App
 
-The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py`, compiled with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, service state) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models:
+The app takes a per-user lock in `~/Library/Application Support/LocalVoice`, so a second copy exits while LocalVoice runs. A dev build (`scripts/build-dev-app.py`, compiled with `-D LOCALVOICE_DEV_BUILD`) honours `LOCALVOICE_DATA_DIR` for that folder (lock, selected model, `service.log`) and `LOCALVOICE_MODELS_DIR` for the model store, so it runs beside the installed app without touching its models:
 
 ```sh
 LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
@@ -39,15 +49,33 @@ LOCALVOICE_DATA_DIR="$(mktemp -d)" LOCALVOICE_MODELS_DIR="$(mktemp -d)" \
 
 Release builds ignore both variables; `scripts/localvoice-models.swift` always honours `LOCALVOICE_MODELS_DIR`. Dictation in the dev build still needs its own microphone, accessibility and input monitoring permissions.
 
-## Offline Model Smoke Test
+### The whole pipeline from a file
 
-Run with the private app's Python (it needs NumPy) and the engine helper from `scripts/build-engine.sh`. The model must already be installed; the script never fetches it. It processes one second of synthetic silence by default, so it needs neither a microphone nor real audio.
+A dev build can record a WAV file (16 kHz mono, 16-bit) instead of the microphone: it starts a recording once the model is ready, plays the file into it at real-time pace (so the VAD, the silence cuts and the pause decodes run as for speech), stops a second after it and writes the transcript to a file instead of inserting it. It needs no permissions and takes no keys from other apps:
 
 ```sh
-<runtime-python> -I -B scripts/smoke-model.py whisper-turbo --engine build/engine/dist/localvoice-engine
+data="$(mktemp -d)"; printf parakeet-ultra > "$data/selected-model"
+LOCALVOICE_DATA_DIR="$data" LOCALVOICE_MODELS_DIR=/path/to/Models \
+LOCALVOICE_TEST_WAV=speech.wav LOCALVOICE_TEST_RESULT="$data/result.txt" LOCALVOICE_TEST_QUIT=1 \
+  "build/dev/LocalVoice.app/Contents/MacOS/LocalVoice"
+cat "$data/result.txt"; cat "$data/service.log"
 ```
 
-For a quality comparison, pass `--manifest clips.json` and run each model in a separate process. Each entry is `{"path":"sample.wav","language":"de","reference":"Referenztext"}` with `de`, `en` or `auto`, a 16 kHz mono WAV and a path relative to the manifest; `--vocabulary "Ada, MLX"` sends a prompt. The report gives model load time, decode time and normalized word error rate. It does not print the transcripts. This measures the Whisper client and helper, not voice activity detection or the hotkey-to-paste path.
+The release identity (`com.localvoice.app`) ignores `LOCALVOICE_TEST_WAV`.
+
+## Offline Model Smoke Test
+
+`scripts/localvoice-transcribe.swift` runs a verified local model through the app's engine client, without the app or a microphone. The model must already be installed; the tool never fetches it. Without recordings it decodes one second of silence.
+
+```sh
+out="$(mktemp -d)"
+xcrun swiftc -O -parse-as-library src/localvoice-pipeline-support.swift src/localvoice-dictation-settings.swift \
+  src/localvoice-engine-client.swift scripts/localvoice-transcribe.swift -o "$out/localvoice-transcribe"
+"$out/localvoice-transcribe" whisper-turbo --engine build/engine/dist/localvoice-engine \
+  --model-dir "$(localvoice-models resolve whisper-turbo)" --wav speech.wav --expect "Guten Morgen"
+```
+
+For a quality comparison, pass `--manifest clips.json`: a list of `{"path":"sample.wav","language":"de","reference":"Referenztext"}` with `de`, `en` or `auto`, a 16 kHz mono WAV and a path relative to the manifest; `--vocabulary "Ada, MLX"` sends the vocabulary as Whisper's prompt or Qwen's context. The report gives model load time, decode time and the word error rate; `--print` adds the transcripts. This measures the engine client and helper, not voice activity detection or the hotkey-to-paste path (the file test above covers that).
 
 ## Release Gate
 
@@ -76,9 +104,9 @@ export LOCALVOICE_MODELS_DIR="$(mktemp -d)" LOCALVOICE_ENGINE=/path/to/localvoic
 It also has `status`, `resolve MODEL` (prints the verified directory) and `remove MODEL`; Ctrl-C cancels a download. Then run:
 
 ```sh
-python3 -I -B scripts/smoke-parakeet.py parakeet-ultra \
-  --worker "$LOCALVOICE_ENGINE" --model-dir "$("$out/localvoice-models" resolve parakeet-ultra)" \
+"$out/localvoice-transcribe" parakeet-ultra \
+  --engine "$LOCALVOICE_ENGINE" --model-dir "$("$out/localvoice-models" resolve parakeet-ultra)" \
   --wav speech-16k-mono.wav --expect "Guten Morgen"
 ```
 
-Run with network access blocked to verify the offline path. The test uses the app's store and worker bridge, not the microphone or pasteboard. The picker uses automatic language selection when Parakeet is active. To test Nemotron Unified, request `download nemotron-unified-0.6b` and use that ID in the same smoke test, optionally with `--language de|en|auto`; each language runs in its own worker.
+Run with network access blocked to verify the offline path. The test uses the app's store and engine client, not the microphone or pasteboard. Parakeet always selects the language automatically. To test Nemotron Unified, request `download nemotron-unified-0.6b` and use that ID in the same smoke test, optionally with `--language de|en|auto`; each language runs in its own helper.

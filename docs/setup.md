@@ -2,11 +2,11 @@
 
 ## Private App
 
-The private build keeps the upstream Python code, runtime and native helpers in `LocalVoice.app`. It does not install a Homebrew formula, patch another app, or write a LaunchAgent. To build it:
+`LocalVoice.app` is native code throughout: the app, the microphone helper `ctrlspeak-mic` and the engine helper, with the Silero VAD weights, the sounds and the licenses. There is no Python runtime in it. It does not install a Homebrew formula, patch another app, or write a LaunchAgent. To build it:
 
-1. Use [`scripts/build-runtime.sh --help`](../scripts/build-runtime.sh) to prepare the relocatable ARM64 runtime archive from local, checksum-pinned inputs. `--check-inputs` checks the archives, wheel lock and license inputs without executing the runtime.
-2. Build the [engine helper](development-checks.md#engine-helper) with `scripts/build-engine.sh`. Pass what it stages in `build/engine/dist` (helper, `mlx.metallib`, licenses) to `scripts/build-app.sh`, along with the produced runtime archive and digest, the pinned ctrlSPEAK source archive and a deployment target.
-3. Run `scripts/build-app.sh --verify /path/to/LocalVoice.app` on the staged bundle. Signing, notarization and a run on the oldest supported macOS are separate release checks.
+1. Build the [engine helper](development-checks.md#engine-helper) with `scripts/build-engine.sh`.
+2. Pass what it stages in `build/engine/dist` (helper, `mlx.metallib`, licenses) to `scripts/build-app.sh`, with the pinned `silero_vad.jit` and its license (`--vad-artifact`, `--vad-license`) and a deployment target (`--min-macos 15.0`).
+3. Run `scripts/build-app.sh --verify /path/to/LocalVoice.app` on the staged bundle. It also refuses a bundle with Python in it. Signing, notarization and a run on the oldest supported macOS are separate release checks.
 
 The build commands do not fetch inputs.
 
@@ -20,26 +20,24 @@ The app exposes these actions in its menu:
 | **Launch at Login** | Registers the app with macOS only if enabled. |
 | **Check for Updates…** | Release and dev builds only: looks for a new version now. A found update replaces this item with **Update to LocalVoice x.y.z…** at the top of the menu and puts a dot on the icon. See [In-app updates](#in-app-updates). |
 
-The app keeps owned models in `~/Library/Application Support/LocalVoice/Models`. It does not write dictated text to logs or to an existing ctrlSPEAK history database. To uninstall, turn off **Launch at Login**, quit, and move the app to Trash. Model files and preferences are not removed with the app.
+The app keeps owned models in `~/Library/Application Support/LocalVoice/Models`. It does not write dictated text to logs (`service.log` there holds only what dictation did, never what was said). To uninstall, turn off **Launch at Login**, quit, and move the app to Trash. Model files and preferences are not removed with the app.
 
 If access is missing, the window opens without requesting anything and updates live. The next step is highlighted and holds the default button; the others stay clickable. For Accessibility and Input Monitoring, **Open Settings…** opens the list and a guide panel: drag the app icon in and switch it on; the panel confirms and offers the next step without leaving System Settings. If macOS offers **Quit & Reopen**, choose it; LocalVoice also offers **Reopen** when Input Monitoring is on but not yet in effect, and resumes on the finished window. When the first model is ready after setup, a short screen shows the hotkey gesture and where Settings are. Test builds are a new identity after every rebuild: rows granted to an earlier build show **Old entry**, and **Re-add…** removes that entry (`tccutil reset`) before adding the app again.
 
 ## Local Test App
 
-On Apple Silicon with macOS 15+, Command Line Tools and Python 3.11:
+On Apple Silicon with macOS 15+, Command Line Tools and Python 3 (for the build script only):
 
 ```sh
 python3 -B scripts/build-dev-app.py
 open build/dev/LocalVoice.app
 ```
 
-The build downloads development dependencies and pinned upstream source, not model weights. It uses an isolated virtual environment and ad-hoc signing; no Developer ID or Homebrew installer is needed. Keep the app and `build/dev/venv` where the build put them. Add `--engine /path/to/localvoice-engine` to reuse an existing engine build. This is a local test build, not a redistributable app.
-
-Add `--portable` to embed a pinned standalone CPython (python-build-standalone) in the app instead of referencing `build/dev/venv`. The bundle can then be moved, zipped and run on another Apple Silicon Mac. `--version` and `--build-number` set the bundle version. Python dependencies other than `mlx-whisper` are not pinned, so two portable builds can differ.
+The build downloads the pinned Silero VAD weights and Sparkle, not model weights, builds the engine helper unless `--engine /path/to/localvoice-engine` reuses one, and signs ad hoc; no Developer ID or Homebrew installer is needed. The bundle can be moved, zipped and run on another Apple Silicon Mac. `--version` and `--build-number` set the bundle version.
 
 ## Releases and Dev Releases
 
-Every push to `main` (every merged PR) runs [`.github/workflows/build.yml`](../.github/workflows/build.yml) on a GitHub-hosted Apple Silicon runner: `scripts/check.sh`, then a `--portable` build that is signed with the Developer ID ([`scripts/sign-app.py`](../scripts/sign-app.py)) and packed into a signed disk image, which Apple notarizes ([`scripts/notarize-app.sh`](../scripts/notarize-app.sh)); it is published as a pre-release tagged `v<VERSION>-dev.<run>`. The last ten dev releases are kept. Changes that only touch `site/`, `docs/` or Markdown files don't trigger a build. It can also be started manually from the Actions tab.
+Every push to `main` (every merged PR) runs [`.github/workflows/build.yml`](../.github/workflows/build.yml) on a GitHub-hosted Apple Silicon runner: `scripts/check.sh`, then a build with `scripts/build-dev-app.py` that is signed with the Developer ID ([`scripts/sign-app.py`](../scripts/sign-app.py)) and packed into a signed disk image, which Apple notarizes ([`scripts/notarize-app.sh`](../scripts/notarize-app.sh)); it is published as a pre-release tagged `v<VERSION>-dev.<run>`. The last ten dev releases are kept. Changes that only touch `site/`, `docs/` or Markdown files don't trigger a build. It can also be started manually from the Actions tab.
 
 To install a dev release:
 
@@ -77,7 +75,7 @@ Release and dev builds update themselves with [Sparkle](https://sparkle-project.
 
 - **In the app.** The updater starts once setup is done (permissions granted, a model chosen). From then on it looks for an update once a day (`SUEnableAutomaticChecks` is on, so Sparkle asks nothing first); the switch under **Settings › General › Updates** turns that off. Before setup is done, LocalVoice contacts no update server. A found update does not open a window: the menu bar icon gets a dot, the menu leads with **Update to LocalVoice x.y.z…**, and **Settings › General › Updates** offers the same button next to the switch for automatic checks. With the menu bar icon hidden, Sparkle shows the update in its own window instead. Installing quits LocalVoice (and its service), replaces the app in place and reopens it; permissions, models and settings stay, because the bundle identifier and the Developer ID stay the same.
 - **The feed.** `build-dev-app.py --feed-url` writes `SUFeedURL` and `SUPublicEDKey` into `Info.plist`; builds without it (local test builds, the private app) have no updater. Releases read `releases/latest/download/appcast.xml`, so each new release takes over as soon as it is published. Dev builds read `releases/download/dev-feed/appcast.xml` from the fixed `dev-feed` pre-release, which every dev build replaces; GitHub's latest link skips pre-releases. Don't delete `dev-feed`.
-- **Delta patches.** After notarization, and after the certificate is gone, the `sign` job runs [`scripts/make-appcast.py`](../scripts/make-appcast.py). It downloads the disk images of the last two builds of the same channel that already have the updater (those with an `appcast.xml` asset), and Sparkle's `generate_appcast` writes the feed and one patch per earlier build (`LocalVoice<new>-<old>.delta`). Most of the 1.4-GB app (the Python runtime) does not change between builds, so a patch is a few MB instead of the 540-MB image. Before applying a patch, Sparkle checks that the installed app is exactly the published one; a copy that was changed, or is more than two builds behind, downloads the full image. The patches and the feed are attached to the release. Making two patches takes a few minutes and up to about 8 GB of memory on the runner.
+- **Delta patches.** After notarization, and after the certificate is gone, the `sign` job runs [`scripts/make-appcast.py`](../scripts/make-appcast.py). It downloads the disk images of the last two builds of the same channel that already have the updater (those with an `appcast.xml` asset), and Sparkle's `generate_appcast` writes the feed and one patch per earlier build (`LocalVoice<new>-<old>.delta`). Most of the app (the engine helper and its `mlx.metallib`) does not change between builds, so a patch is a few MB instead of the full image. Before applying a patch, Sparkle checks that the installed app is exactly the published one; a copy that was changed, or is more than two builds behind, downloads the full image. The patches and the feed are attached to the release. Making two patches takes a few minutes and up to about 8 GB of memory on the runner.
 - **Build numbers.** Sparkle offers a build only if its `CFBundleVersion` is higher than the installed one. CI sets it to the number of commits on `main` (`git rev-list --count HEAD`), which only grows; the run number restarts whenever the workflow does. Dev builds share their short version (`1.4.0`), so the menu shows the build number with it.
 - **The key.** Sparkle accepts an update only if the archive or patch is signed with the EdDSA key whose public half is in the installed app (`SPARKLE_PUBLIC_KEY` in [`scripts/build-dev-app.py`](../scripts/build-dev-app.py)), and only if the new app carries the same Developer ID. The private half is the `SPARKLE_ED_PRIVATE_KEY` secret. Keep a copy of it outside GitHub: without it, no installed copy accepts another update, and everyone has to download the next version by hand. A new key can only be introduced through a release signed with the old one.
 - **Locally.** `make-appcast.py --base <earlier.dmg> --url-prefix http://127.0.0.1:8000/` builds a feed and patches from local images, without GitHub, for a dry run against a local web server.
