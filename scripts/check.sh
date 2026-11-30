@@ -68,6 +68,12 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
   "$BUILD/shortcuts-smoke"
+  # The recording pill through whole dictations: its window must always hold the capsule.
+  # It shows at the bottom of the screen for a few seconds.
+  xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx13.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    src/ctrlspeak-overlay.swift tests/overlay_smoke.swift -o "$BUILD/overlay-smoke"
+  "$BUILD/overlay-smoke"
 else
   echo "Skipping native builds: Apple Silicon macOS required"
 fi

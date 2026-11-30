@@ -84,6 +84,10 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
 
 - Enter and Esc pressed to end a recording no longer also reach the app you
   are typing in (Enter used to send the message in Slack and similar apps).
+- The recording pill no longer shows as a grey rectangle with blurred bands
+  above and below it, cut off left and right. It happened on the recording
+  after a short result such as "Copied" had followed live text: the pill's
+  window stayed at that result's width.
 
 ## [1.4.0] — 2026-11-27
 
