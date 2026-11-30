@@ -49,6 +49,12 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
 
 ### Changed
 
+- The model table reads at a glance. Each model shows who made it and when it
+  came out instead of a description, and two columns rate how accurately it
+  transcribes German and English with one to five dots, taken from the Hugging
+  Face Open ASR Leaderboard (each dot less is about a fifth more wrong words
+  than the best model offered). Pointing at a rating shows the error rate and
+  its source; models the leaderboard does not list are marked as estimates.
 - LocalVoice looks for updates once a day by default instead of asking first;
   the switch under **Settings › General › Updates** turns it off. Copies of
   1.4.0 still ask once before their first check.

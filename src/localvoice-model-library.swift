@@ -42,33 +42,92 @@ enum DictationVocabulary {
     static func isSupported(by model: String) -> Bool { models.contains(model) }
 }
 
-// What the library says about a model beyond the store's catalog. Only facts the
-// code relies on: which languages can be chosen, how the model runs, its size.
+// What the library says about a model beyond the store's catalog: who made it, when it
+// came out, what sets it apart, and how often it gets words wrong in each language.
+//
+// Error rates are word error rates in percent from the Hugging Face Open ASR Leaderboard
+// (v1.17, November 2026): German is the mean of FLEURS and Common Voice, English the
+// leaderboard's English average. Models it does not list are estimated from their
+// makers' comparison with a listed model, and say so.
 private struct ModelLibraryDetails {
+    struct Accuracy {
+        let errorRate: Double
+        // nil: measured on the leaderboard; otherwise what the estimate is based on.
+        let estimate: String?
+    }
+
+    let maker: String
+    // Month and year the model weights were published.
+    let released: String
     let summary: String
-    let languages: String
+    let german: Accuracy?
+    let english: Accuracy?
 
     static func of(_ id: String) -> ModelLibraryDetails {
         switch id {
         case "whisper-turbo-fp16":
-            ModelLibraryDetails(summary: "Full precision. Runs on the GPU.", languages: "German, English")
+            ModelLibraryDetails(maker: "OpenAI", released: "Oct 2024", summary: "Full precision. Runs on the GPU.",
+                                german: .init(errorRate: 6.12, estimate: nil),
+                                english: .init(errorRate: 8.75, estimate: nil))
         case "whisper-turbo-q4":
-            ModelLibraryDetails(summary: "4-bit version. Under a third the size.",
-                                languages: "German, English")
+            ModelLibraryDetails(maker: "OpenAI", released: "Oct 2024",
+                                summary: "4-bit version of Whisper Large V3 Turbo. Under a third the size.",
+                                german: .init(errorRate: 6.12, estimate: "the full-precision model"),
+                                english: .init(errorRate: 8.75, estimate: "the full-precision model"))
         case "parakeet-ultra":
-            ModelLibraryDetails(summary: "Larger Parakeet, on the Neural Engine.",
-                                languages: "Detected automatically")
+            ModelLibraryDetails(maker: "Moondream", released: "Sep 2026",
+                                summary: "NVIDIA Parakeet, retrained. Recognizes the language by itself.",
+                                german: .init(errorRate: 3.78, estimate: nil),
+                                english: .init(errorRate: 6.56, estimate: nil))
         case "parakeet-redux":
-            ModelLibraryDetails(summary: "The smallest Parakeet download.",
-                                languages: "Detected automatically")
+            ModelLibraryDetails(maker: "Moondream", released: "Sep 2026",
+                                summary: "The smallest Parakeet download. Recognizes the language by itself.",
+                                german: .init(errorRate: 5.41, estimate: "Moondream's comparison with Parakeet V3"),
+                                english: .init(errorRate: 7.37, estimate: "Moondream's comparison with Parakeet V3"))
         case "nemotron-unified-0.6b":
-            ModelLibraryDetails(summary: "NVIDIA, on the Neural Engine. Fast.", languages: "German, English")
+            ModelLibraryDetails(maker: "NVIDIA", released: "Oct 2026", summary: "Runs on the Neural Engine. Fast.",
+                                german: .init(errorRate: 4.06, estimate: "NVIDIA's comparison with Parakeet V3"),
+                                english: .init(errorRate: 6.68, estimate: "NVIDIA's comparison with Parakeet V3"))
         case "qwen3-asr-1.7b":
-            ModelLibraryDetails(summary: "Alibaba. Most accurate, on the GPU.",
-                                languages: "German, English")
+            ModelLibraryDetails(maker: "Alibaba", released: "Jan 2026", summary: "Runs on the GPU.",
+                                german: .init(errorRate: 3.88, estimate: nil),
+                                english: .init(errorRate: 6.15, estimate: nil))
         default:
-            ModelLibraryDetails(summary: "", languages: "")
+            ModelLibraryDetails(maker: "", released: "", summary: "", german: nil, english: nil)
         }
+    }
+
+    static let ratedIDs = [
+        "whisper-turbo-fp16", "whisper-turbo-q4", "parakeet-ultra", "parakeet-redux",
+        "nemotron-unified-0.6b", "qwen3-asr-1.7b",
+    ]
+
+    /// One to five dots against the most accurate model the library offers for that
+    /// language: each dot less is about a fifth more errors. Smaller gaps don't show,
+    /// because a leaderboard average can't tell them apart in everyday dictation.
+    static func dots(_ accuracy: Accuracy?, best: Double) -> Int? {
+        guard let accuracy, accuracy.errorRate > 0, best > 0 else { return nil }
+        let steps = (log(accuracy.errorRate / best) / log(1.2)).rounded()
+        return Int(min(max(5 - steps, 1), 5))
+    }
+
+    static let bestGerman = ratedIDs.compactMap { of($0).german?.errorRate }.min() ?? 0
+    static let bestEnglish = ratedIDs.compactMap { of($0).english?.errorRate }.min() ?? 0
+
+    var germanDots: Int? { Self.dots(german, best: Self.bestGerman) }
+    var englishDots: Int? { Self.dots(english, best: Self.bestEnglish) }
+
+    var byline: String {
+        [maker, released].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    static func describe(_ accuracy: Accuracy?, language: String) -> String? {
+        guard let accuracy else { return nil }
+        let rate = accuracy.errorRate.formatted(.number.precision(.fractionLength(1)))
+        if let estimate = accuracy.estimate {
+            return "\(language): about \(rate) % of words wrong, estimated from \(estimate)."
+        }
+        return "\(language): \(rate) % of words wrong on the Open ASR Leaderboard (November 2026)."
     }
 }
 
@@ -98,9 +157,8 @@ extension ModelLibraryBackend {
 // Layout shared by the header and every row, so the columns line up.
 private enum ModelLibraryMetrics {
     static let inset: CGFloat = 20
-    static let languageWidth: CGFloat = 156
-    // Embedded in Settings, beside its sidebar: "Detected automatically" wraps instead.
-    static let compactLanguageWidth: CGFloat = 132
+    static let ratingWidth: CGFloat = 56
+    static let ratingGap: CGFloat = 12
     static let sizeWidth: CGFloat = 72
     static let actionWidth: CGFloat = 132
     static let buttonWidth: CGFloat = 104
@@ -147,6 +205,49 @@ final class ModelLibrarySeparator: ModelLibraryLayerView {
     }
 
     required init?(coder: NSCoder) { nil }
+}
+
+/// Five dots, the filled ones counting from the left. Draws in the current appearance.
+final class ModelLibraryRating: NSView {
+    static let count = 5
+    private static let diameter: CGFloat = 7
+    private static let spacing: CGFloat = 4
+
+    var value: Int? {
+        didSet {
+            isHidden = value == nil
+            needsDisplay = true
+        }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        let count = CGFloat(Self.count)
+        return NSSize(width: count * Self.diameter + (count - 1) * Self.spacing, height: Self.diameter)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let value else { return }
+        let d = Self.diameter
+        let y = ((bounds.height - d) / 2).rounded()
+        for index in 0..<Self.count {
+            let dot = NSRect(x: CGFloat(index) * (d + Self.spacing), y: y, width: d, height: d)
+            (index < value ? NSColor.labelColor : NSColor.quaternaryLabelColor).setFill()
+            NSBezierPath(ovalIn: dot).fill()
+        }
+    }
 }
 
 extension NSColor {
@@ -200,9 +301,6 @@ final class ModelLibraryViewController: NSViewController {
     // A page of another window (Settings): that window owns its size, and the margins match its pages.
     private let embedded: Bool
     private let top: CGFloat
-    private var languageWidth: CGFloat {
-        embedded ? ModelLibraryMetrics.compactLanguageWidth : ModelLibraryMetrics.languageWidth
-    }
     /// Called after every refresh, for views elsewhere that depend on the models.
     var onRefresh: (() -> Void)?
 
@@ -372,10 +470,16 @@ final class ModelLibraryViewController: NSViewController {
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
         let model = modelLibraryLabel("Model", size: 12, color: .secondaryLabelColor)
-        let languages = modelLibraryLabel("Languages", size: 12, color: .secondaryLabelColor)
+        let german = modelLibraryLabel("German", size: 12, color: .secondaryLabelColor)
+        let english = modelLibraryLabel("English", size: 12, color: .secondaryLabelColor)
         let size = modelLibraryLabel("Size", size: 12, color: .secondaryLabelColor)
         size.alignment = .right
-        for label in [model, languages, size] { header.addSubview(label) }
+        let scale = "How accurately the model transcribes %@ speech: more dots, fewer wrong words. "
+            + "Each dot less is about a fifth more errors than the best model here. "
+            + "Point at a rating for its error rate and source."
+        german.toolTip = String(format: scale, "German")
+        english.toolTip = String(format: scale, "English")
+        for label in [model, german, english, size] { header.addSubview(label) }
         NSLayoutConstraint.activate([
             header.heightAnchor.constraint(equalToConstant: M.headerHeight),
             model.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: M.inset),
@@ -383,9 +487,12 @@ final class ModelLibraryViewController: NSViewController {
             size.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -(M.inset + M.actionWidth + M.gap)),
             size.widthAnchor.constraint(equalToConstant: M.sizeWidth),
             size.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            languages.trailingAnchor.constraint(equalTo: size.leadingAnchor, constant: -M.gap),
-            languages.widthAnchor.constraint(equalToConstant: languageWidth),
-            languages.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            english.trailingAnchor.constraint(equalTo: size.leadingAnchor, constant: -M.gap),
+            english.widthAnchor.constraint(equalToConstant: M.ratingWidth),
+            english.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            german.trailingAnchor.constraint(equalTo: english.leadingAnchor, constant: -M.ratingGap),
+            german.widthAnchor.constraint(equalToConstant: M.ratingWidth),
+            german.centerYAnchor.constraint(equalTo: header.centerYAnchor),
         ])
         return header
     }
@@ -439,7 +546,7 @@ final class ModelLibraryViewController: NSViewController {
                 row.removeFromSuperview()
             }
             for (index, model) in models.enumerated() {
-                let row = ModelLibraryRow(separator: index > 0, languageWidth: languageWidth) { [weak self] action in
+                let row = ModelLibraryRow(separator: index > 0) { [weak self] action in
                     self?.backend.perform(action, modelID: model.id)
                 }
                 rows.addArrangedSubview(row)
@@ -518,8 +625,13 @@ final class ModelLibraryViewController: NSViewController {
 @MainActor
 private final class ModelLibraryRow: ModelLibraryLayerView {
     private let name = modelLibraryLabel(size: 13, weight: .medium)
-    private let summary = modelLibraryLabel(size: 12, color: .secondaryLabelColor)
-    private let languages = modelLibraryLabel(size: 13)
+    // Maker and release month; download progress or why the model is unavailable in their place.
+    private let byline = modelLibraryLabel(size: 12, color: .secondaryLabelColor)
+    private let german = ModelLibraryRating()
+    private let english = ModelLibraryRating()
+    // Wider than the dots, so their tooltip shows without aiming at a 7 pt circle.
+    private let germanCell = NSView()
+    private let englishCell = NSView()
     private let size = modelLibraryLabel(size: 13, color: .secondaryLabelColor)
     private let sizeNote = modelLibraryLabel("Shared cache", size: 11, color: .tertiaryLabelColor)
     private let primary = NSButton(title: "", target: nil, action: nil)
@@ -532,8 +644,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
     private var primaryAction: ModelLibraryAction?
     private var modelName = ""
 
-    init(separator: Bool, languageWidth: CGFloat = ModelLibraryMetrics.languageWidth,
-         perform: @escaping (ModelLibraryAction) -> Void) {
+    init(separator: Bool, perform: @escaping (ModelLibraryAction) -> Void) {
         self.perform = perform
         super.init(frame: .zero)
         let M = ModelLibraryMetrics.self
@@ -541,9 +652,17 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
 
-        languages.lineBreakMode = .byWordWrapping
-        languages.maximumNumberOfLines = 3
-        languages.cell?.truncatesLastVisibleLine = true
+        byline.lineBreakMode = .byWordWrapping
+        byline.maximumNumberOfLines = 2
+        byline.cell?.truncatesLastVisibleLine = true
+        for (cell, rating) in [(germanCell, german), (englishCell, english)] {
+            cell.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(rating)
+            NSLayoutConstraint.activate([
+                rating.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                rating.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+        }
         size.alignment = .right
         size.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         sizeNote.alignment = .right
@@ -554,7 +673,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         sizeStack.spacing = 1
         sizeStack.translatesAutoresizingMaskIntoConstraints = false
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        summary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        byline.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         primary.bezelStyle = .push
         primary.target = self
@@ -590,7 +709,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         loading.isHidden = true
         loading.translatesAutoresizingMaskIntoConstraints = false
 
-        let text = NSStackView(views: [name, summary])
+        let text = NSStackView(views: [name, byline])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 2
@@ -598,7 +717,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
 
         let rule = ModelLibrarySeparator()
         rule.isHidden = !separator
-        for view in [rule, text, languages, sizeStack, remove, primary, inUse, loading] { addSubview(view) }
+        for view in [rule, text, germanCell, englishCell, sizeStack, remove, primary, inUse, loading] { addSubview(view) }
         // Rows are rowHeight tall unless their text needs more.
         let height = heightAnchor.constraint(equalToConstant: M.rowHeight)
         height.priority = .defaultHigh - 1
@@ -624,13 +743,17 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             sizeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             size.widthAnchor.constraint(equalTo: sizeStack.widthAnchor),
             sizeNote.widthAnchor.constraint(equalTo: sizeStack.widthAnchor),
-            languages.trailingAnchor.constraint(equalTo: sizeStack.leadingAnchor, constant: -M.gap),
-            languages.widthAnchor.constraint(equalToConstant: languageWidth),
-            languages.centerYAnchor.constraint(equalTo: centerYAnchor),
-            languages.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 6),
+            englishCell.trailingAnchor.constraint(equalTo: sizeStack.leadingAnchor, constant: -M.gap),
+            englishCell.widthAnchor.constraint(equalToConstant: M.ratingWidth),
+            englishCell.topAnchor.constraint(equalTo: topAnchor),
+            englishCell.bottomAnchor.constraint(equalTo: bottomAnchor),
+            germanCell.trailingAnchor.constraint(equalTo: englishCell.leadingAnchor, constant: -M.ratingGap),
+            germanCell.widthAnchor.constraint(equalToConstant: M.ratingWidth),
+            germanCell.topAnchor.constraint(equalTo: topAnchor),
+            germanCell.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: M.inset),
-            text.trailingAnchor.constraint(lessThanOrEqualTo: languages.leadingAnchor, constant: -M.gap),
+            text.trailingAnchor.constraint(lessThanOrEqualTo: germanCell.leadingAnchor, constant: -M.gap),
             text.centerYAnchor.constraint(equalTo: centerYAnchor),
             text.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 10),
         ])
@@ -649,11 +772,15 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         let details = ModelLibraryDetails.of(model.id)
         modelName = model.name
         name.stringValue = model.name
-        summary.stringValue = details.summary.isEmpty ? model.source : details.summary
-        summary.toolTip = model.source
-        languages.stringValue = details.languages
-        languages.textColor = .labelColor
-        languages.toolTip = nil
+        name.toolTip = [details.summary, model.source].filter { !$0.isEmpty }.joined(separator: "\n")
+        byline.stringValue = details.byline.isEmpty ? model.source : details.byline
+        byline.toolTip = model.source
+        let germanText = ModelLibraryDetails.describe(details.german, language: "German")
+        let englishText = ModelLibraryDetails.describe(details.english, language: "English")
+        german.value = details.germanDots
+        english.value = details.englishDots
+        germanCell.toolTip = germanText
+        englishCell.toolTip = englishText
         size.stringValue = model.size
         fill = nil
         alphaValue = 1
@@ -666,10 +793,10 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             state = "Not downloaded"
         case let .downloading(fraction):
             let progress = fraction.isFinite ? min(max(fraction, 0), 1) : 0
-            summary.stringValue = downloadText(progress, bytes: model.bytes)
+            byline.stringValue = downloadText(progress, bytes: model.bytes)
             fill = .modelLibraryHighlight
             show(.cancel, title: "Cancel")
-            state = summary.stringValue
+            state = byline.stringValue
         case .installed:
             show(.use, title: "Use")
             installed = true
@@ -685,9 +812,10 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         case let .unavailable(reason):
             // The store may report this for an installed model too; offer no action.
             show(nil)
-            languages.stringValue = reason
-            languages.textColor = .secondaryLabelColor
-            languages.toolTip = reason
+            // "Parakeet Redux requires macOS 15 …" sits right under the name: drop the repeat.
+            let prefix = model.name + " requires "
+            byline.stringValue = reason.hasPrefix(prefix) ? "Requires " + reason.dropFirst(prefix.count) : reason
+            byline.toolTip = reason
             alphaValue = 0.45
             state = "Unavailable: \(reason)"
         }
@@ -697,8 +825,11 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         remove.isEnabled = allows(.remove)
         remove.setAccessibilityLabel("Remove \(model.name)")
         var parts = [model.name, state]
-        if case .downloading = model.state {} else if !details.summary.isEmpty { parts.append(details.summary) }
-        if case .unavailable = model.state {} else if !details.languages.isEmpty { parts.append(details.languages) }
+        if !details.byline.isEmpty { parts.append("\(details.maker), released \(details.released)") }
+        if !details.summary.isEmpty { parts.append(details.summary) }
+        for (language, dots) in [("German", details.germanDots), ("English", details.englishDots)] {
+            if let dots { parts.append("\(language) accuracy \(dots) of \(ModelLibraryRating.count)") }
+        }
         parts.append(model.size)
         if !sizeNote.isHidden { parts.append("shared cache") }
         setAccessibilityLabel(parts.joined(separator: ", "))
