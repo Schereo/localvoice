@@ -60,11 +60,14 @@ final class FakeInput: AudioInput, @unchecked Sendable {
     var openError: Error?
     var openGate: DispatchSemaphore?
     var onCloseHook: (() -> Void)?
+    /// The device of every open.
+    let opened = Shared<[String?]>([])
     init(events: Events) { self.events = events }
     func open(prepareNext: Bool) throws {
         openGate?.wait()
         if let openError { throw openError }
         events.add("open")
+        opened.mutate { $0.append(device) }
         isOpen = true
     }
     func close() {
@@ -578,6 +581,19 @@ struct DictationTests {
                 h.settings.mutate { $0["mic-standby"] = "off" }
                 h.service.applySettings()
                 try expectEqual(h.events.all.suffix(2), ["close", "prewarm"])
+            }),
+            ("a recording started right after a settings change already has the new microphone", {
+                let h = try Harness(settings: ["microphone": "built-in"]).start()
+                defer { h.stop() }
+                // The change and the hotkey arrive back to back, as from Settings and a
+                // press right after it; the device lookup behind the change is slow.
+                h.settings.mutate { $0["microphone"] = "shure" }
+                h.service.settingsChanged()
+                h.service.settingsChanged()
+                h.service.handle(.toggle)
+                h.service.waitForCommands()
+                try expect(h.service.isRecording, "recording")
+                try expectEqual(h.input.opened.value, ["Shure MV7"], "the recording opened the previous microphone")
             }),
             ("a wedged insertion is reported; its recording neither blocks nor pastes into the replacement", {
                 let h = try Harness().start()

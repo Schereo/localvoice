@@ -870,14 +870,16 @@ final class DictationService: @unchecked Sendable {
 
     /// Brings the running service in line with the settings: the microphone and standby
     /// (both atomic with the recording decisions), and a changed idle-unload timeout.
-    /// Bursts of changes are applied once, off the caller's thread.
+    /// Bursts of changes are applied once, off the caller's thread, and in order with
+    /// the hotkey: on the command worker, so a recording started right after a change
+    /// (another microphone, say) already runs with it.
     func settingsChanged() {
         let start: Bool = applying.withLock {
             defer { applyPending = true }
             return !applyPending
         }
         guard start else { return }
-        startThread("apply-settings") { [weak self] in
+        dispatch("apply-settings") { [weak self] in
             guard let self else { return }
             self.applying.withLock { self.applyPending = false }
             self.applySettings()
