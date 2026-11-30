@@ -14,6 +14,13 @@ import Foundation
 // * A model directory belongs to LocalVoice only with an ownership marker naming the
 //   model. Remove and repair touch nothing else: an unowned directory, a symlink or a
 //   file the manifest does not list stops them.
+// * A verified model directory holds the manifest's files and nothing else, at every
+//   level: the engines look for optional files beside the pinned ones (an index, a
+//   second weights file, another head, under any spelling the file system accepts), and
+//   nothing unverified may be there for them to find. Finder's .DS_Store is the one
+//   exception: no engine reads it.
+// * A staging directory is LocalVoice's only with its generated name and a marker
+//   naming the model; cleaning up removes the manifest's files from it and nothing else.
 // * One lock file per model keeps two downloads or removals from racing, in this
 //   process or another one.
 
@@ -95,6 +102,10 @@ final class ModelStoreCancellation: @unchecked Sendable {
 
 final class ModelStore: @unchecked Sendable {
     static let ownerFile = ".localvoice-model"
+    /// Marks a staging directory as this store's, from its creation until it is published.
+    static let stageFile = ".localvoice-download"
+    /// Finder's view settings; ignored when verifying, deleted with the directory.
+    static let finderFile = ".DS_Store"
     static let timeout: TimeInterval = 30
 
     let directory: URL
@@ -103,12 +114,14 @@ final class ModelStore: @unchecked Sendable {
     let host: ModelHost
     private let configuration: URLSessionConfiguration
     private let digests = DigestCache()
+    /// Test seam: called with the model directory right after it was published.
+    var onPublished: (@Sendable (URL) -> Void)?
 
     /// `configuration` is the URLSession configuration for downloads (tests register a
     /// URLProtocol in it); the store never sends cookies or caches responses.
     init(directory: URL = ModelStore.defaultDirectory(), catalog: [ModelSpec] = ModelCatalog.all,
          engine: URL?, host: ModelHost = .current, configuration: URLSessionConfiguration = .ephemeral) {
-        self.directory = directory.standardizedFileURL
+        self.directory = Self.physical(directory)
         self.catalog = catalog
         self.engine = engine
         self.host = host
@@ -133,6 +146,27 @@ final class ModelStore: @unchecked Sendable {
 #endif
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LocalVoice/Models", isDirectory: true)
+    }
+
+    /// The store's real location. A Models folder that is a symbolic link (to a larger
+    /// drive, say) is followed once, here, so that installing, resolving and removing
+    /// all work on the same directory; links inside it are still never followed.
+    /// A folder that does not exist yet is resolved as far as it does, so the same
+    /// setting names the same path before and after the first download creates it.
+    static func physical(_ directory: URL) -> URL {
+        var existing = directory.standardizedFileURL
+        var missing: [String] = []
+        while existing.path != "/" {
+            if let resolved = realpath(existing.path, nil) {
+                defer { free(resolved) }
+                return missing.reversed().reduce(URL(fileURLWithPath: String(cString: resolved), isDirectory: true)) {
+                    $0.appendingPathComponent($1, isDirectory: true)
+                }
+            }
+            missing.append(existing.lastPathComponent)
+            existing = existing.deletingLastPathComponent()
+        }
+        return directory.standardizedFileURL
     }
 
     func model(_ id: String) throws -> ModelSpec {
@@ -221,16 +255,12 @@ final class ModelStore: @unchecked Sendable {
         return ownsMarker(fd, model)
     }
 
-    /// Every pinned file is a regular file (not a link) of its size and SHA256; every
-    /// nested directory holds exactly the manifest's entries, and nothing at the top
-    /// would make the engine load an unverified file.
+    /// Every pinned file is a regular file (not a link) of its size and SHA256, and every
+    /// directory, the model's own included, holds exactly the manifest's entries (plus
+    /// the ownership marker at the top). A directory that cannot be listed does not verify.
     func verify(_ directory: URL, _ model: ModelSpec) -> Bool {
         let tree = AssetTree(model.assets)
-        guard verifyTree(directory, tree, exact: false) else { return false }
-        if let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
-           names.contains(where: { tree.children[$0] == nil && model.shadows($0) }) {
-            return false
-        }
+        guard verifyTree(directory, tree, allowing: [Self.ownerFile]) else { return false }
         var files: [HashedFile] = []
         for asset in model.assets {
             let path = directory.appendingPathComponent(asset.name).path
@@ -242,14 +272,17 @@ final class ModelStore: @unchecked Sendable {
         return parallelMap(files) { digests.digest($0.path, $0.fingerprint) == $0.asset.sha256 }.allSatisfy { $0 }
     }
 
-    private func verifyTree(_ directory: URL, _ tree: AssetTree, exact: Bool) -> Bool {
-        guard let info = lstatInfo(directory.path), (info.st_mode & S_IFMT) == S_IFDIR else { return false }
-        if exact {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
-                  Set(names) == Set(tree.children.keys) else { return false }
-        }
+    /// The names are compared as the directory lists them, so another spelling of a
+    /// pinned name (on a case-insensitive volume) or a second, differently spelled copy
+    /// does not pass for it.
+    private func verifyTree(_ directory: URL, _ tree: AssetTree, allowing extra: Set<String> = []) -> Bool {
+        guard let info = lstatInfo(directory.path), (info.st_mode & S_IFMT) == S_IFDIR,
+              let listed = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return false }
+        let names = Set(listed).subtracting([Self.finderFile])
+        let expected = Set(tree.children.keys)
+        guard expected.isSubset(of: names), names.subtracting(expected).isSubset(of: extra) else { return false }
         return tree.children.allSatisfy { name, child in
-            child.isFile || verifyTree(directory.appendingPathComponent(name, isDirectory: true), child, exact: true)
+            child.isFile || verifyTree(directory.appendingPathComponent(name, isDirectory: true), child)
         }
     }
 
@@ -274,41 +307,55 @@ final class ModelStore: @unchecked Sendable {
 
         let meter = ProgressMeter(total: model.size, report: progress)
         meter.advance(0, force: true)
-        let stage = directory.appendingPathComponent(".\(model.id).download-\(UUID().uuidString.lowercased())",
+        let stage = directory.appendingPathComponent(Self.stagePrefix(model) + UUID().uuidString.lowercased(),
                                                      isDirectory: true)
         guard mkdir(stage.path, 0o700) == 0 else { throw posixError("Could not create the staging directory") }
         var published = false
-        defer { if !published { try? FileManager.default.removeItem(at: stage) } }
+        defer { if !published { removeStage(stage, model) } }
+        // First of all: from here on a killed download leaves a directory that says whose it is.
+        try writeMarker(stage, Self.stageFile, model)
 
-        var fetched: [(name: String, digest: String)] = []
+        var fetched: [(name: String, digest: String, fingerprint: Fingerprint)] = []
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         for asset in model.assets {
             guard !cancellation.isCancelled else { throw ModelStoreError.cancelled }
-            let digest = try fetch(model, asset, into: stage, session: session,
-                                   cancellation: cancellation, meter: meter)
-            fetched.append((asset.name, digest))
+            let (digest, fingerprint) = try fetch(model, asset, into: stage, session: session,
+                                                  cancellation: cancellation, meter: meter)
+            fetched.append((asset.name, digest, fingerprint))
         }
-        try writeMarker(stage, model)
+        try writeMarker(stage, Self.ownerFile, model)
         guard !cancellation.isCancelled else { throw ModelStoreError.cancelled }
         meter.advance(0, force: true)
         if replace { try inspectOwned(destination, model, remove: true) }
         guard lstatInfo(destination.path) == nil else {
             throw ModelStoreError("Model directory appeared during download: \(destination.path)")
         }
+        // Owned by its ownership marker from here; a stage killed between these two steps
+        // is still recognized by it.
+        guard unlink(stage.appendingPathComponent(Self.stageFile).path) == 0 else {
+            throw posixError("Could not finish the staging directory")
+        }
         guard rename(stage.path, destination.path) == 0 else { throw posixError("Could not publish the model") }
         published = true
-        // The files were hashed while they streamed; remember that for status and resolve.
+        onPublished?(destination)
+        // The files were hashed while they streamed; remember that for status and resolve,
+        // but only for a published file that still is the very file that was written. One
+        // that was replaced or touched since (a sync or restore tool) is hashed like any other.
         for file in fetched {
-            if let info = lstatInfo(destination.appendingPathComponent(file.name).path) {
-                digests.remember(Fingerprint(info), file.digest)
+            if let info = lstatInfo(destination.appendingPathComponent(file.name).path),
+               Fingerprint(info) == file.fingerprint {
+                digests.remember(file.fingerprint, file.digest)
             }
         }
         return destination
     }
 
+    /// The asset's SHA256 and the identity of the file it was written to, taken from the
+    /// descriptor it was written through.
     private func fetch(_ model: ModelSpec, _ asset: ModelAsset, into stage: URL, session: URLSession,
-                       cancellation: ModelStoreCancellation, meter: ProgressMeter) throws -> String {
+                       cancellation: ModelStoreCancellation,
+                       meter: ProgressMeter) throws -> (String, Fingerprint) {
         let target = stage.appendingPathComponent(asset.name)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
@@ -327,24 +374,60 @@ final class ModelStore: @unchecked Sendable {
         receiver.finished.wait()
         _ = cancellation.attach(nil)
         if cancellation.isCancelled { throw ModelStoreError.cancelled }
-        return try receiver.result()
+        let digest = try receiver.result()
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw posixError("Could not check \(asset.name)") }
+        return (digest, Fingerprint(info))
+    }
+
+    static func stagePrefix(_ model: ModelSpec) -> String { ".\(model.id).download-" }
+
+    /// Whether `name` is a staging directory name this store generates for the model:
+    /// the prefix and a lowercase UUID, nothing shorter, longer or otherwise spelled.
+    static func isStageName(_ name: String, _ model: ModelSpec) -> Bool {
+        let prefix = stagePrefix(model)
+        guard name.hasPrefix(prefix) else { return false }
+        let suffix = String(name.dropFirst(prefix.count))
+        return suffix == suffix.lowercased() && suffix.count == 36 && UUID(uuidString: suffix) != nil
     }
 
     /// Staging directories a killed download left behind (up to 2.5 GB). Only call this
     /// while holding the model's lock: no download of the model can be running then.
     private func sweepStaleStages(_ model: ModelSpec) {
-        let prefix = ".\(model.id).download-"
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-        for name in names where name.hasPrefix(prefix) {
-            let stage = directory.appendingPathComponent(name, isDirectory: true)
-            if let info = lstatInfo(stage.path), (info.st_mode & S_IFMT) == S_IFDIR {
-                try? FileManager.default.removeItem(at: stage)
-            }
+        for name in names where Self.isStageName(name, model) {
+            removeStage(directory.appendingPathComponent(name, isDirectory: true), model)
         }
     }
 
-    private func writeMarker(_ stage: URL, _ model: ModelSpec) throws {
-        let path = stage.appendingPathComponent(Self.ownerFile).path
+    /// Deletes a staging directory of the model, if it is one: a real directory on the
+    /// store's volume with a staging name and a marker naming the model, holding nothing
+    /// but manifest files and the markers. Anything else (someone's backup under a
+    /// similar name, a stage with a stranger's file in it) is left exactly as it is.
+    private func removeStage(_ stage: URL, _ model: ModelSpec) {
+        guard Self.isStageName(stage.lastPathComponent, model) else { return }
+        let fd = open(stage.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        guard marks(fd, Self.stageFile, model) || marks(fd, Self.ownerFile, model) else { return }
+        var info = stat()
+        guard fstat(fd, &info) == 0, let parent = lstatInfo(directory.path), info.st_dev == parent.st_dev else { return }
+        var tree = AssetTree(model.assets)
+        tree.children[Self.stageFile] = AssetTree()
+        tree.children[Self.ownerFile] = AssetTree()
+        let unexpected = ModelStoreError("Staging directory contains unexpected files: \(stage.path)")
+        do {
+            try walkOwned(fd, tree, device: info.st_dev, unexpected: unexpected, remove: false)
+            try walkOwned(fd, tree, device: info.st_dev, unexpected: unexpected, remove: true)
+        } catch {
+            return
+        }
+        guard let after = lstatInfo(stage.path), Fingerprint(info).sameFile(as: Fingerprint(after)) else { return }
+        _ = rmdir(stage.path)
+    }
+
+    private func writeMarker(_ stage: URL, _ name: String, _ model: ModelSpec) throws {
+        let path = stage.appendingPathComponent(name).path
         let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw posixError("Could not mark the model directory") }
         let marker = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -396,15 +479,22 @@ final class ModelStore: @unchecked Sendable {
     private func walkOwned(_ fd: Int32, _ tree: AssetTree, device: dev_t, unexpected: ModelStoreError,
                            remove: Bool) throws {
         var names = try listDirectory(fd)
-        if remove, let marker = names.firstIndex(of: Self.ownerFile) {
-            // Keep the ownership marker until every asset is gone.
-            names.append(names.remove(at: marker))
+        if remove {
+            // Keep the markers until every asset is gone.
+            for marker in [Self.stageFile, Self.ownerFile] {
+                if let index = names.firstIndex(of: marker) { names.append(names.remove(at: index)) }
+            }
         }
         for name in names {
-            guard let subtree = tree.children[name] else { throw unexpected }
             var entry = stat()
             guard fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW) == 0, entry.st_dev == device else { throw unexpected }
             let kind = entry.st_mode & S_IFMT
+            if name == Self.finderFile, tree.children[name] == nil, kind == S_IFREG {
+                // Finder's own file goes with the directory it describes.
+                if remove, unlinkat(fd, name, 0) != 0 { throw posixError("Could not remove \(name)") }
+                continue
+            }
+            guard let subtree = tree.children[name] else { throw unexpected }
             if subtree.isFile && kind == S_IFREG {
                 if remove, unlinkat(fd, name, 0) != 0 { throw posixError("Could not remove \(name)") }
             } else if !subtree.isFile && kind == S_IFDIR {
@@ -421,9 +511,12 @@ final class ModelStore: @unchecked Sendable {
         }
     }
 
-    private func ownsMarker(_ fd: Int32, _ model: ModelSpec) -> Bool {
+    private func ownsMarker(_ fd: Int32, _ model: ModelSpec) -> Bool { marks(fd, Self.ownerFile, model) }
+
+    /// Whether the directory holds the marker file `name` naming this model.
+    private func marks(_ fd: Int32, _ name: String, _ model: ModelSpec) -> Bool {
         let expected = Array("\(model.id)\n".utf8)
-        let marker = openat(fd, Self.ownerFile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let marker = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard marker >= 0 else { return false }
         defer { close(marker) }
         var info = stat()
@@ -501,6 +594,9 @@ private struct Fingerprint: Hashable, @unchecked Sendable {
             a.modified.tv_sec == b.modified.tv_sec && a.modified.tv_nsec == b.modified.tv_nsec &&
             a.changed.tv_sec == b.changed.tv_sec && a.changed.tv_nsec == b.changed.tv_nsec
     }
+
+    /// The same file, whatever happened to its contents and times.
+    func sameFile(as other: Fingerprint) -> Bool { device == other.device && inode == other.inode }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(device)

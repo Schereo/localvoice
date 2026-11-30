@@ -22,10 +22,11 @@ struct ModelAsset: Sendable, Equatable {
         self.source = source
     }
 
-    /// A relative path that stays inside the model directory and is not the ownership marker.
+    /// A relative path that stays inside the model directory and is none of the names the
+    /// store keeps for itself (its markers) or ignores (Finder's file).
     static func isValidName(_ name: String) -> Bool {
         name.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { part in
-            !["", ".", "..", ModelStore.ownerFile].contains(String(part))
+            !["", ".", "..", ModelStore.ownerFile, ModelStore.stageFile, ModelStore.finderFile].contains(String(part))
         }
     }
 }
@@ -48,17 +49,6 @@ struct ModelSpec: Sendable {
         allowed.remove(charactersIn: "?#;")
         let path = source.path.addingPercentEncoding(withAllowedCharacters: allowed) ?? source.path
         return URL(string: "https://huggingface.co/\(source.repo)/resolve/\(source.revision)/\(path)")!
-    }
-
-    /// Top-level names the engine would load although they are not in the manifest; a
-    /// verified directory has none of them. FluidAudio's local loader probes for an
-    /// optional CTC head, speech-swift merges every *.safetensors file, and the Whisper
-    /// helper refuses a directory with more than one ggml-*.bin.
-    func shadows(_ name: String) -> Bool {
-        if id.hasPrefix("parakeet-") { return name == "CtcHead.mlmodelc" }
-        if id.hasPrefix("whisper-") { return name.hasPrefix("ggml-") && name.hasSuffix(".bin") }
-        if id.hasPrefix("qwen3-asr-") { return name.hasSuffix(".safetensors") }
-        return false
     }
 }
 
