@@ -223,6 +223,13 @@ does it in Swift.
   disk.
 - A vocabulary with quotes or backslashes close to the size limit no longer
   makes every Whisper or Qwen3-ASR request fail.
+- The recording pill no longer shows as a grey rectangle with blurred bands
+  above and below it, cut off left and right. It happened on the recording
+  after a short result such as "Copied" had followed live text: the pill's
+  window stayed at that result's width.
+- Settings comes back to the front after macOS's dialog asking to control
+  Spotify or Music (**Pause Media**) is answered, instead of staying behind
+  other windows.
 
 ## [1.4.0] — 2026-11-27
 
