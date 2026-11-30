@@ -18,7 +18,6 @@ import Foundation
 //   instead of being decoded again.
 // - Streaming models get fixed-size chunks instead of segments (none is offered now).
 
-let dictationSampleRate = 16_000
 
 struct TranscriptionJob {
     enum Kind: Equatable {

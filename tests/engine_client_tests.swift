@@ -1,0 +1,482 @@
+import Darwin
+import Foundation
+
+// The engine clients against a stand-in for localvoice-engine: this binary, started as
+// `--fake-engine` through a small /bin/sh wrapper, speaks the helper's protocol, logs
+// each request as a JSON line and answers as FAKE_ENGINE_MODE says. Ports
+// tests/test_parakeet_backend.py, test_qwen_backend.py and test_whisper_backend.py.
+
+// MARK: - The fake engine
+
+enum FakeEngine {
+    static func run(_ arguments: [String]) -> Never {
+        let environment = ProcessInfo.processInfo.environment
+        let mode = environment["FAKE_ENGINE_MODE"] ?? "size"
+        let binary = environment["FAKE_ENGINE_BINARY"] != "0"
+        let log = environment["FAKE_ENGINE_LOG"].flatMap { FileHandle(forWritingAtPath: $0) }
+        _ = try? log?.seekToEnd()
+        let variant = arguments.first ?? ""
+        func send(_ object: [String: Any]) {
+            var data = try! JSONSerialization.data(withJSONObject: object)
+            data.append(0x0A)
+            FileHandle.standardOutput.write(data)
+        }
+        if mode == "ready-error" {
+            send(["event": "error", "error": "no"])
+            exit(1)
+        }
+        send(["event": "ready", "binary": binary])
+        let input = FileHandle.standardInput
+        var buffer = Data()
+        func read(_ count: Int) -> Data? {
+            while buffer.count < count {
+                let chunk = input.availableData
+                if chunk.isEmpty { return nil }
+                buffer.append(chunk)
+            }
+            let data = buffer.prefix(count)
+            buffer.removeFirst(count)
+            return Data(data)
+        }
+        func readLine() -> Data? {
+            while buffer.firstIndex(of: 0x0A) == nil {
+                let chunk = input.availableData
+                if chunk.isEmpty { return nil }
+                buffer.append(chunk)
+            }
+            let index = buffer.firstIndex(of: 0x0A)!
+            let line = buffer[buffer.startIndex..<index]
+            buffer.removeSubrange(buffer.startIndex...index)
+            return Data(line)
+        }
+        func u32(_ data: Data) -> Int { data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) } }
+        func floats(_ data: Data) -> [Float] {
+            data.withUnsafeBytes { raw in (0..<(data.count / 4)).map { Float(bitPattern: UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self))) } }
+        }
+        while let first = read(1) {
+            var header: [String: Any] = [:]
+            var samples: [Float] = []
+            let tag = first[0]
+            if tag <= 0x04 {
+                let body = read(u32(read(4)!))!
+                if tag == 0x03 || tag == 0x04 {
+                    let length = u32(body.prefix(4))
+                    header = (try? JSONSerialization.jsonObject(with: body.subdata(in: 4..<(4 + length)))) as? [String: Any] ?? [:]
+                    samples = floats(body.subdata(in: (4 + length)..<body.count))
+                } else {
+                    samples = floats(body)
+                }
+                header["framing"] = "binary"
+            } else {
+                var line = first
+                line.append(readLine() ?? Data())
+                header = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] ?? [:]
+                if let pcm = header.removeValue(forKey: "pcm") as? String, let data = Data(base64Encoded: pcm) {
+                    samples = floats(data)
+                }
+                header["framing"] = "json"
+            }
+            header["samples"] = samples.count
+            if let first = samples.first { header["first"] = Double(first) }
+            header["variant"] = variant
+            header["arguments"] = Array(arguments.dropFirst(2))
+            if let log, let data = try? JSONSerialization.data(withJSONObject: header, options: [.sortedKeys]) {
+                log.write(data + Data([0x0A]))
+            }
+            let language = header["language"] as? String ?? ""
+            switch mode {
+            case "error":
+                send(["event": "error", "error": "bad"])
+            case "garbage":
+                FileHandle.standardOutput.write(Data("not json\n".utf8))
+            case "count":
+                send(["event": "result", "text": "\(samples.count)"])
+            case "en-auto":
+                send(["event": "result", "text": "part", "language": language == "auto" ? "en" : language])
+            case "nl":
+                send(["event": "result", "text": "x", "language": "nl"])
+            case let text where text.hasPrefix("text:"):
+                send(["event": "result", "text": String(text.dropFirst(5)), "language": "de"])
+            default:
+                send(["event": "result", "text": " \(samples.count) samples ",
+                      "language": language == "auto" ? "de" : language])
+            }
+        }
+        exit(0)
+    }
+}
+
+// MARK: - Fixture
+
+final class EngineFixture {
+    let root: URL
+    let model: URL
+    let log: URL
+    let helper: URL
+
+    init() {
+        root = scratchDirectory("engine")
+        model = root.appendingPathComponent("model", isDirectory: true)
+        try? FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+        log = root.appendingPathComponent("requests.jsonl")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        helper = root.appendingPathComponent("localvoice-engine")
+        let me = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        try? "#!/bin/sh\nexec '\(me)' --fake-engine \"$@\"\n".write(to: helper, atomically: true, encoding: .utf8)
+        chmod(helper.path, 0o700)
+        configure()
+    }
+
+    func configure(mode: String = "size", binary: Bool = true) {
+        setenv("FAKE_ENGINE_MODE", mode, 1)
+        setenv("FAKE_ENGINE_BINARY", binary ? "1" : "0", 1)
+        setenv("FAKE_ENGINE_LOG", log.path, 1)
+    }
+
+    func requests() -> [[String: Any]] {
+        ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").compactMap {
+            try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+        }
+    }
+
+    func connection(_ variant: String) -> EngineConnection {
+        EngineConnection(helper: helper, variant: variant, modelDirectory: model)
+    }
+}
+
+func full(_ count: Int, _ value: Float) -> [Float] { [Float](repeating: value, count: count) }
+
+func isAlive(_ pid: pid_t) -> Bool { kill(pid, 0) == 0 }
+
+@main
+struct EngineClientTests {
+    static func main() {
+        if CommandLine.arguments.dropFirst().first == "--fake-engine" {
+            FakeEngine.run(Array(CommandLine.arguments.dropFirst(2)))
+        }
+        signal(SIGPIPE, SIG_IGN)
+        var vocabulary = ["LocalVoice", "Kubernetes"]
+        let words = { vocabulary }
+
+        runSuite("engine client", [
+            // Parakeet and Nemotron Unified (test_parakeet_backend.py)
+            ("Parakeet: a round trip in binary frames, then close ends the helper", {
+                let fixture = EngineFixture()
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                try backend.load()
+                let pid = backend.connection.processIdentifier!
+                try expectEqual(try backend.transcribe(full(800, 0.25), language: "auto"), "800 samples")
+                try expectEqual(try backend.transcribe(full(1600, 0.5), language: "de"), "1600 samples")
+                try expectEqual(backend.connection.processIdentifier, pid, "one helper for the session")
+                let requests = fixture.requests()
+                try expectEqual(requests.map { $0["framing"] as? String }, ["binary", "binary"])
+                try expectEqual(requests.map { $0["variant"] as? String }, ["ultra", "ultra"])
+                try expectEqual(requests[0]["first"] as? Double, 0.25)
+                backend.close()
+                try expect(!isAlive(pid), "the helper is gone after close")
+                do {
+                    _ = try backend.transcribe(full(10, 0.1), language: "auto")
+                    throw TestFailure(description: "a closed backend answered")
+                } catch EngineError.closed {}
+                try expect(backend.connection.processIdentifier == nil, "a closed backend does not respawn")
+            }),
+            ("Parakeet: JSON lines with base64 when the helper reports no binary support", {
+                let fixture = EngineFixture()
+                fixture.configure(binary: false)
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(400, 0.1), language: "auto"), "400 samples")
+                try expectEqual(fixture.requests()[0]["framing"] as? String, "json")
+            }),
+            ("a dead helper is replaced on the next request", {
+                let fixture = EngineFixture()
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                try backend.load()
+                let first = backend.connection.processIdentifier!
+                kill(first, SIGKILL)
+                _ = eventually { !isAlive(first) || !backend.connection.isLoaded }
+                try expectEqual(try backend.transcribe(full(10, 0.1), language: "auto"), "10 samples")
+                try expect(backend.connection.processIdentifier != first, "a new helper")
+            }),
+            ("a bad reply drops the helper and the next request recovers", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "garbage")
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                do {
+                    _ = try backend.transcribe(full(10, 0.1), language: "auto")
+                    throw TestFailure(description: "garbage accepted")
+                } catch EngineError.invalidReply {}
+                try expect(backend.connection.processIdentifier == nil, "the helper was dropped")
+                fixture.configure()
+                try expectEqual(try backend.transcribe(full(10, 0.1), language: "auto"), "10 samples")
+            }),
+            ("long audio is split evenly without a tiny tail", {
+                try expectEqual(AudioSplitting.evenly(full(9, 0), maximum: 4).map(\.count), [3, 3, 3])
+                try expectEqual(AudioSplitting.evenly([], maximum: 4).count, 0)
+                let fixture = EngineFixture()
+                fixture.configure(mode: "count")
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(70 * 16_000, 0.1), language: "auto"), "373334 373334 373332")
+                try expectEqual(try backend.transcribe([], language: "auto"), "")
+            }),
+            ("a helper that fails to load is reaped", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "ready-error")
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                do {
+                    try backend.load()
+                    throw TestFailure(description: "loaded")
+                } catch EngineError.loadFailed {}
+                try expect(backend.connection.processIdentifier == nil, "no helper kept")
+            }),
+            ("a missing helper or model directory is reported before anything starts", {
+                let fixture = EngineFixture()
+                let missing = ParakeetBackend(connection: EngineConnection(
+                    helper: fixture.root.appendingPathComponent("missing-engine"), variant: "qwen", modelDirectory: fixture.model))
+                do { try missing.load(); throw TestFailure(description: "started") } catch EngineError.helperUnavailable {}
+                let noModel = ParakeetBackend(connection: EngineConnection(
+                    helper: fixture.helper, variant: "whisper", modelDirectory: fixture.root.appendingPathComponent("verified-model")))
+                do { try noModel.load(); throw TestFailure(description: "started") } catch EngineError.modelUnavailable {}
+                try expect(noModel.connection.processIdentifier == nil, "no helper")
+            }),
+            ("Nemotron Unified: the language is the helper's argument and a new one starts a new helper", {
+                let fixture = EngineFixture()
+                let backend = NemotronUnifiedBackend(language: { "de" }) { language in
+                    EngineConnection(helper: fixture.helper, variant: "nemotron-unified",
+                                     modelDirectory: fixture.model, arguments: [language])
+                }
+                defer { backend.close() }
+                try expect(backend.supportsForcedLanguage && backend.languageBoundToHelper && !backend.supportsStreaming,
+                           "takes a language, per helper, and does not stream")
+                // The first helper starts in the configured language.
+                try backend.load()
+                let german = backend.connection?.processIdentifier
+                try expect(german != nil, "loaded")
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "DE"), "1600 samples")
+                try expectEqual(backend.connection?.processIdentifier, german, "the same language keeps its helper")
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "auto"), "1600 samples")
+                let automatic = backend.connection?.processIdentifier
+                try expect(automatic != nil && automatic != german, "another language starts another helper")
+                try expect(eventually { !isAlive(german!) }, "the first helper has ended")
+                let requests = fixture.requests()
+                try expectEqual(requests.map { $0["variant"] as? String }, ["nemotron-unified", "nemotron-unified"])
+                try expectEqual(requests.map { $0["arguments"] as? [String] }, [["de"], ["auto"]])
+                try expectEqual(requests.map { $0["framing"] as? String }, ["binary", "binary"])
+                // Unloading ends the helper; the next request starts one in the same language.
+                backend.unload()
+                try expectEqual(try backend.transcribe(full(800, 0.25), language: "auto"), "800 samples")
+                try expectEqual(fixture.requests().last?["arguments"] as? [String], ["auto"])
+                do {
+                    _ = try backend.transcribe(full(800, 0), language: "fr")
+                    throw TestFailure(description: "accepted fr")
+                } catch EngineError.invalidLanguage {}
+            }),
+            ("Nemotron Unified is made for its model id; the removed models are unknown", {
+                try expectEqual(SpeechBackends.variant(for: "nemotron-unified-0.6b"), "nemotron-unified")
+                for old in ["parakeet-v3", "nemotron-streaming"] {
+                    try expect(SpeechBackends.variant(for: old) == nil, "\(old) must be unknown")
+                }
+                let backend = SpeechBackends.make(model: "nemotron-unified-0.6b", directory: URL(fileURLWithPath: "/models/n"),
+                                                  helper: URL(fileURLWithPath: "/engine"), vocabulary: { [] })
+                try expect(backend is NemotronUnifiedBackend, "Nemotron Unified has its own backend")
+                try expect(SpeechBackends.make(model: "parakeet-ultra", directory: URL(fileURLWithPath: "/models/u"),
+                                               helper: URL(fileURLWithPath: "/engine"), vocabulary: { [] }) is ParakeetBackend,
+                           "Parakeet takes no language")
+            }),
+            // Qwen3-ASR (test_qwen_backend.py)
+            ("Qwen: binary requests carry the language and the vocabulary context", {
+                let fixture = EngineFixture()
+                vocabulary = ["LocalVoice", "Qwen"]
+                let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "de"), "1600 samples")
+                let pid = backend.connection.processIdentifier
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "AUTO"), "1600 samples")
+                vocabulary = []
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "en"), "1600 samples")
+                try expectEqual(backend.connection.processIdentifier, pid, "the helper stays loaded")
+                let requests = fixture.requests()
+                try expectEqual(requests.map { $0["language"] as? String }, ["de", "auto", "en"])
+                try expectEqual(requests.map { $0["context"] as? String }, ["LocalVoice, Qwen", "LocalVoice, Qwen", ""])
+                try expectEqual(requests.map { $0["framing"] as? String }, ["binary", "binary", "binary"])
+            }),
+            ("Qwen: JSON fallback without binary support", {
+                let fixture = EngineFixture()
+                fixture.configure(binary: false)
+                vocabulary = ["LocalVoice", "Qwen"]
+                let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(800, 0), language: "en"), "800 samples")
+                try expectEqual(fixture.requests()[0]["framing"] as? String, "json")
+                try expectEqual(fixture.requests()[0]["context"] as? String, "LocalVoice, Qwen")
+            }),
+            ("other languages are refused and empty audio starts nothing", {
+                let fixture = EngineFixture()
+                for kind in [PromptedBackend.Kind.qwen, .whisper] {
+                    let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: kind, vocabulary: words)
+                    defer { backend.close() }
+                    for language in ["fr", "nl", "af"] {
+                        do {
+                            _ = try backend.transcribe(full(800, 0), language: language)
+                            throw TestFailure(description: "accepted \(language)")
+                        } catch EngineError.invalidLanguage {}
+                    }
+                    try expectEqual(try backend.transcribe([], language: "de"), "")
+                    try expect(backend.connection.processIdentifier == nil, "nothing to decode starts no helper")
+                }
+                try expect(fixture.requests().isEmpty, "no request")
+            }),
+            ("Qwen: prompt read-backs are removed", {
+                let fixture = EngineFixture()
+                vocabulary = ["LocalVoice", "Qwen"]
+                fixture.configure(mode: "text:LocalVoice, Qwen.")
+                var backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: words)
+                try expectEqual(try backend.transcribe(full(800, 0), language: "de"), "")
+                backend.close()
+                vocabulary = ["Qwen"]
+                fixture.configure(mode: "text:Qwen Qwen Qwen ist da")
+                backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(800, 0), language: "de"), "Qwen ist da")
+            }),
+            ("long audio is cut at a quiet point into requests that fit", {
+                let fixture = EngineFixture()
+                let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: words)
+                defer { backend.close() }
+                let rate = 16_000
+                var speech = full(50 * rate, 0.5)
+                let quiet = 26 * rate
+                for index in quiet..<(quiet + rate / 2) { speech[index] = 0 }
+                let parts = AudioSplitting.atQuietPoints(speech)
+                try expectEqual(try backend.transcribe(speech, language: "de"),
+                                parts.map { "\($0.count) samples" }.joined(separator: " "))
+                let sizes = fixture.requests().compactMap { $0["samples"] as? Int }
+                try expectEqual(sizes.reduce(0, +), speech.count)
+                try expect(sizes.allSatisfy { $0 <= EngineConnection.maximumSamples }, "parts fit")
+                try expect(quiet <= sizes[0] && sizes[0] <= quiet + rate / 2, "cut in the quiet: \(sizes)")
+                // Without a quiet point the parts stay about equal and still fit.
+                let even = AudioSplitting.atQuietPoints(full(Int(89.9 * Double(rate)), 1))
+                try expectEqual(even.count, 3)
+                try expect(even.allSatisfy { $0.count <= EngineConnection.maximumSamples }, "fit")
+                try expectEqual(even.map(\.count).reduce(0, +), Int(89.9 * Double(rate)))
+            }),
+            ("the Qwen context is cut at a word to fit the helper", {
+                let many = (0..<3000).map { String(format: "Begriff%05d", $0) }
+                let context = TranscriptFilters.qwenContext(many)
+                try expect(context.utf8.count <= TranscriptFilters.maximumPromptBytes, "fits")
+                try expect(context.hasSuffix(many[context.filter { $0 == "," }.count]), "ends on a whole word")
+            }),
+            ("a crashed helper is restarted and unloading frees it", {
+                let fixture = EngineFixture()
+                for kind in [PromptedBackend.Kind.qwen, .whisper] {
+                    let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: kind, vocabulary: words)
+                    defer { backend.close() }
+                    _ = try backend.transcribe(full(800, 0), language: "de")
+                    let first = backend.connection.processIdentifier!
+                    kill(first, SIGKILL)
+                    _ = eventually { !backend.connection.isLoaded }
+                    try expectEqual(try backend.transcribe(full(800, 0), language: "de"), "800 samples")
+                    let second = backend.connection.processIdentifier!
+                    try expect(second != first, "restarted")
+                    backend.unload()
+                    try expect(backend.connection.processIdentifier == nil, "unloaded")
+                    try expect(!isAlive(second), "unloading ends the helper and frees its memory")
+                }
+            }),
+            ("an error reply raises", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "error")
+                let backend = PromptedBackend(connection: fixture.connection("qwen"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                do {
+                    _ = try backend.transcribe(full(800, 0), language: "de")
+                    throw TestFailure(description: "no error")
+                } catch EngineError.requestFailed {}
+            }),
+            // Whisper (test_whisper_backend.py)
+            ("Whisper: binary requests carry the language and the vocabulary prompt", {
+                let fixture = EngineFixture()
+                vocabulary = ["LocalVoice", "Kubernetes"]
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "de"), "1600 samples")
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "AUTO"), "1600 samples")
+                vocabulary = []
+                try expectEqual(try backend.transcribe(full(1600, 0.25), language: "en"), "1600 samples")
+                let requests = fixture.requests()
+                try expectEqual(requests.map { $0["prompt"] as? String }, ["LocalVoice, Kubernetes", "LocalVoice, Kubernetes", ""])
+                try expectEqual(requests.map { $0["language"] as? String }, ["de", "auto", "en"])
+            }),
+            ("both whisper.cpp models run as the whisper variant; the Core ML IDs are gone", {
+                try expectEqual(SpeechBackends.variant(for: "whisper-turbo"), "whisper")
+                try expectEqual(SpeechBackends.variant(for: "whisper-turbo-q5"), "whisper")
+                for old in ["whisper-turbo-coreml", "whisper-turbo-coreml-q4", "whisper-turbo-fp16", "whisper-turbo-q4"] {
+                    try expect(SpeechBackends.variant(for: old) == nil, "\(old) must be unknown")
+                }
+                let backend = SpeechBackends.make(model: "whisper-turbo-q5", directory: URL(fileURLWithPath: "/models/q5"),
+                                                  helper: URL(fileURLWithPath: "/engine"), vocabulary: { [] })
+                try expect((backend as? PromptedBackend)?.kind == .whisper, "Whisper takes a language and a prompt")
+            }),
+            ("Whisper keeps the language detected on the first part", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "en-auto")
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(70 * 16_000, 0.5), language: "auto"), "part part part")
+                try expectEqual(fixture.requests().map { $0["language"] as? String }, ["auto", "en", "en"])
+            }),
+            ("Whisper does not pin a language it does not take", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "nl")
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                _ = try backend.transcribe(full(40 * 16_000, 0.5), language: "auto")
+                try expectEqual(fixture.requests().map { $0["language"] as? String }, ["auto", "auto"])
+            }),
+            ("an oversized vocabulary keeps the newest words in Whisper's prompt", {
+                let many = (0..<3000).map { String(format: "Begriff%05d", $0) }
+                let prompt = TranscriptFilters.whisperPrompt(many)
+                try expect(prompt.utf8.count <= TranscriptFilters.maximumPromptBytes, "fits")
+                try expect(prompt.hasSuffix("Begriff02999"), "newest last")
+                try expect(prompt.hasPrefix(many[3000 - prompt.filter { $0 == "," }.count - 1]), "whole words")
+                try expectEqual(TranscriptFilters.whisperPrompt(["Ada", "MLX"]), "Ada, MLX")
+                try expectEqual(TranscriptFilters.whisperPrompt([]), "")
+            }),
+            ("Whisper: loops collapse, three repeats stay, prompt echo is removed", {
+                let fixture = EngineFixture()
+                vocabulary = ["LocalVoice", "Kubernetes"]
+                let loop = String(repeating: "Will ", count: 30)
+                for (reply, expected) in [("Das ist gut. \(loop)Ende.", "Das ist gut. Will Ende."),
+                                          ("Nein, nein, nein.", "Nein, nein, nein."),
+                                          ("das ist das ist das ist das ist gut", "das ist gut"),
+                                          ("LocalVoice, Kubernetes.", "")] {
+                    fixture.configure(mode: "text:" + reply)
+                    let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                    defer { backend.close() }
+                    try expectEqual(try backend.transcribe(full(800, 0), language: "de"), expected, reply)
+                }
+                try expectEqual(TranscriptFilters.suppressPromptEcho("LocalVoice", vocabulary: ["LocalVoice"]), "LocalVoice",
+                                "a single vocabulary word can be real dictation")
+            }),
+            ("diagnostics never carry words", {
+                var logged: [String] = []
+                DictationLog.shared.sink = { _, message in logged.append(message) }
+                defer { DictationLog.shared.sink = nil }
+                let fixture = EngineFixture()
+                vocabulary = ["vocabulary-private"] + (0..<2000).map { "another-private\($0)" }
+                fixture.configure(mode: "text:loop-private loop-private loop-private loop-private")
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(40 * 16_000, 0), language: "auto"),
+                                "loop-private", "eight repeats over two parts collapse")
+                try expect(!logged.joined(separator: "\n").contains("-private"), "a word reached the log")
+                try expect((fixture.requests()[0]["prompt"] as? String ?? "").hasSuffix("another-private1999"),
+                           "the newest words reach the prompt")
+            }),
+        ])
+    }
+}

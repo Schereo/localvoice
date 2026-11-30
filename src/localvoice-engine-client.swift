@@ -1,0 +1,596 @@
+import Darwin
+import Foundation
+
+// The app's side of localvoice-engine (providers/engine/README.md): one persistent helper
+// process per loaded model, PCM in binary frames (or a JSON line with base64 for a
+// helper that does not report binary support), one JSON line back. A helper that died
+// is replaced on the next request; unloading ends it, which hands its memory back.
+// Before this, the Python clients in models/*.py did the same.
+
+enum EngineError: Error, CustomStringConvertible, Equatable {
+    case closed
+    case helperUnavailable
+    case modelUnavailable
+    case loadFailed
+    case requestFailed
+    case exited
+    case timedOut
+    case invalidReply
+    case invalidLanguage
+
+    var description: String {
+        switch self {
+        case .closed: "The engine backend has closed."
+        case .helperUnavailable: "The bundled engine helper is unavailable."
+        case .modelUnavailable: "The verified model directory is unavailable."
+        case .loadFailed: "The engine helper could not load the model."
+        case .requestFailed: "The engine helper could not complete the audio request."
+        case .exited: "The engine helper exited unexpectedly."
+        case .timedOut: "The engine helper timed out."
+        case .invalidReply: "The engine helper returned an invalid reply."
+        case .invalidLanguage: "The language must be 'de', 'en' or 'auto'."
+        }
+    }
+}
+
+/// What the dictation pipeline needs from a speech model.
+protocol SpeechBackend: AnyObject {
+    /// A streaming model gets audio in fixed chunks while recording; the rest are decoded
+    /// per segment. No model the app offers streams any more.
+    var supportsStreaming: Bool { get }
+    var streamingChunkMilliseconds: Int { get }
+    /// Whether the model takes a language (Parakeet always detects).
+    var supportsForcedLanguage: Bool { get }
+    /// Whether the helper is started for one language (Nemotron Unified). Such a model is
+    /// warmed up in the configured language, not in a stand-in for "auto".
+    var languageBoundToHelper: Bool { get }
+    func load() throws
+    /// Ends the helper; the next request starts a new one.
+    func unload()
+    /// Ends the helper for good.
+    func close()
+    func transcribe(_ samples: [Float], language: String) throws -> String
+    func startStream(language: String) throws
+    func streamChunk(_ samples: [Float], isFinal: Bool) throws -> String
+    func finishStream() throws -> String
+}
+
+extension SpeechBackend {
+    var languageBoundToHelper: Bool { false }
+}
+
+/// One helper process and the request/reply exchange with it.
+final class EngineConnection: @unchecked Sendable {
+    static let maximumSamples = 30 * dictationSampleRate
+    static let maximumReply = 1024 * 1024
+    static let loadTimeout: TimeInterval = 110
+    static let requestTimeout: TimeInterval = 45
+
+    let helper: URL
+    let variant: String
+    let modelDirectory: URL
+    /// Extra arguments after the model directory (Nemotron Unified: the language).
+    let arguments: [String]
+    private let guardLock = NSLock()
+    private var process: ChildProcess?
+    private var binary = false
+    private var pending = Data()
+    private var closed = false
+
+    init(helper: URL, variant: String, modelDirectory: URL, arguments: [String] = []) {
+        self.helper = helper
+        self.variant = variant
+        self.modelDirectory = modelDirectory
+        self.arguments = arguments
+    }
+
+    var processIdentifier: pid_t? { guardLock.withLock { process?.pid } }
+    var isLoaded: Bool { guardLock.withLock { process?.isRunning ?? false } }
+    var usesBinaryFrames: Bool { guardLock.withLock { binary } }
+
+    func load() throws {
+        guardLock.lock()
+        if closed {
+            guardLock.unlock()
+            throw EngineError.closed
+        }
+        if let process, process.isRunning {
+            guardLock.unlock()
+            return
+        }
+        // A helper that crashed or was killed is replaced, not mourned.
+        let stale = process
+        process = nil
+        binary = false
+        pending.removeAll()
+        var isDirectory: ObjCBool = false
+        let manager = FileManager.default
+        guard helper.path.hasPrefix("/"), manager.fileExists(atPath: helper.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue, manager.isExecutableFile(atPath: helper.path) else {
+            guardLock.unlock()
+            stale?.terminate()
+            throw EngineError.helperUnavailable
+        }
+        guard modelDirectory.path.hasPrefix("/"),
+              manager.fileExists(atPath: modelDirectory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            guardLock.unlock()
+            stale?.terminate()
+            throw EngineError.modelUnavailable
+        }
+        let started: ChildProcess
+        do {
+            started = try ChildProcess.spawn(helper.path, [variant, modelDirectory.path] + arguments)
+        } catch {
+            guardLock.unlock()
+            stale?.terminate()
+            throw EngineError.helperUnavailable
+        }
+        _ = fcntl(started.input, F_SETFL, fcntl(started.input, F_GETFL) | O_NONBLOCK)
+        process = started
+        guardLock.unlock()
+        stale?.terminate()
+        do {
+            let ready = try readMessage(started, deadline: Date().addingTimeInterval(Self.loadTimeout))
+            guard ready["event"] as? String == "ready" else { throw EngineError.loadFailed }
+            guardLock.withLock { binary = ready["binary"] as? Bool ?? false }
+        } catch {
+            discard()
+            if let error = error as? EngineError, error == .loadFailed { throw error }
+            throw EngineError.loadFailed
+        }
+    }
+
+    private func readMessage(_ process: ChildProcess, deadline: Date) throws -> [String: Any] {
+        while true {
+            if let newline = pending.firstIndex(of: 0x0A) {
+                let line = pending[pending.startIndex..<newline]
+                pending.removeSubrange(pending.startIndex...newline)
+                guard line.count <= Self.maximumReply,
+                      let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                    throw EngineError.invalidReply
+                }
+                return message
+            }
+            guard pending.count <= Self.maximumReply else { throw EngineError.invalidReply }
+            do {
+                try ChildProcess.waitFor(process.output, events: Int16(POLLIN), deadline: deadline)
+            } catch is ChildProcess.Timeout {
+                throw EngineError.timedOut
+            }
+            var chunk = [UInt8](repeating: 0, count: 65_536)
+            let count = chunk.withUnsafeMutableBytes { Darwin.read(process.output, $0.baseAddress, $0.count) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw EngineError.exited }
+            pending.append(contentsOf: chunk[0..<count])
+        }
+    }
+
+    private func ensureProcess() throws -> ChildProcess {
+        if let process = guardLock.withLock({ process }), process.isRunning { return process }
+        // The previous helper died or was dropped after an error: a fresh one, so one
+        // stall does not break every later dictation.
+        try load()
+        guard let process = guardLock.withLock({ process }) else { throw EngineError.helperUnavailable }
+        return process
+    }
+
+    /// Sends one request; returns the helper's result event.
+    func exchange(_ payload: Data) throws -> [String: Any] {
+        let process = try ensureProcess()
+        let reply: [String: Any]
+        do {
+            let deadline = Date().addingTimeInterval(Self.requestTimeout)
+            do {
+                try process.writeAll(payload, deadline: deadline)
+            } catch is ChildProcess.Timeout {
+                throw EngineError.timedOut
+            } catch let error as EngineError {
+                throw error
+            } catch {
+                throw EngineError.exited
+            }
+            reply = try readMessage(process, deadline: deadline)
+        } catch {
+            // The pipe may be out of step; the next request starts a new helper.
+            discard()
+            throw error
+        }
+        guard reply["event"] as? String == "result", reply["text"] is String else {
+            throw EngineError.requestFailed
+        }
+        return reply
+    }
+
+    /// Ensures the helper runs and reports whether it takes binary frames.
+    func prepare() throws -> Bool {
+        _ = try ensureProcess()
+        return usesBinaryFrames
+    }
+
+    func discard() {
+        let old: ChildProcess? = guardLock.withLock {
+            let old = process
+            process = nil
+            pending.removeAll()
+            return old
+        }
+        old?.terminate(grace: 1)
+    }
+
+    func close() {
+        guardLock.withLock { closed = true }
+        discard()
+    }
+
+    // MARK: Framing
+
+    static func rawPCM(_ samples: ArraySlice<Float>) throws -> Data {
+        guard samples.count <= maximumSamples else { throw EngineError.requestFailed }
+        var data = Data(capacity: samples.count * 4)
+        for sample in samples {
+            withUnsafeBytes(of: sample.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    static func frame(tag: UInt8, _ payload: Data) -> Data {
+        var data = Data([tag])
+        withUnsafeBytes(of: UInt32(payload.count).littleEndian) { data.append(contentsOf: $0) }
+        data.append(payload)
+        return data
+    }
+
+    /// A header frame body: uint32 length, the JSON header, then the PCM.
+    static func headed(_ header: [String: String], _ pcm: Data) throws -> Data {
+        let json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys, .withoutEscapingSlashes])
+        var body = Data()
+        withUnsafeBytes(of: UInt32(json.count).littleEndian) { body.append(contentsOf: $0) }
+        body.append(json)
+        body.append(pcm)
+        return body
+    }
+
+    static func jsonLine(_ object: [String: Any]) throws -> Data {
+        var line = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        line.append(0x0A)
+        return line
+    }
+}
+
+// MARK: - Splitting long audio
+
+enum AudioSplitting {
+    static let window = 1_600       // 0.1 s
+    static let search = 2 * 16_000  // 2 s around the target
+
+    /// Cuts audio longer than one request at quiet points near equal parts; every part
+    /// fits one request.
+    static func atQuietPoints(_ samples: [Float], maximum: Int = EngineConnection.maximumSamples) -> [ArraySlice<Float>] {
+        let total = samples.count
+        let count = (total + maximum - 1) / maximum
+        guard count > 1 else { return [samples[...]] }
+        var parts: [ArraySlice<Float>] = []
+        var start = 0
+        for remaining in stride(from: count, to: 1, by: -1) {
+            let target = start + (total - start) / remaining
+            // This part and the ones still to come must each fit in one request.
+            let low = max(start + 1, total - (remaining - 1) * maximum, target - search)
+            let high = min(start + maximum, target + search)
+            var cut = (low <= target && target <= high) ? target : low
+            if high - low > window {
+                let windows = (high - low) / window
+                var best = Double.infinity
+                var bestIndex = 0
+                for index in 0..<windows {
+                    var energy = 0.0
+                    for sample in samples[(low + index * window)..<(low + (index + 1) * window)] {
+                        energy += Double(sample) * Double(sample)
+                    }
+                    if energy < best {
+                        best = energy
+                        bestIndex = index
+                    }
+                }
+                cut = low + bestIndex * window + window / 2
+            }
+            parts.append(samples[start..<cut])
+            start = cut
+        }
+        parts.append(samples[start...])
+        return parts
+    }
+
+    /// Equal parts that each fit a request: no tail below FluidAudio's 0.3 s minimum.
+    static func evenly(_ samples: [Float], maximum: Int = EngineConnection.maximumSamples) -> [ArraySlice<Float>] {
+        let count = (samples.count + maximum - 1) / maximum
+        guard count > 0 else { return [] }
+        let size = (samples.count + count - 1) / count
+        return stride(from: 0, to: samples.count, by: size).map { samples[$0..<min($0 + size, samples.count)] }
+    }
+}
+
+// MARK: - Text clean-up
+
+enum TranscriptFilters {
+    /// A word or short phrase this many times in a row is a decoder loop, not dictation.
+    static let repeatRunMinimum = 4
+    private static let repeatPattern = try! NSRegularExpression(
+        pattern: #"(?<![\w])((?:[^\s,.;:!?]+)(?:\s+[^\s,.;:!?]+){0,3}?)(?:[\s,.;:!?]+\1){"#
+            + "\(repeatRunMinimum - 1)" + #",}(?![\w])"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Collapses a word or phrase of up to four words looped four times or more to one
+    /// copy ("Will Will Will Will" → "Will"); three repeats are real dictation.
+    static func collapseRepetition(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        return repeatPattern.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1")
+    }
+
+    /// Removes read-backs of the vocabulary prompt: a vocabulary word stuttered in a row
+    /// becomes one, and a transcript of nothing but vocabulary words (at least two)
+    /// becomes empty. A single vocabulary word alone is kept.
+    static func suppressPromptEcho(_ text: String, vocabulary: [String]) -> String {
+        guard !text.isEmpty, !vocabulary.isEmpty else { return text }
+        var result = text
+        for word in vocabulary {
+            let escaped = NSRegularExpression.escapedPattern(for: word)
+            guard let pattern = try? NSRegularExpression(
+                pattern: "(?:\(escaped)[\\s,.;:!?]+){2,}(\(escaped))", options: [.caseInsensitive]) else { continue }
+            result = pattern.stringByReplacingMatches(
+                in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "$1")
+        }
+        let separators = try! NSRegularExpression(pattern: #"[\s,.;:!?]+"#)
+        let tokens = separators.stringByReplacingMatches(
+            in: result, range: NSRange(result.startIndex..., in: result), withTemplate: "\u{0}"
+        ).split(separator: "\u{0}").filter { !$0.isEmpty }
+        let vocabularyTokens = Set(vocabulary.flatMap { $0.split(whereSeparator: \.isWhitespace) }.map { $0.lowercased() })
+        if tokens.count >= 2 && tokens.allSatisfy({ vocabularyTokens.contains($0.lowercased()) }) {
+            return ""
+        }
+        return result
+    }
+
+    static let maximumPromptBytes = 16 * 1024
+
+    /// Whisper's prompt: the vocabulary, newest words last. Whisper keeps the end of an
+    /// oversized prompt, so the oldest words are the ones that fall off here too.
+    static func whisperPrompt(_ vocabulary: [String]) -> String {
+        var prompt = ""
+        for word in vocabulary.reversed() {
+            let candidate = prompt.isEmpty ? word : "\(word), \(prompt)"
+            if candidate.utf8.count > maximumPromptBytes {
+                dictationLog.warning("Vocabulary exceeds the Whisper prompt limit; the oldest words are left out.")
+                break
+            }
+            prompt = candidate
+        }
+        return prompt
+    }
+
+    /// Qwen's context prompt: the vocabulary, cut at a whole word to fit the helper.
+    static func qwenContext(_ vocabulary: [String]) -> String {
+        var context = ""
+        for word in vocabulary {
+            let candidate = context.isEmpty ? word : "\(context), \(word)"
+            if candidate.utf8.count > maximumPromptBytes {
+                dictationLog.warning("Vocabulary exceeds the Qwen3-ASR context limit; later words are left out.")
+                break
+            }
+            context = candidate
+        }
+        return context
+    }
+}
+
+// MARK: - The models
+
+/// Parakeet (Ultra, Redux): one utterance per request, no language, no vocabulary.
+class ParakeetBackend: SpeechBackend {
+    let connection: EngineConnection
+    var supportsForcedLanguage: Bool { false }
+    var supportsStreaming: Bool { false }
+    var streamingChunkMilliseconds: Int { 0 }
+
+    init(connection: EngineConnection) {
+        self.connection = connection
+    }
+
+    func load() throws { try connection.load() }
+    func unload() { connection.discard() }
+    func close() { connection.close() }
+
+    /// One PCM request: a binary frame, or JSON.
+    func pcmRequest(_ samples: ArraySlice<Float>) throws -> String {
+        let pcm = try EngineConnection.rawPCM(samples)
+        let payload: Data
+        if try connection.prepare() {
+            payload = EngineConnection.frame(tag: 0x01, pcm)
+        } else {
+            payload = try EngineConnection.jsonLine(["pcm": pcm.base64EncodedString()])
+        }
+        return try text(connection.exchange(payload))
+    }
+
+    func text(_ reply: [String: Any]) -> String {
+        (reply["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func transcribe(_ samples: [Float], language: String) throws -> String {
+        // Equal parts: a fixed 30 s split can leave a tail below FluidAudio's minimum.
+        try AudioSplitting.evenly(samples).map { try pcmRequest($0) }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    func startStream(language: String) throws { throw EngineError.requestFailed }
+    func streamChunk(_ samples: [Float], isFinal: Bool) throws -> String { throw EngineError.requestFailed }
+    func finishStream() throws -> String { throw EngineError.requestFailed }
+}
+
+/// Nemotron Unified 0.6B: one utterance per request, like Parakeet, with a language.
+///
+/// FluidAudio loads the language prompt together with the encoder, so one helper serves
+/// one language: it is the helper's third argument, and a different language ends the
+/// helper and starts a new one (about 0.1 s once Core ML has compiled the model).
+final class NemotronUnifiedBackend: SpeechBackend {
+    static let languages: Set<String> = ["de", "en", "auto"]
+
+    private let connect: (String) -> EngineConnection
+    /// The language the first helper starts in, before any request names one.
+    private let configuredLanguage: () -> String
+    private let lock = NSLock()
+    private var current: (language: String, connection: EngineConnection)?
+    private var closed = false
+    var supportsForcedLanguage: Bool { true }
+    var supportsStreaming: Bool { false }
+    var streamingChunkMilliseconds: Int { 0 }
+    var languageBoundToHelper: Bool { true }
+
+    /// `connect` makes the connection whose helper is started with the language it is given.
+    init(language: @escaping () -> String = { "auto" }, connect: @escaping (String) -> EngineConnection) {
+        self.configuredLanguage = language
+        self.connect = connect
+    }
+
+    /// The helper's connection now, for tests.
+    var connection: EngineConnection? { lock.withLock { current?.connection } }
+
+    private static func checked(_ language: String) throws -> String {
+        let language = language.lowercased()
+        guard languages.contains(language) else { throw EngineError.invalidLanguage }
+        return language
+    }
+
+    /// The connection for `language`; another language's helper is ended first.
+    private func connection(for language: String) throws -> EngineConnection {
+        try lock.withLock {
+            guard !closed else { throw EngineError.closed }
+            if let current, current.language == language { return current.connection }
+            current?.connection.close()
+            let connection = connect(language)
+            current = (language, connection)
+            return connection
+        }
+    }
+
+    func load() throws {
+        let language = try lock.withLock { current?.language } ?? Self.checked(configuredLanguage())
+        try connection(for: language).load()
+    }
+
+    func unload() { lock.withLock { current?.connection }?.discard() }
+
+    func close() {
+        let connection = lock.withLock { () -> EngineConnection? in
+            closed = true
+            return current?.connection
+        }
+        connection?.close()
+    }
+
+    func transcribe(_ samples: [Float], language: String) throws -> String {
+        let connection = try connection(for: Self.checked(language))
+        return try ParakeetBackend(connection: connection).transcribe(samples, language: language)
+    }
+
+    func startStream(language: String) throws { throw EngineError.requestFailed }
+    func streamChunk(_ samples: [Float], isFinal: Bool) throws -> String { throw EngineError.requestFailed }
+    func finishStream() throws -> String { throw EngineError.requestFailed }
+}
+
+/// Qwen3-ASR and Whisper: a language and the vocabulary with every request, long audio
+/// cut at quiet points, prompt read-backs removed.
+final class PromptedBackend: SpeechBackend {
+    enum Kind { case qwen, whisper }
+
+    let connection: EngineConnection
+    let kind: Kind
+    /// Read per request, so vocabulary edits apply at once.
+    let vocabulary: () -> [String]
+    var supportsForcedLanguage: Bool { true }
+    var supportsStreaming: Bool { false }
+    var streamingChunkMilliseconds: Int { 0 }
+
+    init(connection: EngineConnection, kind: Kind, vocabulary: @escaping () -> [String]) {
+        self.connection = connection
+        self.kind = kind
+        self.vocabulary = vocabulary
+    }
+
+    func load() throws { try connection.load() }
+    func unload() { connection.discard() }
+    func close() { connection.close() }
+
+    /// One part; returns its text and the language the helper used (Whisper).
+    private func request(_ samples: ArraySlice<Float>, language: String, prompt: String) throws -> (String, String?) {
+        let pcm = try EngineConnection.rawPCM(samples)
+        let key = kind == .qwen ? "context" : "prompt"
+        let payload: Data
+        if try connection.prepare() {
+            payload = EngineConnection.frame(tag: kind == .qwen ? 0x03 : 0x04,
+                                             try EngineConnection.headed(["language": language, key: prompt], pcm))
+        } else {
+            payload = try EngineConnection.jsonLine(["pcm": pcm.base64EncodedString(), "language": language, key: prompt])
+        }
+        let reply = try connection.exchange(payload)
+        let used = reply["language"] as? String
+        return ((reply["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                ["de", "en"].contains(used ?? "") ? used : nil)
+    }
+
+    func transcribe(_ samples: [Float], language: String) throws -> String {
+        var language = language.lowercased()
+        guard ["de", "en", "auto"].contains(language) else { throw EngineError.invalidLanguage }
+        guard !samples.isEmpty else { return "" }
+        let words = vocabulary()
+        let prompt = kind == .qwen ? TranscriptFilters.qwenContext(words) : TranscriptFilters.whisperPrompt(words)
+        var texts: [String] = []
+        for part in AudioSplitting.atQuietPoints(samples) {
+            let (text, used) = try request(part, language: language, prompt: prompt)
+            // Whisper's "auto" is decided once per recording, on its first part.
+            if kind == .whisper, language == "auto", let used { language = used }
+            texts.append(text)
+        }
+        var text = texts.filter { !$0.isEmpty }.joined(separator: " ")
+        if kind == .whisper { text = TranscriptFilters.collapseRepetition(text) }
+        // A prompt can be read back on near-silent audio.
+        return TranscriptFilters.suppressPromptEcho(text, vocabulary: words)
+    }
+
+    func startStream(language: String) throws { throw EngineError.requestFailed }
+    func streamChunk(_ samples: [Float], isFinal: Bool) throws -> String { throw EngineError.requestFailed }
+    func finishStream() throws -> String { throw EngineError.requestFailed }
+}
+
+enum SpeechBackends {
+    /// The engine variant for a model id, as the app's catalogue names them.
+    static func variant(for model: String) -> String? {
+        switch model {
+        case "parakeet-ultra": "ultra"
+        case "parakeet-redux": "redux"
+        case "nemotron-unified-0.6b": "nemotron-unified"
+        case "qwen3-asr-1.7b": "qwen"
+        case "whisper-turbo", "whisper-turbo-q5": "whisper"
+        default: nil
+        }
+    }
+
+    /// `language` is the configured language, for the one model whose helper is started
+    /// with it (Nemotron Unified).
+    static func make(model: String, directory: URL, helper: URL,
+                     language: @escaping () -> String = { "auto" },
+                     vocabulary: @escaping () -> [String]) -> SpeechBackend? {
+        guard let variant = variant(for: model) else { return nil }
+        if variant == "nemotron-unified" {
+            return NemotronUnifiedBackend(language: language) {
+                EngineConnection(helper: helper, variant: variant, modelDirectory: directory, arguments: [$0])
+            }
+        }
+        let connection = EngineConnection(helper: helper, variant: variant, modelDirectory: directory)
+        switch variant {
+        case "qwen": return PromptedBackend(connection: connection, kind: .qwen, vocabulary: vocabulary)
+        case "whisper": return PromptedBackend(connection: connection, kind: .whisper, vocabulary: vocabulary)
+        default: return ParakeetBackend(connection: connection)
+        }
+    }
+}

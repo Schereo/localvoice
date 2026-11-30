@@ -94,6 +94,8 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   pipeline_suite vad-tests src/localvoice-vad.swift tests/vad_tests.swift
   pipeline_suite segmenter-tests src/localvoice-pipeline-support.swift src/localvoice-vad.swift \
     src/localvoice-segmenter.swift tests/segmenter_tests.swift
+  pipeline_suite engine-client-tests src/localvoice-pipeline-support.swift src/localvoice-engine-client.swift \
+    tests/engine_client_tests.swift
   # The engine helper's line protocol and framing; the helper itself is built by scripts/build-engine.sh.
   xcrun swiftc -swift-version 6 -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
