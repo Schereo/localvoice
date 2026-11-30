@@ -80,8 +80,6 @@ class RuntimePruningTests(unittest.TestCase):
                 "lib/python3.11/site-packages/numpy/__init__.py",
                 "lib/python3.11/site-packages/numpy/tests/test_core.py",
                 "lib/python3.11/site-packages/numpy/__pycache__/__init__.cpython-311.pyc",
-                "lib/python3.11/site-packages/mlx/lib/mlx.metallib",
-                "lib/python3.11/site-packages/mlx/include/mlx.h",
             ):
                 p = rt / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -93,14 +91,12 @@ class RuntimePruningTests(unittest.TestCase):
             self.assertTrue((pylib / "os.py").is_file())
             self.assertTrue((pylib / "encodings/__init__.py").is_file())
             self.assertTrue((site / "numpy/__init__.py").is_file())
-            self.assertTrue((site / "mlx/lib/mlx.metallib").is_file())
             for gone in (
                 "bin/pip3", "include", "lib/tcl8.6", "lib/libtk8.6.dylib",
                 "lib/python3.11/ensurepip", "lib/python3.11/idlelib",
                 "lib/python3.11/tkinter", "lib/python3.11/site-packages/pip",
                 "lib/python3.11/site-packages/numpy/tests",
                 "lib/python3.11/site-packages/numpy/__pycache__",
-                "lib/python3.11/site-packages/mlx/include",
             ):
                 self.assertFalse((rt / gone).exists(), f"{gone} should have been pruned")
 

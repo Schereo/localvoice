@@ -47,6 +47,7 @@ class QwenBackendTests(unittest.TestCase):
         for name in [name for name in sys.modules if name == "models" or name.startswith(("models.", "utils"))]:
             del sys.modules[name]
         self.backend = importlib.import_module("models.qwen3_asr_mlx")
+        self.engine_client = importlib.import_module("models.parakeet_coreml")
         self.config = importlib.import_module("utils.localvoice_config")
         self.vocabulary = ["LocalVoice", "Qwen"]
         vocabulary = patch.object(self.config, "vocabulary", side_effect=lambda: list(self.vocabulary))
@@ -144,15 +145,15 @@ while True:
         quiet = 26 * rate
         speech[quiet:quiet + rate // 2] = [0.0] * (rate // 2)
         self.assertEqual(model.transcribe_pcm(speech, "de", "de"),
-                         " ".join(f"{len(part)} samples" for part in self.backend._split(speech)))
+                         " ".join(f"{len(part)} samples" for part in self.engine_client.split_at_quiet_points(speech)))
         sizes = [request["samples"] for request in self.requests()]
         self.assertEqual(sum(sizes), len(speech))
-        self.assertTrue(all(size <= self.backend.MAX_SAMPLES for size in sizes))
+        self.assertTrue(all(size <= self.engine_client.MAX_SAMPLES for size in sizes))
         self.assertTrue(quiet <= sizes[0] <= quiet + rate // 2, sizes)
         # Without a quiet point the parts stay about equal and still fit.
-        parts = self.backend._split(full(int(89.9 * rate), 1.0))
+        parts = self.engine_client.split_at_quiet_points(full(int(89.9 * rate), 1.0))
         self.assertEqual(len(parts), 3)
-        self.assertTrue(all(len(part) <= self.backend.MAX_SAMPLES for part in parts))
+        self.assertTrue(all(len(part) <= self.engine_client.MAX_SAMPLES for part in parts))
         self.assertEqual(sum(len(part) for part in parts), int(89.9 * rate))
 
     def test_vocabulary_context_is_cut_at_a_word_to_fit_the_helper(self):

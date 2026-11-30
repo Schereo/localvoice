@@ -4,8 +4,8 @@ import Foundation
 @main
 @MainActor
 private struct ModelLibrarySmoke {
-    private static let fp16 = "whisper-turbo-fp16"
-    private static let q4 = "whisper-turbo-q4"
+    private static let full = "whisper-turbo"
+    private static let q5 = "whisper-turbo-q5"
     private static let parakeet = "parakeet-ultra"
     private static let nemotron = "nemotron-unified-0.6b"
     private static let qwen = "qwen3-asr-1.7b"
@@ -37,17 +37,17 @@ private struct ModelLibrarySmoke {
         var activationRequests: [String] = []
         var activationOnMain = true
         var completeActivation: ((Bool) -> Void)?
-        let backend = StoreModelLibraryBackend(python: python, store: script, selectedModel: fp16,
+        let backend = StoreModelLibraryBackend(python: python, store: script, selectedModel: full,
                                                engine: file("localvoice-engine")) { id, complete in
             activationOnMain = activationOnMain && Thread.isMainThread
             activationRequests.append(id)
             completeActivation = complete
         }
-        defer { backend.perform(.cancel, modelID: q4) }
+        defer { backend.perform(.cancel, modelID: q5) }
 
         var progress: [Double] = []
         backend.onChange = { [weak backend] in
-            if case let .downloading(fraction)? = backend?.models.first(where: { $0.id == q4 })?.state {
+            if case let .downloading(fraction)? = backend?.models.first(where: { $0.id == q5 })?.state {
                 progress.append(fraction)
             }
         }
@@ -61,54 +61,54 @@ private struct ModelLibrarySmoke {
         }
 
         backend.refresh()
-        try waitFor("initial status") { backend.allows(.download, modelID: q4) }
-        try expect(isActive(fp16), "FP16 should start active")
+        try waitFor("initial status") { backend.allows(.download, modelID: q5) }
+        try expect(isActive(full), "Q8 should start active")
         try expect(backend.models.first(where: { $0.id == "legacy" })?.removable == false,
                    "A shared-cache model must not expose Remove")
-        try expect(!backend.allows(.remove, modelID: fp16), "Selected FP16 must not be removable")
+        try expect(!backend.allows(.remove, modelID: full), "The selected Q8 model must not be removable")
         try expect(backend.allows(.use, modelID: parakeet), "An installed Parakeet must be selectable")
         try expect(!backend.allows(.download, modelID: "parakeet-redux"),
                    "An unsupported macOS version must block download")
-        backend.perform(.remove, modelID: fp16)
+        backend.perform(.remove, modelID: full)
 
-        backend.perform(.download, modelID: q4)
+        backend.perform(.download, modelID: q5)
         try waitFor("streamed progress before completion") { progress.contains(0.2) }
-        try expect(!backend.allows(.download, modelID: q4), "A second download must be blocked")
-        try expect(!backend.allows(.cancel, modelID: fp16), "Cancel must target only the managed download")
-        backend.perform(.cancel, modelID: q4)
-        try waitFor("status recheck after cancellation") { backend.allows(.download, modelID: q4) }
+        try expect(!backend.allows(.download, modelID: q5), "A second download must be blocked")
+        try expect(!backend.allows(.cancel, modelID: full), "Cancel must target only the managed download")
+        backend.perform(.cancel, modelID: q5)
+        try waitFor("status recheck after cancellation") { backend.allows(.download, modelID: q5) }
         try expect(FileManager.default.fileExists(atPath: file("cancelled").path), "Download did not receive SIGTERM")
 
         try Data().write(to: file("fail-download"))
-        backend.perform(.download, modelID: q4)
-        try waitFor("status recheck after failed download") { backend.allows(.download, modelID: q4) }
+        backend.perform(.download, modelID: q5)
+        try waitFor("status recheck after failed download") { backend.allows(.download, modelID: q5) }
         try expect(backend.message?.contains("Could not download") == true &&
                    backend.message?.contains("private-path") == false,
                    "Download failure should be shown without raw subprocess output")
         try FileManager.default.removeItem(at: file("fail-download"))
 
-        backend.perform(.download, modelID: q4)
-        try waitFor("model installed after download") { backend.allows(.use, modelID: q4) }
+        backend.perform(.download, modelID: q5)
+        try waitFor("model installed after download") { backend.allows(.use, modelID: q5) }
         try expect(progress.contains(0.8), "The explicit percent update was not displayed")
-        try expect(isActive(fp16) && activationRequests.isEmpty, "Download must not activate the model")
+        try expect(isActive(full) && activationRequests.isEmpty, "Download must not activate the model")
 
-        backend.perform(.use, modelID: q4)
-        try expect(isActive(fp16) && !backend.allows(.remove, modelID: q4),
+        backend.perform(.use, modelID: q5)
+        try expect(isActive(full) && !backend.allows(.remove, modelID: q5),
                    "The previous model must stay active and Remove must be blocked while switching")
-        try expect(isLoading(q4), "The model being switched to must show as loading")
+        try expect(isLoading(q5), "The model being switched to must show as loading")
         completeActivation?(false)
-        try waitFor("failed activation") { backend.allows(.use, modelID: q4) }
-        try expect(!isLoading(q4), "A failed switch must clear the loading state")
-        try expect(isActive(fp16) && backend.message?.contains("Could not switch") == true,
+        try waitFor("failed activation") { backend.allows(.use, modelID: q5) }
+        try expect(!isLoading(q5), "A failed switch must clear the loading state")
+        try expect(isActive(full) && backend.message?.contains("Could not switch") == true,
                    "Failed activation must keep the previous selection and show an error")
 
-        backend.perform(.use, modelID: q4)
+        backend.perform(.use, modelID: q5)
         completeActivation?(true)
-        try waitFor("successful activation") { isActive(q4) }
-        try expect(activationOnMain && activationRequests == [q4, q4],
+        try waitFor("successful activation") { isActive(q5) }
+        try expect(activationOnMain && activationRequests == [q5, q5],
                    "Only Use should request activation, on the main thread")
-        try expect(!backend.allows(.remove, modelID: q4), "Activated Q4 must not be removable")
-        backend.perform(.remove, modelID: q4)
+        try expect(!backend.allows(.remove, modelID: q5), "The activated Q5 model must not be removable")
+        backend.perform(.remove, modelID: q5)
         backend.perform(.use, modelID: parakeet)
         completeActivation?(true)
         try waitFor("Parakeet selected") { isActive(parakeet) }
@@ -118,22 +118,22 @@ private struct ModelLibrarySmoke {
         backend.perform(.use, modelID: qwen)
         completeActivation?(true)
         try waitFor("Qwen selected") { isActive(qwen) }
-        backend.perform(.use, modelID: fp16)
+        backend.perform(.use, modelID: full)
         completeActivation?(true)
-        try waitFor("Whisper selected again") { isActive(fp16) }
-        try expect(activationRequests.suffix(4) == [parakeet, nemotron, qwen, fp16],
+        try waitFor("Whisper selected again") { isActive(full) }
+        try expect(activationRequests.suffix(4) == [parakeet, nemotron, qwen, full],
                    "The picker must pass the stable IDs when switching providers")
-        backend.setActiveModel(fp16)
-        backend.perform(.remove, modelID: q4)
-        try waitFor("status recheck after removing inactive Q4") { backend.allows(.download, modelID: q4) }
+        backend.setActiveModel(full)
+        backend.perform(.remove, modelID: q5)
+        try waitFor("status recheck after removing inactive Q4") { backend.allows(.download, modelID: q5) }
         let log = try String(contentsOf: file("commands"), encoding: .utf8)
         let removals = log.split(separator: "\n").filter { $0.hasPrefix("remove ") }
-        try expect(removals == ["remove \(q4)"], "Only the inactive model may reach the remove command")
+        try expect(removals == ["remove \(q5)"], "Only the inactive model may reach the remove command")
 
         try Data().write(to: file("bad-status"))
         backend.refresh()
         try waitFor("invalid status error") { backend.message?.contains("Could not read") == true }
-        try expect(!backend.allows(.download, modelID: q4), "An invalid status must not leave actions enabled")
+        try expect(!backend.allows(.download, modelID: q5), "An invalid status must not leave actions enabled")
     }
 
     private struct Failure: Error, CustomStringConvertible {
@@ -163,7 +163,7 @@ private struct ModelLibrarySmoke {
     root = pathlib.Path(__file__).parent
     installed = root / "installed"
     cancelled = root / "cancelled"
-    fp16, q4 = "whisper-turbo-fp16", "whisper-turbo-q4"
+    full, q5 = "whisper-turbo", "whisper-turbo-q5"
     command, *args = sys.argv[1:]
     with (root / "commands").open("a") as log:
         print(" ".join(sys.argv[1:]), file=log)
@@ -186,8 +186,8 @@ private struct ModelLibrarySmoke {
         if (root / "bad-status").exists():
             print("not JSON")
         else:
-            emit(models=[model(fp16, "FP16", 1613977880),
-                         model(q4, "Q4", 463665005, present=installed.exists()),
+            emit(models=[model(full, "Q8", 874188075),
+                         model(q5, "Q5", 574041195, present=installed.exists()),
                          model("legacy", "Legacy", 463665005, location="hf-cache"),
                          model("parakeet-ultra", "Parakeet Ultra", 632162964),
                          model("nemotron-unified-0.6b", "Nemotron Unified 0.6B", 626478903),
@@ -195,22 +195,22 @@ private struct ModelLibrarySmoke {
                          dict(model("parakeet-redux", "Parakeet Redux", 220000000, present=False),
                               available=False, availability_reason="Requires macOS 15+")])
     elif command == "download":
-        assert args == [q4]
+        assert args == [q5]
         if (root / "fail-download").exists():
-            emit(event="error", ok=False, id=q4, error="/fixture/private-path")
+            emit(event="error", ok=False, id=q5, error="/fixture/private-path")
             sys.exit(1)
         signal.signal(signal.SIGTERM, cancel)
-        emit(event="progress", id=q4, downloaded_bytes=20, total_bytes=100)
+        emit(event="progress", id=q5, downloaded_bytes=20, total_bytes=100)
         if not cancelled.exists():
             time.sleep(10)
             sys.exit("Expected a cancellation")
-        emit(event="progress", id=q4, percent=80)
+        emit(event="progress", id=q5, percent=80)
         installed.touch()
-        emit(event="success", ok=True, id=q4)
+        emit(event="success", ok=True, id=q5)
     elif command == "remove":
-        assert args == [q4]
+        assert args == [q5]
         installed.unlink()
-        emit(event="success", ok=True, id=q4, removed=True)
+        emit(event="success", ok=True, id=q5, removed=True)
     else:
         raise AssertionError(command)
     """#

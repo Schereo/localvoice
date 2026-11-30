@@ -103,7 +103,7 @@ class RecordingBoundaryTests(unittest.TestCase):
         }
         contexts.enter_context(patch.dict(sys.modules, modules))
         for name in ("state", "hotkeys", "transcription", "utils.audio",
-                     "utils.localvoice_config", "models.whisper_mlx"):
+                     "utils.localvoice_config", "models.whisper_cpp"):
             sys.modules.pop(name, None)
         import hotkeys
         import state
@@ -156,22 +156,22 @@ class RecordingBoundaryTests(unittest.TestCase):
 
     def test_managed_language_is_per_model_and_applies_between_recordings(self):
         settings = {
-            "language": "en", "language.whisper-turbo-q4": "de",
+            "language": "en", "language.whisper-turbo-q5": "de",
             "language.nemotron-unified-0.6b": "en", "language.qwen3-asr-1.7b": "de",
-            "language.parakeet-ultra": "de", "language.whisper-turbo-fp16": "unknown",
+            "language.parakeet-ultra": "de", "language.whisper-turbo": "unknown",
         }
         model = Mock(supports_streaming=False)
         model.transcribe_pcm.return_value = "recognized"
         self.start_worker(model)
         with patch.dict(self.config._values, settings, clear=True), patch.dict(
-            os.environ, {"LOCALVOICE_MODEL_ID": "whisper-turbo-q4"}
+            os.environ, {"LOCALVOICE_MODEL_ID": "whisper-turbo-q5"}
         ):
             self.assertEqual(self.config.model_language("nemotron-unified-0.6b"), "en")
             self.assertEqual(self.config.model_language("qwen3-asr-1.7b"), "de")
             self.assertEqual(self.config.model_language("parakeet-ultra"), "auto")
-            self.assertEqual(self.config.model_language("whisper-turbo-fp16"), "auto")
+            self.assertEqual(self.config.model_language("whisper-turbo"), "auto")
             self.hotkeys._start_recording()
-            self.config.update("language.whisper-turbo-q4", "en")
+            self.config.update("language.whisper-turbo-q5", "en")
             for expected in ("de", "en"):
                 self.manager.audio_buffer.append(Samples([0.2] * 8_000))
                 self.hotkeys._end_recording(self.manager.recording_id)
@@ -778,68 +778,43 @@ class RecordingBoundaryTests(unittest.TestCase):
                 self.worker.discard_pending_jobs(manager.transcription_queue)
                 self.assertLess(len(manager.audio_buffer), 2)
 
-    def test_whisper_filter_and_vocabulary_diagnostics_never_log_words(self):
-        from models.whisper_mlx import WhisperMLXModel
+    def test_whisper_client_diagnostics_never_log_words(self):
+        from models.whisper_cpp import WhisperCppModel
 
-        model = object.__new__(WhisperMLXModel)
-        model.model = object()
-        model.model_name = "synthetic"
-        fake_whisper = stub("mlx_whisper", transcribe=Mock(side_effect=[
-            {"segments": [
-                {"text": "loop-private", "start": 0, "end": 2, "compression_ratio": 3},
-                {"text": "non-speech-private", "no_speech_prob": 0.9},
-                {"text": "vocabulary-private another-private"},
-            ]},
-            RuntimeError("retry-private"),
-        ]))
+        model = WhisperCppModel(self.temp / "verified-model", worker=self.temp / "engine")
+        replies = iter([("loop-private loop-private loop-private loop-private", "en"),
+                        ("vocabulary-private another-private", "en")])
+        requests = []
+
+        def request(samples, language, prompt):
+            requests.append(prompt)
+            return next(replies)
+
         with (
-            patch.dict(sys.modules, {"mlx_whisper": fake_whisper}),
+            patch.object(model, "_request", side_effect=request),
             patch.object(self.config, "effective",
-                         return_value="vocabulary-private<|endoftext|>, another-private"),
+                         return_value="vocabulary-private<|endoftext|>, " + ", ".join(
+                             f"another-private{index}" for index in range(2_000))),
             self.assertLogs(level="DEBUG") as captured,
         ):
-            self.assertEqual(
-                model._transcribe_batch(["synthetic.wav"], "en", "en"),
-                ["loop-private vocabulary-private another-private"],
-            )
+            samples = Samples([0.0] * (40 * 16_000))
+            self.assertEqual(model.transcribe_pcm(samples, "auto", "auto"),
+                             "loop-private vocabulary-private another-private")
         self.assertNotIn("-private", "\n".join(captured.output))
-        self.assertEqual(
-            fake_whisper.transcribe.call_args_list[0].kwargs["initial_prompt"],
-            "vocabulary-private, another-private",
-        )
+        self.assertTrue(requests[0].endswith("another-private1999"), "the newest words must reach the prompt")
+        self.assertNotIn("<|", requests[0])
 
-    def test_managed_whisper_loads_local_only_and_refuses_disappearing_dir(self):
-        from models.whisper_mlx import WhisperMLXModel
+    def test_whisper_refuses_a_missing_model_directory(self):
+        from models.whisper_cpp import WhisperCppModel
 
-        model = object.__new__(WhisperMLXModel)
-        local_model = self.temp / "verified-weights"
-        model.model_name = str(local_model)
-        model.model = None
-        holder = Mock()
-        mx = stub("mlx.core", float16=object())
-        whisper = stub("mlx_whisper", __path__=[], transcribe=Mock(return_value={"text": "speech"}))
-        with (
-            patch.dict(sys.modules, {
-                "mlx": stub("mlx", __path__=[], core=mx),
-                "mlx.core": mx,
-                "mlx_whisper": whisper,
-                "mlx_whisper.transcribe": stub("mlx_whisper.transcribe", ModelHolder=holder),
-                "model_download": None,  # A managed load must not even import this.
-            }),
-            patch.object(self.config, "vocabulary", return_value=[]),
-        ):
-            with self.assertRaises(FileNotFoundError):
-                model.load_model()
-            holder.get_model.assert_not_called()
-            local_model.mkdir()
-            self.assertIs(model.load_model(), holder.get_model.return_value)
-            holder.get_model.assert_called_once_with(str(local_model), mx.float16)
-            self.assertEqual(model._transcribe_batch(["synthetic.wav"], "en", "en"), ["speech"])
-            self.assertEqual(whisper.transcribe.call_args.kwargs["path_or_hf_repo"], str(local_model))
-            local_model.rmdir()
-            with self.assertRaises(FileNotFoundError):
-                model._transcribe_batch(["synthetic.wav"], "en", "en")
-            whisper.transcribe.assert_called_once()
+        engine = self.temp / "engine"
+        engine.write_text("#!/bin/sh\n")
+        engine.chmod(0o700)
+        model = WhisperCppModel(self.temp / "verified-model", worker=engine)
+        self.addCleanup(model.close)
+        with self.assertRaisesRegex(RuntimeError, "verified model directory is unavailable"):
+            model.load_model()
+        self.assertIsNone(model.process)
 
     def test_mic_command_prefers_native_helper_when_executable(self):
         helper = self.temp / "ctrlspeak-mic"

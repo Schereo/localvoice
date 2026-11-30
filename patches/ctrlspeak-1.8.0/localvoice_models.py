@@ -75,9 +75,9 @@ class Model:
     repo: str
     revision: str
     assets: tuple[Asset, ...]
-    # Set for the models localvoice-engine runs (not MLX in Python): the macOS
-    # they need. Such a model is only available with a configured engine.
-    minimum_macos: int | None = None
+    # Every model runs in localvoice-engine and is only available with a
+    # configured engine on this macOS or later.
+    minimum_macos: int
     allow_matching_hf_revisions: bool = True
 
     @property
@@ -104,33 +104,34 @@ _PARAKEET_COMMON = _compiled_assets("Preprocessor", (
 )
 
 
-# The Whisper and Qwen revisions, sizes, and LFS hashes are from the Hugging
-# Face model API. The small-file SHA256s were computed from the pinned raw files.
-# This Q4 repo has weights.npz, which mlx-whisper 0.4.3 can load; it does not
-# recognize the similarly named -4bit repo's model.safetensors.
+# whisper.cpp's ggml conversions of Whisper Large V3 Turbo (OpenAI's v20240930
+# release) in ggerganov/whisper.cpp; sizes and SHA256s are the LFS entries of
+# the pinned tree. One file each, kept under its Hugging Face name.
+_WHISPER_CPP_REPO = "ggerganov/whisper.cpp"
+_WHISPER_CPP_REVISION = "5359861c739e955e79d9a303bcbc70fb988958b1"
+
+
+# The Qwen revision, sizes, and LFS hashes are from the Hugging Face model API.
+# The small-file SHA256s were computed from the pinned raw files.
 MODELS = {
     model.id: model for model in (
+        # localvoice-engine (whisper.cpp v1.9.6, on Metal) loads the directory's
+        # one ggml-*.bin file and needs nothing else: the tokenizer and mel
+        # filters are inside. 8-bit decodes faster than F16 with the same text
+        # on the benchmark set and half the memory; 5-bit is the small download.
         Model(
-            "whisper-turbo-fp16", "Whisper Large V3 Turbo (FP16)",
-            "mlx-community/whisper-large-v3-turbo",
-            "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
-            (
-                Asset("config.json", 268,
-                      "b34fc29e4e11e0a25e812775dd67f4dd16fc2c8eb43d28ae25ff7d660ecb6379"),
-                Asset("weights.safetensors", 1613977612,
-                      "951ed3fc1203e6a62467abb2144a96ce7eafca8fa77e3704fdb8635ff3e7f8a6"),
-            ),
+            "whisper-turbo", "Whisper Large V3 Turbo",
+            _WHISPER_CPP_REPO, _WHISPER_CPP_REVISION,
+            (Asset("ggml-large-v3-turbo-q8_0.bin", 874188075,
+                   "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1"),),
+            minimum_macos=15,
         ),
         Model(
-            "whisper-turbo-q4", "Whisper Large V3 Turbo (Q4)",
-            "mlx-community/whisper-large-v3-turbo-q4",
-            "660c343bbf4e52ac257f0b7d952e5388e6f93bef",
-            (
-                Asset("config.json", 341,
-                      "538e24557b8f9bc504700add5e7bbe32087c2353001ff563e64772ad4398671a"),
-                Asset("weights.npz", 463664664,
-                      "862bbc832b05f3f4ec19dd632b701d61a6d3f5c7906360a10d72a79870642a80"),
-            ),
+            "whisper-turbo-q5", "Whisper Large V3 Turbo (Q5)",
+            _WHISPER_CPP_REPO, _WHISPER_CPP_REVISION,
+            (Asset("ggml-large-v3-turbo-q5_0.bin", 574041195,
+                   "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"),),
+            minimum_macos=15,
         ),
         # FluidAudio v0.18.4 AsrModels.loadLocal with the .int8 encoder. Ultra and
         # Redux are retrainings of Parakeet TDT 0.6B v3 with its component layout.
@@ -260,8 +261,6 @@ def _model(model_id):
 def engine_path(model_id) -> Path:
     """Return the bundled engine helper (localvoice-engine) that runs this model."""
     model = _model(model_id)
-    if model.minimum_macos is None:
-        raise ModelStoreError(f"Not an engine model: {model.id}")
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise ModelStoreError(f"{model.name} requires an Apple Silicon Mac.")
     major = platform.mac_ver()[0].partition(".")[0]
@@ -339,16 +338,16 @@ def _verified(directory, model, blobs=None):
         tree = _asset_tree(model)
         if not _verified_tree(directory, tree):
             return False
-        # An unverified extra weights file can take precedence in MLX loaders.
-        # FluidAudio's local loader also probes for an optional CTC head.
+        # FluidAudio's local loader probes for an optional CTC head.
         shadowing = set()
         if model.id.startswith("parakeet-"):
             shadowing = {"CtcHead.mlmodelc"}
-        elif model.minimum_macos is None:
-            shadowing = {"model.safetensors", "weights.safetensors", "weights.npz"}
         if model.id.startswith("qwen3-asr-"):
             # The engine merges every *.safetensors file in the directory.
             shadowing |= {path.name for path in directory.glob("*.safetensors")}
+        if model.id.startswith("whisper-"):
+            # The engine refuses a directory with more than one ggml-*.bin.
+            shadowing |= {path.name for path in directory.glob("ggml-*.bin")}
         for name in shadowing - tree.keys():
             unverified = directory / name
             if unverified.exists() or unverified.is_symlink():
@@ -436,11 +435,10 @@ def _removal_error(destination, model):
 def _status_entry(model):
     path, location = _locate(model)
     reason = ""
-    if model.minimum_macos is not None:
-        try:
-            engine_path(model.id)
-        except ModelStoreError as exc:
-            reason = str(exc)
+    try:
+        engine_path(model.id)
+    except ModelStoreError as exc:
+        reason = str(exc)
     return {
         "id": model.id,
         "name": model.name,
@@ -607,8 +605,7 @@ def _sweep_stale_stages(root, model):
 
 
 def _download(model, emit):
-    if model.minimum_macos is not None:
-        engine_path(model.id)
+    engine_path(model.id)
     path, location = _locate(model)
     if path is not None:
         return path, location

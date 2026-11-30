@@ -99,7 +99,7 @@ def _run_job(model, job, results_list):
     # Legacy upstream backends may log raw results and exception payloads.
     module = type(backend).__module__
     backend_logger = None
-    if module.startswith("models.") and module != "models.whisper_mlx":
+    if module.startswith("models."):
         backend_logger = getattr(sys.modules.get(module), "logger", None)
     with quiet_content_logger(backend_logger):
         if job.kind == "stream-start":
@@ -186,7 +186,7 @@ def _idle_unload_seconds():
 def transcription_worker(model, work_queue, results_list, source_lang, target_lang):
     """Decode queued audio until shutdown. Each dequeued job is counted once."""
     # MLX streams are thread-local; load weights in the inference thread.
-    if (model.__class__.__name__ in {"ParakeetMLXModel", "WhisperMLXModel"}
+    if (model.__class__.__name__ in {"ParakeetMLXModel"}
             or getattr(model, "deferred_load", False) is True):
         logger.info("Initializing model in the transcription worker thread...")
         model.load_model()

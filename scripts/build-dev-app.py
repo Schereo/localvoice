@@ -30,23 +30,16 @@ staging = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(staging)
 
 
-# Runtime dependencies of mlx-whisper==0.4.3 excluding
-# torch (offline weight converter), scipy/numba/llvmlite (word_timestamps), and
-# huggingface-hub/hf-xet (LocalVoice downloads models via stdlib localvoice_models.py).
+# Whisper, Parakeet, Nemotron and Qwen3-ASR run in the native engine helper, so the
+# Python runtime carries no inference package: numpy (VAD and audio), certifi (model
+# downloads over the stdlib in localvoice_models.py), and the macOS input and UI glue.
 # Audio capture uses native ctrlspeak-mic, beeps use NSSound, and the service runs
 # headless — so sounddevice, soundfile, textual, pygments, and rich are omitted too.
-# Qwen3-ASR runs in the native engine helper and needs no Python package.
-MLX_RUNTIME_DEPS = [
-    "mlx>=0.18.0", "numpy", "regex", "tqdm", "more-itertools", "tiktoken", "certifi",
-]
 DEPENDENCIES = [
-    *MLX_RUNTIME_DEPS,
+    "numpy", "certifi",
     "pynput", "pyperclip",
     "pyobjc-framework-Cocoa", "pyobjc-framework-Quartz",
     "pyobjc-framework-ApplicationServices", "pyobjc-framework-CoreText",
-]
-NO_DEPS_PACKAGES = [
-    f"mlx-whisper=={staging.PINNED_PACKAGES['mlx-whisper']}",
 ]
 # Relocatable CPython for --portable (astral-sh/python-build-standalone).
 STANDALONE_PYTHON = (
@@ -69,7 +62,6 @@ def pip_install(python):
         "--no-cache-dir", "install", "--only-binary=:all:", "--no-compile",
     ]
     subprocess.run([*base, *DEPENDENCIES], check=True)
-    subprocess.run([*base, "--no-deps", *NO_DEPS_PACKAGES], check=True)
 
 
 def prune_embedded_runtime(runtime):
@@ -115,7 +107,6 @@ def prune_embedded_runtime(runtime):
         "lib/python3.11/turtledemo",
         "lib/python3.11/turtle.py",
         "lib/python3.11/distutils",
-        "lib/python3.11/site-packages/mlx/include",
     ):
         drop(runtime / rel)
     for pattern in ("tcl*", "tk*", "itcl*", "libtcl*", "libtk*", "tdbc*", "thread*"):

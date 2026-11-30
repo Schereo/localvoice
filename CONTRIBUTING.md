@@ -22,7 +22,7 @@ Please include:
 | `src/localvoice-shortcuts.swift` | The shortcut model and config format, global shortcuts (event tap, Carbon hotkeys) and the command channel to the service. |
 | `src/localvoice-shortcut-recorder.swift` | The shortcut recorder in Settings: keycaps, field and popover. |
 | `src/ctrlspeak-icon.swift` | Generates the app icon at install time. |
-| `providers/engine/` | `localvoice-engine`, the native helper that runs Parakeet, Nemotron (FluidAudio) and Qwen3-ASR (speech-swift, MLX); built by `scripts/build-engine.sh`. |
+| `providers/engine/` | `localvoice-engine`, the native helper that runs Whisper (whisper.cpp), Parakeet, Nemotron (FluidAudio) and Qwen3-ASR (speech-swift, MLX); built by `scripts/build-engine.sh`. |
 | `patches/ctrlspeak-1.8.0/` | Files that replace their [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) counterparts when the app is built. |
 | `scripts/` | Building, signing and releasing the app (`build-app`, `build-dev-app`, `build-runtime`, `sign-app`, …), `check.sh`, and `preview-overlay.sh`. |
 

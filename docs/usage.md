@@ -31,7 +31,8 @@ If you prefer instant starts, enable **Microphone Standby** in Settings. The str
 
 **Automatic** is the default. In Settings › **Models**, choose **Deutsch** or **English**
 for Whisper, Nemotron or Qwen3-ASR if you want to pin a language. The choice is remembered
-per model and applies to the next dictation. Parakeet always detects automatically.
+per model and applies to the next dictation. On Automatic, Whisper chooses between German
+and English only. Parakeet always detects automatically.
 
 ## Microphone
 

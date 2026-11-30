@@ -116,7 +116,7 @@ def language():
 
 # Managed models that take a language; Parakeet detects it by itself.
 LANGUAGE_MODELS = frozenset({
-    "whisper-turbo-fp16", "whisper-turbo-q4", "nemotron-unified-0.6b", "qwen3-asr-1.7b",
+    "whisper-turbo", "whisper-turbo-q5", "nemotron-unified-0.6b", "qwen3-asr-1.7b",
 })
 
 

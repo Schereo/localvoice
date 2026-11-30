@@ -3,15 +3,18 @@ require "json"
 require "open3"
 require "timeout"
 
-abort "Usage: ruby smoke-worker.rb <engine> <ultra|redux|nemotron-unified|qwen> <model directory> <pcm.f32> <expected phrase> [de|en|auto]" unless (5..6).include?(ARGV.length)
+abort "Usage: ruby smoke-worker.rb <engine> <ultra|redux|nemotron-unified|qwen|whisper> <model directory> <pcm.f32> <expected phrase> [de|en|auto]" unless (5..6).include?(ARGV.length)
 worker, variant, models, audio, expected, language = ARGV
 language ||= "auto"
 abort "Expected language de, en, or auto" unless %w[de en auto].include?(language)
 pcm = File.binread(audio, 30 * 16_000 * 4 + 1)
 abort "Expected up to 30 seconds of raw float32 mono 16 kHz PCM" if pcm.empty? || pcm.bytesize > 30 * 16_000 * 4 || pcm.bytesize % 4 != 0
 
-request = if variant == "qwen"
+request = case variant
+when "qwen"
   JSON.generate(pcm: Base64.strict_encode64(pcm), language: language, context: "")
+when "whisper"
+  JSON.generate(pcm: Base64.strict_encode64(pcm), language: language, prompt: "")
 else
   JSON.generate(pcm: Base64.strict_encode64(pcm))
 end

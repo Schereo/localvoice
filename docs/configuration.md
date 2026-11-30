@@ -105,14 +105,15 @@ Nemotron Unified loads the language with its encoder, so changing it restarts
 the engine helper once (a few seconds the first time, while Core ML compiles
 the model for that language; then about a tenth of a second).
 Choices for Whisper, Nemotron and Qwen3-ASR are stored per model (for example,
-`language.whisper-turbo-q4 = de`) and apply to the next dictation. Parakeet
+`language.whisper-turbo-q5 = de`) and apply to the next dictation. Parakeet
 does not accept a language hint. The global `language` key is read only by
 the service when it runs without the app, which supports:
 
 - `de` / `en` — transcribe everything as German / English.
 - `auto` — Whisper detects the language per recording, deliberately restricted
   to the German/English pair (the full 99-language ranking readily mistakes
-  German for Dutch).
+  German for Dutch). It decides on the first 30 seconds and keeps that choice
+  for the rest of the recording.
 
 ### `microphone`
 
@@ -163,12 +164,14 @@ comma-separated list:
 vocabulary = Ada, ctrlSPEAK, MLX, LocalVoice
 ```
 
-The list is handed to Whisper as its *initial prompt* — the model conditions
-on it as if those words had just been said, and then reuses their spelling
-when it hears them. It is a strong bias, not a hard guarantee. Edits apply
-from the very next recording. Whisper reads at most the last ~224 tokens of
-the prompt, so keep the list to the terms that actually come up — a few
-dozen at most; beyond that the oldest entries silently fall off.
+The list is handed to Whisper as its *prompt* — the model conditions on it
+as if those words had just been said, and then reuses their spelling when it
+hears them. It is a strong bias, not a hard guarantee. Edits apply from the
+very next recording, and every 30-second part of a long recording gets the
+same prompt. Whisper reads at most the last 223 tokens of the prompt (about
+100 words), so keep the list to the terms that actually come up; beyond that
+the oldest (first) entries silently fall off. Whisper's control-token
+strings such as `<|endoftext|>` are removed from the list.
 
 Qwen3-ASR receives the same list as its *context*, the prompt it was trained
 to take domain terms from. Parakeet and Nemotron ignore the list. While one of

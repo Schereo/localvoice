@@ -9,15 +9,13 @@ import json
 import logging
 import struct
 
-from models.parakeet_coreml import MAX_SAMPLES, ParakeetCoreMLModel
+from models.parakeet_coreml import ParakeetCoreMLModel, split_at_quiet_points
 
 logger = logging.getLogger("qwen3_asr_mlx_model")
 
 _BINARY_QWEN_TAG = 0x03
 # The helper's limit for the context prompt, in UTF-8 bytes.
 MAX_CONTEXT_BYTES = 16 * 1024
-_SPLIT_WINDOW = 1_600  # 0.1 s
-_SPLIT_SEARCH = 2 * 16_000
 
 
 def _context(vocabulary):
@@ -30,32 +28,6 @@ def _context(vocabulary):
             break
         context = candidate
     return context
-
-
-def _split(samples):
-    """Cut audio longer than one request at quiet points near equal parts."""
-    total = len(samples)
-    count = -(-total // MAX_SAMPLES)
-    if count <= 1:
-        return [samples]
-    chunks, start = [], 0
-    for remaining in range(count, 1, -1):
-        target = start + (total - start) // remaining
-        # Every part, including the ones still to come, must fit in one request.
-        low = max(start + 1, total - (remaining - 1) * MAX_SAMPLES, target - _SPLIT_SEARCH)
-        high = min(start + MAX_SAMPLES, target + _SPLIT_SEARCH)
-        cut = target if low <= target <= high else low
-        if high - low > _SPLIT_WINDOW:
-            windows = (high - low) // _SPLIT_WINDOW
-            region = samples[low:low + windows * _SPLIT_WINDOW]
-            values = region.tolist() if hasattr(region, "tolist") else list(region)
-            energy = [sum(v * v for v in values[i * _SPLIT_WINDOW:(i + 1) * _SPLIT_WINDOW])
-                      for i in range(windows)]
-            cut = low + energy.index(min(energy)) * _SPLIT_WINDOW + _SPLIT_WINDOW // 2
-        chunks.append(samples[start:cut])
-        start = cut
-    chunks.append(samples[start:])
-    return chunks
 
 
 class Qwen3ASRMLXModel(ParakeetCoreMLModel):
@@ -106,7 +78,7 @@ class Qwen3ASRMLXModel(ParakeetCoreMLModel):
         vocabulary = localvoice_config.vocabulary()
         context = _context(vocabulary)
         text = " ".join(filter(None, (
-            self._request(chunk, source_lang, context) for chunk in _split(samples)
+            self._request(chunk, source_lang, context) for chunk in split_at_quiet_points(samples)
         )))
         # A context prompt can be read back on near-silent audio.
         return suppress_prompt_echo(text, vocabulary)

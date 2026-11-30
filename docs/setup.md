@@ -5,7 +5,7 @@
 The private build keeps the upstream Python code, runtime and native helpers in `LocalVoice.app`. It does not install a Homebrew formula, patch another app, or write a LaunchAgent. To build it:
 
 1. Use [`scripts/build-runtime.sh --help`](../scripts/build-runtime.sh) to prepare the relocatable ARM64 runtime archive from local, checksum-pinned inputs. `--check-inputs` checks the archives, wheel lock and license inputs without executing the runtime.
-2. Build the [engine helper](development-checks.md#engine-helper-nvidia-and-qwen3-asr) with `scripts/build-engine.sh`. Pass what it stages in `build/engine/dist` (helper, `mlx.metallib`, licenses) to `scripts/build-app.sh`, along with the produced runtime archive and digest, the pinned ctrlSPEAK source archive and a deployment target.
+2. Build the [engine helper](development-checks.md#engine-helper) with `scripts/build-engine.sh`. Pass what it stages in `build/engine/dist` (helper, `mlx.metallib`, licenses) to `scripts/build-app.sh`, along with the produced runtime archive and digest, the pinned ctrlSPEAK source archive and a deployment target.
 3. Run `scripts/build-app.sh --verify /path/to/LocalVoice.app` on the staged bundle. Signing, notarization and a run on the oldest supported macOS are separate release checks.
 
 The build commands do not fetch inputs.

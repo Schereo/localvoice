@@ -3920,7 +3920,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         var recovering = false
     }
 
-    private static let defaultModel = "whisper-turbo-fp16"
+    private static let defaultModel = "whisper-turbo"
     private let config: [String: String]
     private let arguments: [String]
     private let scratch: URL
@@ -3995,7 +3995,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     }
 
     private static func allowedModel(_ id: String) -> Bool {
-        [defaultModel, "whisper-turbo-q4", "parakeet-ultra", "parakeet-redux", "nemotron-unified-0.6b",
+        [defaultModel, "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux", "nemotron-unified-0.6b",
          "qwen3-asr-1.7b"].contains(id)
     }
 

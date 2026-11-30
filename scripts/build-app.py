@@ -39,7 +39,8 @@ ENGINE_HELPER = "Contents/Helpers/localvoice-engine"
 MLX_METALLIB = "Contents/Helpers/mlx.metallib"
 # Swift's Span back-deployment runtime; macOS 26 has it in /usr/lib/swift, macOS 15 does not.
 SPAN_RUNTIME = "libswiftCompatibilitySpan.dylib"
-ENGINE_NOTICES = ("FluidAudio-LICENSE", "speech-swift-LICENSE", "mlx-swift-LICENSE")
+ENGINE_NOTICES = ("FluidAudio-LICENSE", "speech-swift-LICENSE", "mlx-swift-LICENSE",
+                  "whisper.cpp-LICENSE")
 MANIFEST = "Contents/Resources/build-manifest.json"
 RESOURCES = "Contents/Resources"
 RUNTIME = f"{RESOURCES}/runtime"
@@ -50,13 +51,14 @@ ENTRYPOINTS = (
     f"{RUNTIME}/bin/python3.11",
     f"{RUNTIME}/bin/ffmpeg",
 )
+# Every speech model runs in the engine helper; Python only orchestrates dictation.
 REQUIRED_PACKAGES = {
-    "certifi", "mlx", "mlx-whisper", "numpy", "pynput",
+    "certifi", "numpy", "pynput",
     "pyobjc-core", "pyobjc-framework-applicationservices", "pyobjc-framework-cocoa",
-    "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip", "tqdm",
+    "pyobjc-framework-coretext", "pyobjc-framework-quartz", "pyperclip",
 }
-# The Whisper backend relies on this exact release's loading and decoding behavior.
-PINNED_PACKAGES = {"mlx-whisper": "0.4.3"}
+# Packages LocalVoice needs at one exact release (none since Whisper left Python).
+PINNED_PACKAGES = {}
 MACH_MAGICS = set(bytes.fromhex(x) for x in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca",
     "cafebabf", "bfbafeca",
@@ -403,7 +405,7 @@ def verify(app):
         metallib = records.get(MLX_METALLIB, {})
         require(os.access(app / ENGINE_HELPER, os.X_OK)
                 and all(f"{RESOURCES}/Legal/{name}" in records for name in ENGINE_NOTICES),
-                "The engine requires its executable and the FluidAudio, speech-swift and mlx-swift licenses.")
+                "The engine requires its executable and the FluidAudio, speech-swift, mlx-swift and whisper.cpp licenses.")
         require(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("mlx_metallib")))
                 and metallib.get("sha256") == manifest["mlx_metallib"],
                 "The engine requires mlx.metallib beside it, as recorded in the manifest.")
@@ -435,7 +437,7 @@ def stage(args):
         require(args.engine_notices.is_dir()
                 and all((args.engine_notices / name).is_file() and (args.engine_notices / name).stat().st_size
                         for name in ENGINE_NOTICES[1:]),
-                "--engine-notices must hold the speech-swift and mlx-swift licenses.")
+                "--engine-notices must hold the speech-swift, mlx-swift and whisper.cpp licenses.")
     resource_bundle = getattr(args, "engine_resources", None)
     if resource_bundle:
         require(engine and resource_bundle.is_dir() and resource_bundle.name == "FluidAudio_FluidAudio.bundle",
