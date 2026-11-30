@@ -1,6 +1,9 @@
 
-import time
 import logging
+import os
+from pathlib import Path
+import time
+
 import state
 
 logger = logging.getLogger("ctrlspeak")
@@ -15,16 +18,32 @@ class ManagedModelUnavailable(ModelLoadError):
 
 
 def resolve_managed_model(model_id):
-    """Verify the installed model without importing an inference backend."""
-    try:
-        from localvoice_models import resolve_model
+    """Return the model directory the app verified (LOCALVOICE_MODEL_DIR).
 
-        path = resolve_model(model_id)
+    The app resolves the model in its Swift model store before it starts the
+    service; the service never reads the store or downloads anything.
+    """
+    try:
+        configured = os.environ.get("LOCALVOICE_MODEL_DIR")
+        if not configured:
+            raise ValueError("the app passed no model directory")
+        path = Path(configured)
         if not path.is_absolute() or not path.is_dir():
-            raise ValueError("model store did not return an existing absolute directory")
+            raise ValueError("the model directory is not an existing absolute directory")
         return path
     except Exception as exc:
         raise ManagedModelUnavailable(f"{model_id!r}: {exc}") from exc
+
+
+def engine_path():
+    """Return the engine helper the app chose for the model (LOCALVOICE_ENGINE)."""
+    configured = os.environ.get("LOCALVOICE_ENGINE")
+    if not configured:
+        raise ModelLoadError("The LocalVoice engine helper is not configured.")
+    engine = Path(configured)
+    if engine.is_absolute() and engine.is_file() and os.access(engine, os.X_OK):
+        return engine
+    raise ModelLoadError("The configured LocalVoice engine helper is not executable.")
 
 
 def get_model(*, managed_model_path=None):
@@ -44,24 +63,20 @@ def get_model(*, managed_model_path=None):
         )
 
         if state.model_type in VARIANTS:
-            from localvoice_models import engine_path
-
             model_class = (
                 NemotronUnifiedCoreMLModel if state.model_type == NEMOTRON_UNIFIED else ParakeetCoreMLModel
             )
             state.stt_model = model_class(
-                state.model_type, managed_model_path, worker=engine_path(state.model_type)
+                state.model_type, managed_model_path, worker=engine_path()
             )
         elif state.model_type.startswith("qwen3-asr-"):
-            from localvoice_models import engine_path
             from models.qwen3_asr_mlx import Qwen3ASRMLXModel
 
-            state.stt_model = Qwen3ASRMLXModel(managed_model_path, worker=engine_path(state.model_type))
+            state.stt_model = Qwen3ASRMLXModel(managed_model_path, worker=engine_path())
         else:
-            from localvoice_models import engine_path
             from models.whisper_cpp import WhisperCppModel
 
-            state.stt_model = WhisperCppModel(managed_model_path, worker=engine_path(state.model_type))
+            state.stt_model = WhisperCppModel(managed_model_path, worker=engine_path())
         state.model_loaded = False
         return state.stt_model
 

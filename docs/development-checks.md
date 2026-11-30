@@ -7,7 +7,8 @@ Run `./scripts/check.sh` after a change. It checks shell and Python syntax, runs
 ```sh
 out="$(mktemp -d)"
 xcrun swiftc -parse-as-library -target arm64-apple-macosx15.0 \
-  -D MODEL_LIBRARY_PREVIEW src/localvoice-model-library.swift -o "$out/model-library"
+  -D MODEL_LIBRARY_PREVIEW src/localvoice-model-library.swift src/localvoice-model-catalog.swift \
+  src/localvoice-model-store.swift -o "$out/model-library"
 "$out/model-library"
 ```
 
@@ -19,6 +20,7 @@ The preview simulates model actions without using your installed models.
 out="$(mktemp -d)"
 xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
   -D SETTINGS_PREVIEW -D OVERLAY_EMBEDDED src/ctrlspeak-launcher.swift src/localvoice-model-library.swift \
+  src/localvoice-model-catalog.swift src/localvoice-model-store.swift \
   src/localvoice-updater.swift src/localvoice-shortcuts.swift src/localvoice-shortcut-recorder.swift \
   src/ctrlspeak-overlay.swift -o "$out/settings-preview"
 SETTINGS_PREVIEW_ICON=assets/icon.png "$out/settings-preview"

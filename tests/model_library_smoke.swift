@@ -1,6 +1,7 @@
 import Foundation
 
-// Usage: model-library-smoke <existing-temp-directory> <python-executable>
+// Usage: model-library-smoke
+// The Model Library backend against a fake model store.
 @main
 @MainActor
 private struct ModelLibrarySmoke {
@@ -12,16 +13,7 @@ private struct ModelLibrarySmoke {
 
     static func main() {
         do {
-            let arguments = CommandLine.arguments
-            try expect(arguments.count == 3, "Usage: model-library-smoke <existing-temp-directory> <python-executable>")
-            let scratch = URL(fileURLWithPath: arguments[1], isDirectory: true)
-                .appendingPathComponent("model-library-\(UUID().uuidString)", isDirectory: true)
-            let python = URL(fileURLWithPath: arguments[2])
-            try expect(FileManager.default.isExecutableFile(atPath: python.path), "Python must be an executable file")
-            let files = FileManager.default
-            try files.createDirectory(at: scratch, withIntermediateDirectories: false)
-            defer { try? files.removeItem(at: scratch) }
-            try run(in: scratch, python: python)
+            try run()
             print("Model library smoke test passed")
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
@@ -29,16 +21,12 @@ private struct ModelLibrarySmoke {
         }
     }
 
-    private static func run(in scratch: URL, python: URL) throws {
-        func file(_ name: String) -> URL { scratch.appendingPathComponent(name) }
-        let script = file("localvoice_models.py")
-        try fixture.write(to: script, atomically: true, encoding: .utf8)
-
+    private static func run() throws {
+        let store = FakeStore()
         var activationRequests: [String] = []
         var activationOnMain = true
         var completeActivation: ((Bool) -> Void)?
-        let backend = StoreModelLibraryBackend(python: python, store: script, selectedModel: full,
-                                               engine: file("localvoice-engine")) { id, complete in
+        let backend = StoreModelLibraryBackend(store: store, selectedModel: full) { id, complete in
             activationOnMain = activationOnMain && Thread.isMainThread
             activationRequests.append(id)
             completeActivation = complete
@@ -63,8 +51,8 @@ private struct ModelLibrarySmoke {
         backend.refresh()
         try waitFor("initial status") { backend.allows(.download, modelID: q5) }
         try expect(isActive(full), "Q8 should start active")
-        try expect(backend.models.first(where: { $0.id == "legacy" })?.removable == false,
-                   "A shared-cache model must not expose Remove")
+        try expect(backend.models.first(where: { $0.id == "unremovable" })?.removable == false,
+                   "A model the store cannot remove must not expose Remove")
         try expect(!backend.allows(.remove, modelID: full), "The selected Q8 model must not be removable")
         try expect(backend.allows(.use, modelID: parakeet), "An installed Parakeet must be selectable")
         try expect(!backend.allows(.download, modelID: "parakeet-redux"),
@@ -77,15 +65,15 @@ private struct ModelLibrarySmoke {
         try expect(!backend.allows(.cancel, modelID: full), "Cancel must target only the managed download")
         backend.perform(.cancel, modelID: q5)
         try waitFor("status recheck after cancellation") { backend.allows(.download, modelID: q5) }
-        try expect(FileManager.default.fileExists(atPath: file("cancelled").path), "Download did not receive SIGTERM")
+        try expect(store.wasCancelled, "The download was not cancelled")
 
-        try Data().write(to: file("fail-download"))
+        store.failDownload = true
         backend.perform(.download, modelID: q5)
         try waitFor("status recheck after failed download") { backend.allows(.download, modelID: q5) }
         try expect(backend.message?.contains("Could not download") == true &&
                    backend.message?.contains("private-path") == false,
-                   "Download failure should be shown without raw subprocess output")
-        try FileManager.default.removeItem(at: file("fail-download"))
+                   "Download failure should be shown without the store's raw error")
+        store.failDownload = false
 
         backend.perform(.download, modelID: q5)
         try waitFor("model installed after download") { backend.allows(.use, modelID: q5) }
@@ -126,14 +114,14 @@ private struct ModelLibrarySmoke {
         backend.setActiveModel(full)
         backend.perform(.remove, modelID: q5)
         try waitFor("status recheck after removing inactive Q4") { backend.allows(.download, modelID: q5) }
-        let log = try String(contentsOf: file("commands"), encoding: .utf8)
-        let removals = log.split(separator: "\n").filter { $0.hasPrefix("remove ") }
-        try expect(removals == ["remove \(q5)"], "Only the inactive model may reach the remove command")
+        try expect(store.removals == [q5], "Only the inactive model may reach the store's remove")
+        try expect(store.calledOnMain == false, "Store calls must stay off the main thread")
 
-        try Data().write(to: file("bad-status"))
+        // A partial copy offers Download (repair); an unavailable model offers nothing.
+        store.partial = true
         backend.refresh()
-        try waitFor("invalid status error") { backend.message?.contains("Could not read") == true }
-        try expect(!backend.allows(.download, modelID: q5), "An invalid status must not leave actions enabled")
+        try waitFor("partial status") { backend.allows(.download, modelID: q5) && !backend.allows(.use, modelID: q5) }
+        try expect(!backend.allows(.download, modelID: "parakeet-redux"), "Unavailable stays blocked")
     }
 
     private struct Failure: Error, CustomStringConvertible {
@@ -152,66 +140,79 @@ private struct ModelLibrarySmoke {
         }
     }
 
-    private static let fixture = #"""
-    import json
-    import os
-    import pathlib
-    import signal
-    import sys
-    import time
+}
 
-    root = pathlib.Path(__file__).parent
-    installed = root / "installed"
-    cancelled = root / "cancelled"
-    full, q5 = "whisper-turbo", "whisper-turbo-q5"
-    command, *args = sys.argv[1:]
-    with (root / "commands").open("a") as log:
-        print(" ".join(sys.argv[1:]), file=log)
+private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var installedQ4 = false
+    private var cancelled = false
+    private var failing = false
+    private var partialQ4 = false
+    private var removed: [String] = []
+    private var onMain = false
 
-    def emit(**event):
-        print(json.dumps(event), flush=True)
+    var wasCancelled: Bool { lock.withLock { cancelled } }
+    var removals: [String] { lock.withLock { removed } }
+    var calledOnMain: Bool { lock.withLock { onMain } }
+    var failDownload: Bool {
+        get { lock.withLock { failing } }
+        set { lock.withLock { failing = newValue } }
+    }
+    var partial: Bool {
+        get { lock.withLock { partialQ4 } }
+        set { lock.withLock { partialQ4 = newValue } }
+    }
 
-    def model(id, name, size, present=True, location="localvoice"):
-        return dict(id=id, name=name, bytes=size, source="mlx-community/" + id,
-                    status="installed" if present else "not-installed",
-                    location=location if present else None,
-                    removable=present and location == "localvoice")
+    private func noteThread() { if Thread.isMainThread { lock.withLock { onMain = true } } }
 
-    def cancel(*_):
-        cancelled.touch()
-        sys.exit(143)
+    private func row(_ id: String, _ name: String, _ bytes: Int64, state: ModelStatus.State = .installed,
+                     removable: Bool? = nil, reason: String? = nil) -> ModelStatus {
+        ModelStatus(id: id, name: name, bytes: bytes, source: "mlx-community/\(id)", revision: "main",
+                    state: state, path: nil, presentBytes: state == .installed ? bytes : 0,
+                    removable: removable ?? (state == .installed), availabilityReason: reason)
+    }
 
-    if command == "status":
-        assert os.environ["LOCALVOICE_ENGINE"].endswith("/localvoice-engine")
-        if (root / "bad-status").exists():
-            print("not JSON")
-        else:
-            emit(models=[model(full, "Q8", 874188075),
-                         model(q5, "Q5", 574041195, present=installed.exists()),
-                         model("legacy", "Legacy", 463665005, location="hf-cache"),
-                         model("parakeet-ultra", "Parakeet Ultra", 632162964),
-                         model("nemotron-unified-0.6b", "Nemotron Unified 0.6B", 626478903),
-                         model("qwen3-asr-1.7b", "Qwen3-ASR 1.7B", 2467775902),
-                         dict(model("parakeet-redux", "Parakeet Redux", 220000000, present=False),
-                              available=False, availability_reason="Requires macOS 15+")])
-    elif command == "download":
-        assert args == [q5]
-        if (root / "fail-download").exists():
-            emit(event="error", ok=False, id=q5, error="/fixture/private-path")
-            sys.exit(1)
-        signal.signal(signal.SIGTERM, cancel)
-        emit(event="progress", id=q5, downloaded_bytes=20, total_bytes=100)
-        if not cancelled.exists():
-            time.sleep(10)
-            sys.exit("Expected a cancellation")
-        emit(event="progress", id=q5, percent=80)
-        installed.touch()
-        emit(event="success", ok=True, id=q5)
-    elif command == "remove":
-        assert args == [q5]
-        installed.unlink()
-        emit(event="success", ok=True, id=q5, removed=True)
-    else:
-        raise AssertionError(command)
-    """#
+    func status() -> [ModelStatus] {
+        noteThread()
+        let (installed, partial) = lock.withLock { (installedQ4, partialQ4) }
+        return [
+            row("whisper-turbo", "Q8", 874188075),
+            row("whisper-turbo-q5", "Q5", 574041195,
+                state: partial ? .partial : (installed ? .installed : .missing)),
+            row("unremovable", "Unremovable", 463665005, removable: false),
+            row("parakeet-ultra", "Parakeet Ultra", 632162964),
+            row("nemotron-unified-0.6b", "Nemotron Unified 0.6B", 626478903),
+            row("qwen3-asr-1.7b", "Qwen3-ASR 1.7B", 2467775902),
+            row("parakeet-redux", "Parakeet Redux", 220000000, state: .missing, reason: "Requires macOS 15+"),
+        ]
+    }
+
+    func download(_ id: String, cancellation: ModelStoreCancellation,
+                  progress: @escaping @Sendable (Int64, Int64) -> Void) throws -> URL {
+        noteThread()
+        precondition(id == "whisper-turbo-q5")
+        if failDownload { throw ModelStoreError("/fixture/private-path") }
+        progress(20, 100)
+        if !wasCancelled {
+            let deadline = Date().addingTimeInterval(10)
+            while !cancellation.isCancelled {
+                guard Date() < deadline else { throw ModelStoreError("Expected a cancellation") }
+                usleep(10_000)
+            }
+            lock.withLock { cancelled = true }
+            throw ModelStoreError.cancelled
+        }
+        progress(80, 100)
+        lock.withLock { installedQ4 = true }
+        return URL(fileURLWithPath: "/fixture/\(id)")
+    }
+
+    func remove(_ id: String) throws -> Bool {
+        noteThread()
+        lock.withLock {
+            removed.append(id)
+            installedQ4 = false
+        }
+        return true
+    }
 }

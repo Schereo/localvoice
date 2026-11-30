@@ -55,7 +55,7 @@ func loadConfig() -> [String: String] {
         config[String(entry[..<separator])] = String(entry[entry.index(after: separator)...])
     }
     if let resources = Bundle.main.resourceURL {
-        for key in ["command", "overlay", "model_python", "model_store", "vad", "engine"] {
+        for key in ["command", "overlay", "vad", "engine"] {
             if let path = config[key], !path.hasPrefix("/") {
                 config[key] = resources.appendingPathComponent(path).standardizedFileURL.path
             }
@@ -3928,6 +3928,11 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private let instanceLock: Int32
     private let menuBar = MenuBarController()
     private var library: StoreModelLibraryBackend?
+    // One store for the library and service starts, so a model the library verified is
+    // not hashed again when the service starts with it.
+    private let modelStore: ModelStore
+    // The start whose model is being verified; a newer start or a stop supersedes it.
+    private var resolving: UUID?
     private var updater: AppUpdater?
     private var settingsWindow: NSWindow?
     private var settingsObserver: NSObjectProtocol?
@@ -3966,6 +3971,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     init(config: [String: String], arguments: [String]) throws {
         self.config = config
         self.arguments = arguments
+        modelStore = ModelStore(engine: config["engine"].map { URL(fileURLWithPath: $0) })
         let files = FileManager.default
         let data = files.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LocalVoice", isDirectory: true)
@@ -4000,15 +4006,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     }
 
     func begin() {
-        guard let python = config["model_python"], let store = config["model_store"] else {
-            fail("Managed model tools are missing from launch.conf.", code: 78)
-        }
-        library = StoreModelLibraryBackend(
-            python: URL(fileURLWithPath: python),
-            store: URL(fileURLWithPath: store),
-            selectedModel: nil,
-            engine: config["engine"].map { URL(fileURLWithPath: $0) }
-        ) { [weak self] model, complete in
+        library = StoreModelLibraryBackend(store: modelStore, selectedModel: nil) { [weak self] model, complete in
             guard let self else { complete(false); return }
             self.switchTo(model, complete: complete)
         }
@@ -4302,6 +4300,29 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             return
         }
         library?.setLoadingModel(model)
+        // The app verifies the model and finds its engine helper; the service gets both
+        // and never reads the model store itself.
+        let token = UUID()
+        resolving = token
+        let store = modelStore
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let resolved = Result { (try store.resolve(model), try store.engineHelper(for: model)) }
+            DispatchQueue.main.async {
+                guard let self, self.resolving == token else { return }
+                self.resolving = nil
+                switch resolved {
+                case let .success((directory, engine)):
+                    self.launch(model, directory: directory, engine: engine)
+                case let .failure(error):
+                    FileHandle.standardError.write(Data("LocalVoice: cannot start \(model): \(error.localizedDescription)\n".utf8))
+                    self.failedStart(model)
+                }
+            }
+        }
+    }
+
+    private func launch(_ model: String, directory: URL, engine: URL) {
+        guard !stopping else { return }
         let ready = scratch.appendingPathComponent("ready")
         try? FileManager.default.removeItem(at: ready)
         guard let command = config["command"] else {
@@ -4321,8 +4342,9 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
 #endif
         environment["LOCALVOICE_VAD_PATH"] = config["vad"]
-        environment["LOCALVOICE_ENGINE"] = config["engine"]
+        environment["LOCALVOICE_ENGINE"] = engine.path
         environment["LOCALVOICE_MODEL_ID"] = model
+        environment["LOCALVOICE_MODEL_DIR"] = directory.path
         environment["LOCALVOICE_PERMISSIONS_PREFLIGHT"] = "1"
         environment["LOCALVOICE_READY_FILE"] = ready.path
         environment["LOCALVOICE_STATE_DIR"] = selection.deletingLastPathComponent().path
