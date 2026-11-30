@@ -81,6 +81,17 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     -module-cache-path "$BUILD/module-cache" \
     src/localvoice-shortcuts.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
   "$BUILD/shortcuts-smoke"
+  # The dictation pipeline, suite by suite: each compiles the sources it covers with the
+  # shared test support and runs on its own (no microphone, keyboard or model).
+  pipeline_suite() {
+    local name="$1"
+    shift
+    xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
+      -module-cache-path "$BUILD/module-cache" "$@" tests/pipeline_test_support.swift -o "$BUILD/$name"
+    LOCALVOICE_TEST_SCRATCH="$BUILD" "$BUILD/$name"
+  }
+  pipeline_suite settings-tests src/localvoice-dictation-settings.swift tests/dictation_settings_tests.swift
+  pipeline_suite vad-tests src/localvoice-vad.swift tests/vad_tests.swift
   # The engine helper's line protocol and framing; the helper itself is built by scripts/build-engine.sh.
   xcrun swiftc -swift-version 6 -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
