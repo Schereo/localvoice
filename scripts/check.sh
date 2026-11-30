@@ -98,6 +98,7 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
     tests/engine_client_tests.swift
   pipeline_suite capture-tests src/localvoice-pipeline-support.swift src/localvoice-capture.swift \
     tests/capture_tests.swift
+  pipeline_suite output-tests src/localvoice-pipeline-support.swift src/localvoice-output.swift tests/output_tests.swift
   # The engine helper's line protocol and framing; the helper itself is built by scripts/build-engine.sh.
   xcrun swiftc -swift-version 6 -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \

@@ -12,3 +12,6 @@ __pycache__/
 
 # Local scratch: plans, benchmarks, notes. Never committed.
 /tmp/
+
+# The start and stop sounds (from ctrlSPEAK 1.8.0, MIT) are part of the app.
+!assets/sounds/*.wav
