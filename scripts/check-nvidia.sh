@@ -6,7 +6,7 @@ usage() {
   printf '%s\n' \
     'Usage: scripts/check-nvidia.sh --download /path/to/localvoice-parakeet' \
     '       scripts/check-nvidia.sh --reuse-store /path/to/Models /path/to/localvoice-parakeet' \
-    'Explicit --download fetches about 1.95 GB into a disposable directory.' \
+    'Explicit --download fetches about 1.48 GB into a disposable directory.' \
     'Both modes transcribe synthetic German and English with networking blocked.'
 }
 case "${1:-}" in
@@ -36,9 +36,9 @@ if [[ "$1" == "--reuse-store" ]]; then
   LOCALVOICE_MODELS_DIR="$(cd "$2" && pwd)"
 fi
 
-MODELS=(parakeet-v3 parakeet-ultra parakeet-redux nemotron-streaming)
+MODELS=(parakeet-ultra parakeet-redux nemotron-unified-0.6b)
 if [[ "$1" == "--download" ]]; then
-  echo 'Downloading 1.95 GB of pinned assets into the temporary model store.'
+  echo 'Downloading 1.48 GB of pinned assets into the temporary model store.'
   for model in "${MODELS[@]}"; do
     echo "Downloading $model"
     if ! python3 -I -B "$ROOT/patches/ctrlspeak-1.8.0/localvoice_models.py" \

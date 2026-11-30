@@ -158,8 +158,8 @@ class RecordingBoundaryTests(unittest.TestCase):
         config = self.temp / "config"
         config.write_text(
             "language = en\nlanguage.whisper-turbo-q4 = de\n"
-            "language.nemotron-streaming = en\nlanguage.qwen3-asr-1.7b = de\n"
-            "language.parakeet-v3 = de\n"
+            "language.nemotron-unified-0.6b = en\nlanguage.qwen3-asr-1.7b = de\n"
+            "language.parakeet-ultra = de\n"
             "language.whisper-turbo-fp16 = unknown\n"
         )
         model = Mock(supports_streaming=False)
@@ -168,9 +168,9 @@ class RecordingBoundaryTests(unittest.TestCase):
         with patch.object(self.config, "CONFIG_FILE", config), patch.dict(
             os.environ, {"LOCALVOICE_MODEL_ID": "whisper-turbo-q4"}
         ):
-            self.assertEqual(self.config.model_language("nemotron-streaming"), "en")
+            self.assertEqual(self.config.model_language("nemotron-unified-0.6b"), "en")
             self.assertEqual(self.config.model_language("qwen3-asr-1.7b"), "de")
-            self.assertEqual(self.config.model_language("parakeet-v3"), "auto")
+            self.assertEqual(self.config.model_language("parakeet-ultra"), "auto")
             self.assertEqual(self.config.model_language("whisper-turbo-fp16"), "auto")
             self.hotkeys._start_recording()
             config.write_text("language.whisper-turbo-q4 = en\n")

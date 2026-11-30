@@ -12,15 +12,15 @@ import time
 
 
 VARIANTS = {
-    "parakeet-v3": "v3",
     "parakeet-ultra": "ultra",
     "parakeet-redux": "redux",
+    "nemotron-unified-0.6b": "nemotron-unified",
 }
-NEMOTRON = "nemotron-streaming"
+NEMOTRON_UNIFIED = "nemotron-unified-0.6b"
+LANGUAGES = {"de", "en", "auto"}
 MAX_SAMPLES = 30 * 16_000
 MAX_REPLY = 1024 * 1024
 _BINARY_PCM_TAG = 0x01
-_BINARY_NEMOTRON_CHUNK_TAG = 0x02
 
 
 class ParakeetCoreMLModel:
@@ -29,7 +29,7 @@ class ParakeetCoreMLModel:
     deferred_load = True
 
     def __init__(self, model_id, model_path, worker=None):
-        self.variant = "nemotron" if model_id == NEMOTRON else VARIANTS[model_id]
+        self.variant = VARIANTS[model_id]
         self.model_path = Path(model_path)
         self.worker = Path(worker or os.environ.get("LOCALVOICE_PARAKEET_WORKER", ""))
         self.process = None
@@ -53,7 +53,7 @@ class ParakeetCoreMLModel:
             if not self.model_path.is_absolute() or not self.model_path.is_dir():
                 raise RuntimeError("The verified Parakeet directory is unavailable.")
             process = subprocess.Popen(
-                [str(self.worker), self.variant, str(self.model_path)],
+                self._arguments(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -71,6 +71,9 @@ class ParakeetCoreMLModel:
         except BaseException:
             self._discard()
             raise
+
+    def _arguments(self):
+        return [str(self.worker), self.variant, str(self.model_path)]
 
     @staticmethod
     def _wait(fd, deadline, *, write=False):
@@ -145,16 +148,13 @@ class ParakeetCoreMLModel:
     def _exchange(self, request):
         return self._exchange_bytes(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
 
-    def _exchange_pcm(self, samples, *, tag=_BINARY_PCM_TAG, command=None):
+    def _exchange_pcm(self, samples):
         self._ensure_process()
         if self._binary:
             raw = self._raw_pcm(samples)
-            header = struct.pack("<BI", tag, len(raw))
+            header = struct.pack("<BI", _BINARY_PCM_TAG, len(raw))
             return self._exchange_bytes(header + raw)
-        payload = {"pcm": self._pcm(samples)}
-        if command is not None:
-            payload["command"] = command
-        return self._exchange(payload)
+        return self._exchange({"pcm": self._pcm(samples)})
 
     def transcribe_pcm(self, samples, source_lang, target_lang):
         # Split long segments into equal parts. A fixed 30 s split can leave a
@@ -199,26 +199,43 @@ class ParakeetCoreMLModel:
             process.stdout.close()
 
 
-class NemotronCoreMLModel(ParakeetCoreMLModel):
-    supports_streaming = True
+class NemotronUnifiedCoreMLModel(ParakeetCoreMLModel):
+    """Nemotron Unified 0.6B: offline decoding with a language prompt.
+
+    FluidAudio loads the prompt together with the encoder, so one worker
+    serves one language and a different language starts a new worker.
+    """
+
     supports_forced_language = True
-    chunk_size_ms = 2240
+    # Warm up in the configured language, not a stand-in for "auto".
+    language_bound_to_worker = True
 
-    def init_streaming(self, language=None):
-        if language is None:
+    def __init__(self, model_id, model_path, worker=None):
+        super().__init__(model_id, model_path, worker)
+        self.language = None
+
+    @staticmethod
+    def _checked_language(language):
+        language = str(language).lower()
+        if language not in LANGUAGES:
+            raise ValueError("Nemotron language must be 'de', 'en' or 'auto'.")
+        return language
+
+    def _arguments(self):
+        return [*super()._arguments(), self.language]
+
+    def load_model(self):
+        if self.language is None:
             import state
-            language = state.source_lang
-        self._exchange({"command": "start", "language": language})
 
-    def stream_chunk(self, samples, *, is_final=False):
-        return self._exchange_pcm(samples, tag=_BINARY_NEMOTRON_CHUNK_TAG, command="chunk")
-
-    def finalize_streaming(self):
-        return self._exchange({"command": "finish"})
+            self.language = self._checked_language(state.source_lang)
+        super().load_model()
 
     def transcribe_pcm(self, samples, source_lang, target_lang):
-        self.init_streaming(source_lang)
-        step = self.chunk_size_ms * 16
-        for offset in range(0, len(samples), step):
-            self.stream_chunk(samples[offset:offset + step])
-        return self.finalize_streaming()
+        language = self._checked_language(source_lang)
+        if str(target_lang).lower() != language:
+            raise ValueError("Translation is disabled; target language must match source language.")
+        if language != self.language:
+            self._discard()
+            self.language = language
+        return super().transcribe_pcm(samples, source_lang, target_lang)

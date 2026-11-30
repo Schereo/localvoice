@@ -7,7 +7,7 @@ enum ProtocolTests {
         try testPCM()
         try testBinaryFrames()
         try testMaximumDuration()
-        try testNemotronCommands()
+        try testLanguages()
         try await testSession()
         print("Parakeet protocol tests passed")
     }
@@ -56,8 +56,8 @@ enum ProtocolTests {
 
         let raw = Data([0, 0, 128, 63, 0, 0, 0, 191]) // [1.0, -0.5]
         let f1 = frame(tag: PCMRequest.binaryPCMTag, payload: raw)
-        let f2 = Data(#"{"command":"start","language":"de"}"#.utf8) + Data([0x0a])
-        let f3 = frame(tag: PCMRequest.binaryNemotronChunkTag, payload: raw)
+        let f2 = Data(#"{"pcm":"AACAPw=="}"#.utf8) + Data([0x0a])
+        let f3 = frame(tag: PCMRequest.binaryPCMTag, payload: raw.prefix(4))
         let combined = f1 + f2 + f3
         // Feed in small pieces to test split headers and payloads.
         var offset = 0
@@ -69,11 +69,11 @@ enum ProtocolTests {
             return Data(piece)
         })
         guard case .bytes(let b1)? = try reader.next() else { preconditionFailure("missing binary frame 1") }
-        try expect(PCMRequest.decode(b1) == [1.0, -0.5], "binary Parakeet PCM mismatch")
+        try expect(PCMRequest.decode(b1) == [1.0, -0.5], "binary PCM mismatch")
         guard case .bytes(let b2)? = try reader.next() else { preconditionFailure("missing json line") }
-        try expect(NemotronCommand.decode(b2) == .start(.de), "mixed JSON after binary failed")
+        try expect(PCMRequest.decode(b2) == [1.0], "mixed JSON after binary failed")
         guard case .bytes(let b3)? = try reader.next() else { preconditionFailure("missing binary frame 2") }
-        try expect(NemotronCommand.decode(b3) == .chunk([1.0, -0.5]), "binary Nemotron chunk mismatch")
+        try expect(PCMRequest.decode(b3) == [1.0], "second binary frame mismatch")
         try expect(reader.next() == nil, "expected EOF after binary frames")
 
         // Non-finite binary float (NaN) must be rejected.
@@ -119,26 +119,17 @@ enum ProtocolTests {
         expect(json[4] == json[1] && calls == 3, "worker did not recover")
     }
 
-    static func testNemotronCommands() throws {
-        for (code, language, prompt) in [
-            ("de", NemotronCommand.Language.de, "de-DE"), ("en", .en, "en-US"), ("auto", .auto, "auto"),
-        ] {
-            let start = Data(#"{"command":"start","language":"\#(code)"}"#.utf8)
-            try expect(NemotronCommand.decode(start) == .start(language), "wrong start command")
-            expect(language.prompt == prompt, "wrong language prompt")
+    static func testLanguages() throws {
+        for (argument, language) in [("de", DictationLanguage.de), ("en", .en), ("auto", .auto)] {
+            try expect(DictationLanguage(argument: argument) == language, "wrong language")
         }
-        let chunk = Data(#"{"command":"chunk","pcm":"AACAPw=="}"#.utf8)
-        try expect(NemotronCommand.decode(chunk) == .chunk([1]), "wrong chunk command")
-        let finish = Data(#"{"command":"finish"}"#.utf8)
-        try expect(NemotronCommand.decode(finish) == .finish, "wrong finish command")
-        for invalid in [#"{"command":"start"}"#, #"{"command":"start","language":"fr"}"#,
-                        #"{"command":"chunk"}"#, #"{"pcm":"AACAPw=="}"#, #"{"command":"stop"}"#] {
+        for invalid in ["fr", "", "DE"] {
             do {
-                _ = try NemotronCommand.decode(Data(invalid.utf8))
+                _ = try DictationLanguage(argument: invalid)
             } catch WorkerError.message {
                 continue
             }
-            preconditionFailure("invalid Nemotron command accepted")
+            preconditionFailure("invalid language accepted")
         }
     }
 }

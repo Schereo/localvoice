@@ -24,8 +24,18 @@ built against is pinned separately, in `UPSTREAM_VERSION` in
   one is hold-to-talk). Config key `dictate-mode`.
 - **Settings › Recording › Sounds** turns off the short sounds that mark the
   start and end of a recording (config key `sounds`, on by default).
+- **Nemotron Unified 0.6B** (626 MB), NVIDIA's newest small model for 25
+  European languages and the successor to Parakeet TDT 0.6B v3 and Nemotron 3.5
+  ASR Streaming. It runs offline on the Neural Engine in the Core ML worker and,
+  unlike Parakeet, takes Deutsch, English or automatic as its language.
 
 ### Removed
+
+- Parakeet V3 and Nemotron Streaming. Parakeet Ultra is the same Parakeet
+  retrained to be better in every language, and Nemotron Unified replaces the
+  streaming model, which was the least accurate for German. A saved choice of
+  either opens the Models section once to pick another; their files stay in
+  `~/Library/Application Support/LocalVoice/Models/` until removed by hand.
 
 - The legacy Homebrew installer (`install.sh --legacy-homebrew`,
   `uninstall.sh`) and the scripts that only served it (`doctor.sh`,

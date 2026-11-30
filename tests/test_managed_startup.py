@@ -129,7 +129,7 @@ class ManagedStartupTests(unittest.TestCase):
     def _resolve_model(self, model_id):
         self.events.append("verify")
         self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
-        self.assertIn(model_id, {"whisper-turbo-fp16", "whisper-turbo-q4", "parakeet-v3"})
+        self.assertIn(model_id, {"whisper-turbo-fp16", "whisper-turbo-q4", "parakeet-ultra"})
         return self.model_path
 
     def _permissions(self):
@@ -175,17 +175,17 @@ class ManagedStartupTests(unittest.TestCase):
         class ParakeetFixture:
             def __init__(self, model_id, model_path, worker):
                 test.assertEqual((model_id, model_path, worker), (
-                    "parakeet-v3", test.model_path, test.parakeet_worker.return_value,
+                    "parakeet-ultra", test.model_path, test.parakeet_worker.return_value,
                 ))
                 self.closed = False
 
             def close(self):
                 self.closed = True
 
-        os.environ["LOCALVOICE_MODEL_ID"] = "parakeet-v3"
+        os.environ["LOCALVOICE_MODEL_ID"] = "parakeet-ultra"
         with patch("models.parakeet_coreml.ParakeetCoreMLModel", ParakeetFixture):
             self.assertIsNone(self.app.main())
-        self.parakeet_worker.assert_called_once_with("parakeet-v3")
+        self.parakeet_worker.assert_called_once_with("parakeet-ultra")
         self.whisper.assert_not_called()
         self.assertEqual((self.state.source_lang, self.state.target_lang), ("auto", "auto"))
         self.assertEqual(self.ready.read_text(), f"{os.getpid()}\n")

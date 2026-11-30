@@ -39,12 +39,16 @@ def get_model(*, managed_model_path=None):
     """
 
     if managed_model_path is not None:
-        from models.parakeet_coreml import NEMOTRON, NemotronCoreMLModel, ParakeetCoreMLModel, VARIANTS
+        from models.parakeet_coreml import (
+            NEMOTRON_UNIFIED, NemotronUnifiedCoreMLModel, ParakeetCoreMLModel, VARIANTS,
+        )
 
-        if state.model_type in VARIANTS or state.model_type == NEMOTRON:
+        if state.model_type in VARIANTS:
             from localvoice_models import parakeet_worker_path
 
-            model_class = NemotronCoreMLModel if state.model_type == NEMOTRON else ParakeetCoreMLModel
+            model_class = (
+                NemotronUnifiedCoreMLModel if state.model_type == NEMOTRON_UNIFIED else ParakeetCoreMLModel
+            )
             state.stt_model = model_class(
                 state.model_type, managed_model_path, worker=parakeet_worker_path(state.model_type)
             )

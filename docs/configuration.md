@@ -106,6 +106,8 @@ discards in every mode.
 
 LocalVoice.app defaults to **Automatic**. Whisper chooses between German and
 English; Nemotron, Qwen3-ASR and Parakeet use their own automatic modes.
+Nemotron Unified loads the language with its encoder, so changing it restarts
+the Core ML worker once (a few seconds).
 Choices for Whisper, Nemotron and Qwen3-ASR are stored per model (for example,
 `language.whisper-turbo-q4 = de`) and apply to the next dictation. Parakeet
 does not accept a language hint. The old global `language` key is used only

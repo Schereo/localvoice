@@ -88,7 +88,7 @@ def _compiled_assets(bundle, files):
                  for name, size, digest in files)
 
 
-# Files shared by all three pinned Parakeet revisions. Small files are hashed
+# Files shared by both pinned Parakeet revisions. Small files are hashed
 # from raw Git blobs (or resolved bytes for LFS); large sizes and SHA256s come
 # from the LFS entries in the pinned Hugging Face trees.
 _PARAKEET_COMMON = _compiled_assets("Preprocessor", (
@@ -130,33 +130,9 @@ MODELS = {
                       "862bbc832b05f3f4ec19dd632b701d61a6d3f5c7906360a10d72a79870642a80"),
             ),
         ),
-        # FluidAudio v0.18.4 AsrModels.loadLocal, with the default .int8
-        # encoder for v3. No alternative encoders, CTC head or .mlpackages.
-        Model(
-            "parakeet-v3", "Parakeet V3",
-            "FluidInference/parakeet-tdt-0.6b-v3-coreml",
-            "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
-            _compiled_assets("Encoder", (
-                ("analytics/coremldata.bin", 243, "42e638870d73f26b332918a3496ce36793fbb413a81cbd3d16ba01328637a105"),
-                ("coremldata.bin", 485, "d48034a167a82e88fc3df64f60af963ab3983538271175b8319e7d5720a0fb86"),
-                ("metadata.json", 2921, "da24da9cca943fb29d7fa8e376d57fca7cb3aa08ca51b956b0b0e56813f087e9"),
-                ("model.mil", 959769, "ed7b19156ca29fa7dfd6891deb9fda4b0e8893f68597c985d135736546a43808"),
-                ("weights/weight.bin", 445187200, "e2020f323703477a5b21d7c2d282c403e371afb5962e79877e3033e73ba6f421"),
-            )) + _compiled_assets("Decoder", (
-                ("analytics/coremldata.bin", 243, "4238c4e81ecd0dc94bd7dfbb60f7e2cc824107c1ffe0387b8607b72833dba350"),
-                ("coremldata.bin", 554, "18647af085d87bd8f3121c8a9b4d4564c1ede038dab63d295b4e745cf2d7fb99"),
-                ("metadata.json", 3427, "a39e93cd8371b8ded92635c7804fcd0590f0d1dd9415c6d19a0484be073077d9"),
-                ("model.mil", 13110, "ef2a0a281695398a62fde86ac269c68f73d5b578d7ed3b31f2ba91a2d1ea1f35"),
-                ("weights/weight.bin", 23604992, "48adf0f0d47c406c8253d4f7fef967436a39da14f5a65e66d5a4b407be355d41"),
-            )) + _compiled_assets("JointDecisionv3", (
-                ("analytics/coremldata.bin", 243, "26def4bf73dd56d29dee21c8ef97cb8969e62f6120ed1adc91e46828e2737b6c"),
-                ("coremldata.bin", 521, "f5fc08b741400f0088492c9e839418b1e18522f19cba28d361dd030c5f398342"),
-                ("metadata.json", 3453, "d9307211b9a37e0f0ac260c7660b1571a3de25841035cfdf9b58fd40425f890f"),
-                ("model.mil", 11775, "be60732943389a047175111a83f8839f3eb39d4803adafa828a0871b2f39818d"),
-                ("weights/weight.bin", 12642764, "4e0e63d840032f7f07ddb1d64446051166281e5491bf22da8a945c41f6eedb3e"),
-            )) + _PARAKEET_COMMON,
-            minimum_macos=14,
-        ),
+        # FluidAudio v0.18.4 AsrModels.loadLocal with the .int8 encoder. Ultra and
+        # Redux are retrainings of Parakeet TDT 0.6B v3 with its component layout.
+        # No alternative encoders, CTC head or .mlpackages.
         Model(
             "parakeet-ultra", "Parakeet Ultra",
             "FluidInference/parakeet-ultra-coreml",
@@ -201,31 +177,38 @@ MODELS = {
             )) + _PARAKEET_COMMON,
             minimum_macos=15,
         ),
-        # FluidAudio v0.18.4's local multilingual manager computes log-mel in
-        # Swift and can decode with the fused B1 bundle alone. Both compiled
-        # graphs target ios17, with explicit cache tensors (no macOS 15 MLState).
+        # FluidAudio v0.18.4's UnifiedAsrManager computes log-mel in Swift and
+        # decodes offline with the int8 encoder (15 s windows, merged on overlap).
+        # The streaming encoders and fp16 variants in the repository are unused.
         Model(
-            "nemotron-streaming", "Nemotron Streaming Multilingual",
-            "FluidInference/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b-CoreML",
-            "a70b9d1c33594f1f4cf3f4eca9b4a0a8f44a9f59",
-            _compiled_assets("multilingual/2240ms/encoder", (
-                ("analytics/coremldata.bin", 243, "af569fd95237bdf8b91d38094691bfc990fcf3534316fa615bac5964c02809e4"),
-                ("coremldata.bin", 573, "d5471a4edf55ce02dab51e5d01c86b419a7659bcdd6aac216ba6f0b795eae8bf"),
-                ("model.mil", 1010788, "3ee65463908bbc06c92691ea9172499aea3f7ae4ba619d39783c4a639936fae5"),
-                ("weights/weight.bin", 565336640, "2e00be98049a22e095452c020f183d2b23728e145cc814ba031436931b4f2e8f"),
-            )) + _compiled_assets("multilingual/2240ms/decoder_joint", (
-                ("analytics/coremldata.bin", 243, "8a8e98a54ed1f16c3d5125816a002b991e167d620beb8fcc557f26d9a1c092f8"),
-                ("coremldata.bin", 454, "6404b542fb5d5faa79648fc96a79a0b981cbd087df0378adefd1f45ae56dd86e"),
-                ("model.mil", 15801, "62144df8c1928d571c1df508a576f2d574a6bd6b1f2dba7f3f15cf9605805d6a"),
-                ("weights/weight.bin", 48782272, "01f21eb747fbc53bd0ed7efebea1bf0aa655ebf2816f21d0bb6554c9b7fcfc0b"),
+            "nemotron-unified-0.6b", "Nemotron Unified 0.6B",
+            "FluidInference/nemotron-labs-unified-asr-0.6b-coreml",
+            "bd13ddde81d3134719c520845346b3252daf3175",
+            _compiled_assets("coreml/nemotron_unified_encoder_int8", (
+                ("analytics/coremldata.bin", 243, "e75b4052ae9ce0583e50ac3a950325786027efba123fc8ef4c63e9ded7998fbf"),
+                ("coremldata.bin", 538, "f8cf423d71c81409ac8596932ce1c70a29908481c30baf50637ecd829e0ccb0c"),
+                ("metadata.json", 3359, "853a0814adf4c2e96d2a8e00685b8ef7859ae98f596cc95bf88ce358fed2500f"),
+                ("model.mil", 1089283, "9f54db0ae47592569f61b4792e431ef1743d10e0a19788e4a88d59e4804172e0"),
+                ("weights/weight.bin", 599537984, "1b26ffb24eec5f5c72e29bb1eb2474151a3f47d33e4a4784937f1288bca29525"),
+            )) + _compiled_assets("coreml/nemotron_unified_decoder", (
+                ("analytics/coremldata.bin", 243, "93b62b4a28bf99a52f496dff2b25022d907ded1918936490ed83f0493edbd01b"),
+                ("coremldata.bin", 564, "9f5ae02afe1022a82c0cddbf3a48ceca947e9e34c33b28b3ce216dbe0b8297ad"),
+                ("metadata.json", 3445, "70664a31626b36eda11becaa4b3b378efb7d368405b3eedb075cc4b5fa46f11e"),
+                ("model.mil", 13106, "9c89bbd4cc33f55e3a04526e8f17e1dd6952fe2720c65bd61692dd4dec8a0349"),
+                ("weights/weight.bin", 18360832, "ba1e400896aa4ba2e6fa989322401c38948a0c82cbc94d54bc7d2324d4a1acab"),
+            )) + _compiled_assets("coreml/nemotron_unified_joint_decision_single_step", (
+                ("analytics/coremldata.bin", 243, "07dc3bb72c56aa7aa0e43173a4f89bf8474f28b110395a4123b266ace6526794"),
+                ("coremldata.bin", 560, "8148c3f4980957565f5bbe05cff27f20c38f9e79b23c3bac19c0c218901c92ec"),
+                ("metadata.json", 3262, "7cfe900ed38b8e564809b0972801741af1e93a267d491cf8a6b0e246b28c38c2"),
+                ("model.mil", 9613, "6885efe2bffe960ac1220d89d6dca61e4eb5c09e454fcc8250d8cace3ab13fa5"),
+                ("weights/weight.bin", 7384000, "2b69d8d77dbd0b57f949a2ca705ff49c179a65c241241a98bb16fa5a4e6e6acc"),
             )) + (
-                Asset("multilingual/2240ms/metadata.json", 3005,
-                      "070ae181941003ff3e7d7ff8e5c5d47aebd026e8458549cef0c9a6803dbec004"),
-                Asset("multilingual/2240ms/tokenizer.json", 284969,
-                      "fb70c8fcb6472cda2bdb799b156a8941e72762344a7c636d3b1275f1d53c4a6b"),
+                Asset("coreml/metadata.json", 4139,
+                      "e9cf68aa3283f3f5e9a94d4e587ee85eef1c921d8fba5d0587fbdf5e2f5ea08e"),
+                Asset("coreml/vocab.json", 67489,
+                      "09ae4e49089dd601216ec052dd8bbd474a3709db6e332478ce6a54e47da2ad22"),
             ),
             minimum_macos=14,
-            allow_matching_hf_revisions=False,
         ),
         # mlx-qwen3-asr 0.4.4 loads every *.safetensors in the directory and
         # reads config.json plus the Qwen2 BPE files; it ignores the rest of

@@ -30,7 +30,7 @@ enum DictationLanguage: String, CaseIterable {
     }
 
     static func canSelect(for model: String) -> Bool {
-        ["whisper-turbo-fp16", "whisper-turbo-q4", "nemotron-streaming", "qwen3-asr-1.7b"].contains(model)
+        ["whisper-turbo-fp16", "whisper-turbo-q4", "nemotron-unified-0.6b", "qwen3-asr-1.7b"].contains(model)
     }
 }
 
@@ -55,16 +55,14 @@ private struct ModelLibraryDetails {
         case "whisper-turbo-q4":
             ModelLibraryDetails(summary: "4-bit version. Under a third the size.",
                                 languages: "German, English")
-        case "parakeet-v3":
-            ModelLibraryDetails(summary: "NVIDIA, on the Neural Engine. Fast.", languages: "Detected automatically")
         case "parakeet-ultra":
             ModelLibraryDetails(summary: "Larger Parakeet, on the Neural Engine.",
                                 languages: "Detected automatically")
         case "parakeet-redux":
             ModelLibraryDetails(summary: "The smallest Parakeet download.",
                                 languages: "Detected automatically")
-        case "nemotron-streaming":
-            ModelLibraryDetails(summary: "Transcribes while you speak.", languages: "German, English")
+        case "nemotron-unified-0.6b":
+            ModelLibraryDetails(summary: "NVIDIA, on the Neural Engine. Fast.", languages: "German, English")
         case "qwen3-asr-1.7b":
             ModelLibraryDetails(summary: "Alibaba. Most accurate, on the GPU.",
                                 languages: "German, English")
@@ -788,8 +786,7 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
                 state = selectedModel == record.id ? .active : .installed
             }
             let location = record.location == "hf-cache" ? " · Shared cache" : ""
-            let capability = record.id.hasPrefix("parakeet-") ? " · Auto language"
-                : (record.id == "nemotron-streaming" ? " · Live streaming" : "")
+            let capability = record.id.hasPrefix("parakeet-") ? " · Auto language" : ""
             return ModelLibraryEntry(id: record.id, name: record.name, size: record.displaySize,
                                      source: "\(record.source)\(location)\(capability)", state: state,
                                      removable: record.canRemove, bytes: record.bytes,
@@ -1089,18 +1086,15 @@ final class DemoModelLibraryBackend: NSObject, ModelLibraryBackend {
         ModelLibraryEntry(id: "whisper-turbo-q4", name: "Whisper Large V3 Turbo Q4", size: "464 MB",
                           source: "Hugging Face · mlx-community/whisper-large-v3-turbo-q4", state: .installed,
                           bytes: 464_000_000),
-        ModelLibraryEntry(id: "parakeet-v3", name: "Parakeet V3", size: "483 MB",
-                          source: "FluidInference · parakeet-tdt-0.6b-v3-coreml", state: .downloading(0.08),
-                          bytes: 483_000_000),
         ModelLibraryEntry(id: "parakeet-ultra", name: "Parakeet Ultra", size: "632 MB",
                           source: "FluidInference · parakeet-ultra-coreml", state: .notInstalled,
                           bytes: 632_000_000),
         ModelLibraryEntry(id: "parakeet-redux", name: "Parakeet Redux", size: "220 MB",
                           source: "FluidInference · parakeet-redux-coreml", state: .unavailable("Parakeet Redux requires macOS 15 or later."),
                           bytes: 220_000_000),
-        ModelLibraryEntry(id: "nemotron-streaming", name: "Nemotron Streaming", size: "615 MB",
-                          source: "FluidInference · Nemotron-3.5-ASR-Streaming-Multilingual", state: .notInstalled,
-                          bytes: 615_000_000),
+        ModelLibraryEntry(id: "nemotron-unified-0.6b", name: "Nemotron Unified 0.6B", size: "626 MB",
+                          source: "FluidInference · nemotron-labs-unified-asr-0.6b-coreml", state: .downloading(0.08),
+                          bytes: 626_000_000),
         ModelLibraryEntry(id: "qwen3-asr-1.7b", name: "Qwen3-ASR 1.7B", size: "2.46 GB",
                           source: "Hugging Face · mlx-community/Qwen3-ASR-1.7B-8bit", state: .notInstalled,
                           bytes: 2_463_000_000),
@@ -1119,8 +1113,8 @@ final class DemoModelLibraryBackend: NSObject, ModelLibraryBackend {
             }
             models[index].state = .active
         }
-        // The demo opens mid-download (Parakeet V3 at 8 %), so keep it moving.
-        downloadIndex = 2
+        // The demo opens mid-download (Nemotron Unified at 8 %), so keep it moving.
+        downloadIndex = 4
         step = 2
         startTimer()
     }
@@ -1197,7 +1191,7 @@ private final class ModelLibraryPreview: NSObject, NSApplicationDelegate {
                               backing: .buffered, defer: false)
         window.title = "LocalVoice"
         window.contentViewController = controller
-        window.setContentSize(ModelLibraryViewController.preferredSize(modelCount: 7))
+        window.setContentSize(ModelLibraryViewController.preferredSize(modelCount: 6))
         window.center()
         self.window = window
         // MODEL_LIBRARY_READY=1 switches models once, as a user would, to show the ready banner.

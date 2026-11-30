@@ -3,7 +3,7 @@ require "json"
 require "open3"
 require "timeout"
 
-abort "Usage: ruby smoke-worker.rb <worker> <v3|ultra|redux|nemotron> <model directory> <pcm.f32> <expected phrase> [de|en|auto]" unless (5..6).include?(ARGV.length)
+abort "Usage: ruby smoke-worker.rb <worker> <ultra|redux|nemotron-unified> <model directory> <pcm.f32> <expected phrase> [de|en|auto]" unless (5..6).include?(ARGV.length)
 worker, variant, models, audio, expected, language = ARGV
 language ||= "auto"
 abort "Expected language de, en, or auto" unless %w[de en auto].include?(language)
@@ -16,12 +16,14 @@ phrase = normalize.call(expected)
 abort "Expected phrase must contain words" if phrase.empty?
 read_event = ->(output, seconds) { JSON.parse(Timeout.timeout(seconds) { output.readline }) }
 
+arguments = [File.expand_path(worker), variant, File.expand_path(models)]
+arguments << language if variant == "nemotron-unified"
 Open3.popen3("/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network*)",
-             File.expand_path(worker), variant, File.expand_path(models)) do |input, output, errors, process|
+             *arguments) do |input, output, errors, process|
   begin
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     ready = read_event.call(output, 110)
-    raise "Worker did not become ready: #{ready.fetch("error", ready.fetch("event"))}" unless ready == {"event" => "ready"}
+    raise "Worker did not become ready: #{ready.fetch("error", ready.fetch("event"))}" unless ready["event"] == "ready"
     puts format("ready %.2fs", Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
 
     input.puts("invalid JSON")
@@ -38,20 +40,7 @@ Open3.popen3("/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny n
 
     2.times do
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      if variant == "nemotron"
-        raise "Start did not return an empty result" unless send_request.call(JSON.generate(command: "start", language: language)).empty?
-        window_bytes = 35_840 * 4
-        heard_partial = false
-        (0...pcm.bytesize).step(window_bytes) do |offset|
-          payload = Base64.strict_encode64(pcm.byteslice(offset, window_bytes))
-          partial = send_request.call(JSON.generate(command: "chunk", pcm: payload))
-          heard_partial ||= !partial.strip.empty?
-        end
-        raise "No speech recognized before finish" unless heard_partial
-        text = send_request.call(JSON.generate(command: "finish"))
-      else
-        text = send_request.call(request)
-      end
+      text = send_request.call(request)
       raise "Transcription did not match the expected phrase" unless normalize.call(text).include?(phrase)
       puts format("matched phrase %.2fs", Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
     end

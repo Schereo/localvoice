@@ -23,7 +23,7 @@ xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx13.0 \
 LOCALVOICE_CONFIG_DIR="$out" SETTINGS_PREVIEW_ICON=assets/icon.png "$out/settings-preview"
 ```
 
-The preview shows the Settings window on its own. It reads and writes `config` in `LOCALVOICE_CONFIG_DIR`, or in an empty temporary directory if that is unset, never `~/.config/localvoice/config`, and it does not open the microphone. Set `SETTINGS_PREVIEW_SNAPSHOT=/path/name` to render `name.png` offscreen and quit, with `SETTINGS_PREVIEW_APPEARANCE=light|dark`, `SETTINGS_PREVIEW_SCENARIO=off|pending|denied|allowed` for the Pause Media line, `SETTINGS_PREVIEW_STATUS=ready|loading|permissions|off` for the sidebar's state line, `SETTINGS_PREVIEW_PAGE=general|dictation|recording|models` for the section, `SETTINGS_PREVIEW_MODEL=<model id>` for the model in use (`parakeet-v3` shows Vocabulary greyed out), and `SETTINGS_PREVIEW_UPDATES=auto|off|available|none` for the Updates row. `SETTINGS_PREVIEW_RECORDER=1` renders the hotkey recorder popover instead of the window, and `SETTINGS_PREVIEW_PRESS=<shortcut>` (e.g. `shift+d`) shows what it says after that press. The Models section uses the demo library, so its actions are simulated.
+The preview shows the Settings window on its own. It reads and writes `config` in `LOCALVOICE_CONFIG_DIR`, or in an empty temporary directory if that is unset, never `~/.config/localvoice/config`, and it does not open the microphone. Set `SETTINGS_PREVIEW_SNAPSHOT=/path/name` to render `name.png` offscreen and quit, with `SETTINGS_PREVIEW_APPEARANCE=light|dark`, `SETTINGS_PREVIEW_SCENARIO=off|pending|denied|allowed` for the Pause Media line, `SETTINGS_PREVIEW_STATUS=ready|loading|permissions|off` for the sidebar's state line, `SETTINGS_PREVIEW_PAGE=general|dictation|recording|models` for the section, `SETTINGS_PREVIEW_MODEL=<model id>` for the model in use (`parakeet-ultra` shows Vocabulary greyed out), and `SETTINGS_PREVIEW_UPDATES=auto|off|available|none` for the Updates row. `SETTINGS_PREVIEW_RECORDER=1` renders the hotkey recorder popover instead of the window, and `SETTINGS_PREVIEW_PRESS=<shortcut>` (e.g. `shift+d`) shows what it says after that press. The Models section uses the demo library, so its actions are simulated.
 
 ## Offline Model Smoke Test
 
@@ -45,15 +45,15 @@ For a quality comparison, pass `--manifest clips.json` and run each model in a s
 
 ## NVIDIA Providers
 
-Build the Core ML worker with `scripts/build-parakeet.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --parakeet-worker ... --parakeet-license ...` and include the package resource bundle if produced. Parakeet v3, Ultra and Nemotron Streaming need macOS 14+; Redux needs macOS 15+. The app's actual minimum is the highest deployment target of its bundled native components.
+Build the Core ML worker with `scripts/build-parakeet.sh`. SwiftPM fetches the pinned build dependencies, not the speech models. Package the resulting executable with `build-app.sh --parakeet-worker ... --parakeet-license ...` and include the package resource bundle if produced. Parakeet Ultra and Nemotron Unified need macOS 14+; Redux needs macOS 15+. The app's actual minimum is the highest deployment target of its bundled native components.
 
-Run `scripts/check-nvidia.sh --download /path/to/localvoice-parakeet` for the four-model walkthrough with synthetic German and English. This explicitly downloads about 1.95 GB to a disposable store, relocates the worker, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-parakeet` to skip the downloads.
+Run `scripts/check-nvidia.sh --download /path/to/localvoice-parakeet` for the three-model walkthrough with synthetic German and English. This explicitly downloads about 1.48 GB to a disposable store, relocates the worker, then blocks the network for inference. Use `--reuse-store /path/to/Models /path/to/localvoice-parakeet` to skip the downloads.
 
-To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_PARAKEET_WORKER` to the built worker. Request `download parakeet-v3` (or `parakeet-ultra` / `parakeet-redux`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
+To test without installing the app, set `LOCALVOICE_MODELS_DIR` to a fresh temporary directory and `LOCALVOICE_PARAKEET_WORKER` to the built worker. Request `download parakeet-ultra` (or `parakeet-redux` / `nemotron-unified-0.6b`) in `patches/ctrlspeak-1.8.0/localvoice_models.py`, then run:
 
 ```sh
-python3 -I -B scripts/smoke-parakeet.py parakeet-v3 \
+python3 -I -B scripts/smoke-parakeet.py parakeet-ultra \
   --worker "$LOCALVOICE_PARAKEET_WORKER" --wav speech-16k-mono.wav --expect "Guten Morgen"
 ```
 
-Run with network access blocked to verify the offline path. The test uses the app's store and worker bridge, not the microphone or pasteboard. The picker uses automatic language selection when Parakeet is active. To test Nemotron, request `download nemotron-streaming` and use that ID in the same smoke test. It checks for nonempty live results before finalizing. Enable **Live Transcript Preview** in the app to show these results as you speak.
+Run with network access blocked to verify the offline path. The test uses the app's store and worker bridge, not the microphone or pasteboard. The picker uses automatic language selection when Parakeet is active. To test Nemotron Unified, request `download nemotron-unified-0.6b` and use that ID in the same smoke test, optionally with `--language de|en|auto`; each language runs in its own worker.

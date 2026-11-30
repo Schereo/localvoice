@@ -19,7 +19,6 @@ enum PCMRequest {
     static let maximumBase64Bytes = ((maximumPCMBytes + 2) / 3) * 4
     static let maximumLineBytes = maximumBase64Bytes + 1024
     static let binaryPCMTag: UInt8 = 0x01
-    static let binaryNemotronChunkTag: UInt8 = 0x02
 
     private struct Payload: Decodable {
         let pcm: String
@@ -69,49 +68,15 @@ enum PCMRequest {
     }
 }
 
-enum NemotronCommand: Equatable {
-    enum Language: String, Decodable {
-        case de, en, auto
+/// The dictation languages LocalVoice offers; Nemotron Unified takes one per worker.
+enum DictationLanguage: String, Equatable {
+    case de, en, auto
 
-        var prompt: String {
-            switch self {
-            case .de: "de-DE"
-            case .en: "en-US"
-            case .auto: "auto"
-            }
+    init(argument: String) throws {
+        guard let language = Self(rawValue: argument) else {
+            throw WorkerError.message("Language must be de, en, or auto")
         }
-    }
-
-    case start(Language)
-    case chunk([Float])
-    case finish
-
-    private struct Payload: Decodable {
-        let command: String
-        let language: Language?
-        let pcm: String?
-    }
-
-    static func decode(_ line: Data) throws -> Self {
-        if line.first == PCMRequest.binaryNemotronChunkTag {
-            return try .chunk(PCMRequest.decodeRawPCM(line.dropFirst()))
-        }
-        guard let payload = try? JSONDecoder().decode(Payload.self, from: line) else {
-            throw WorkerError.message("Expected a Nemotron command and valid language or PCM")
-        }
-        switch payload.command {
-        case "start":
-            guard let language = payload.language else {
-                throw WorkerError.message("Nemotron start requires language de, en, or auto")
-            }
-            return .start(language)
-        case "chunk":
-            return try .chunk(PCMRequest.decodeBase64(payload.pcm))
-        case "finish":
-            return .finish
-        default:
-            throw WorkerError.message("Unknown Nemotron command; expected start, chunk, or finish")
-        }
+        self = language
     }
 }
 
@@ -186,8 +151,7 @@ struct LineReader {
             chunk = try nextChunk()
             if chunk.isEmpty { return nil }
         }
-        if let first = chunk.first,
-           first == PCMRequest.binaryPCMTag || first == PCMRequest.binaryNemotronChunkTag {
+        if let first = chunk.first, first == PCMRequest.binaryPCMTag {
             return try nextBinaryFrame(tag: first)
         }
 

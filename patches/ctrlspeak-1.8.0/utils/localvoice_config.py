@@ -205,9 +205,15 @@ def language():
     return value if value in VALID_LANGUAGES else DEFAULTS["language"]
 
 
+# Managed models that take a language; Parakeet detects it by itself.
+LANGUAGE_MODELS = frozenset({
+    "whisper-turbo-fp16", "whisper-turbo-q4", "nemotron-unified-0.6b", "qwen3-asr-1.7b",
+})
+
+
 def model_language(model_id):
     """Read a managed model's preference; Parakeet does not accept a hint."""
-    if model_id in {"whisper-turbo-fp16", "whisper-turbo-q4", "nemotron-streaming", "qwen3-asr-1.7b"}:
+    if model_id in LANGUAGE_MODELS:
         value = str(effective(f"language.{model_id}") or "").lower()
         if value in VALID_LANGUAGES:
             return value

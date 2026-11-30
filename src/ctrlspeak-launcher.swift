@@ -3347,7 +3347,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         onContentChange?()
     }
 
-    /// "Parakeet V3 doesn't support custom vocabulary." and one model to choose instead:
+    /// "Parakeet Ultra doesn't support custom vocabulary." and one model to choose instead:
     /// a downloaded one if there is one, otherwise one that can be downloaded.
     static func vocabularyUnsupported(model: String, entries: [ModelLibraryEntry]) -> String {
         let name = entries.first { $0.id == model }?.name ?? "The selected model"
@@ -3983,8 +3983,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     }
 
     private static func allowedModel(_ id: String) -> Bool {
-        [defaultModel, "whisper-turbo-q4", "parakeet-v3", "parakeet-ultra", "parakeet-redux",
-         "nemotron-streaming", "qwen3-asr-1.7b"].contains(id)
+        [defaultModel, "whisper-turbo-q4", "parakeet-ultra", "parakeet-redux", "nemotron-unified-0.6b",
+         "qwen3-asr-1.7b"].contains(id)
     }
 
     func begin() {
@@ -4690,7 +4690,7 @@ private enum PermissionPreview {
 //   SETTINGS_PREVIEW_SCENARIO = off | pending | denied | allowed   (the Pause Media line)
 //   SETTINGS_PREVIEW_STATUS = ready | loading | permissions | off  (the sidebar's state line)
 //   SETTINGS_PREVIEW_PAGE = general | dictation | recording | models
-//   SETTINGS_PREVIEW_MODEL = <model id in use>   (e.g. parakeet-v3; the demo library's models)
+//   SETTINGS_PREVIEW_MODEL = <model id in use>   (e.g. parakeet-ultra; the demo library's models)
 //   SETTINGS_PREVIEW_UPDATES = auto | off | available | none   (the Updates row; none hides it)
 //   SETTINGS_PREVIEW_ICON = <image for the header>    (the preview has no app bundle)
 //   SETTINGS_PREVIEW_RECORDER = 1   (renders the shortcut recorder popover instead of the window)
