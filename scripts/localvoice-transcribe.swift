@@ -116,9 +116,7 @@ private struct LocalVoiceTranscribe {
         }
         guard let engine, let directory else { fail("--engine and --model-dir are required") }
         // An empty value (a resolver that failed inside "$(…)") would be the current directory.
-        guard engine.hasPrefix("/"), directory.hasPrefix("/") else {
-            fail("--engine and --model-dir must be absolute paths")
-        }
+        guard !engine.isEmpty, !directory.isEmpty else { fail("--engine and --model-dir must not be empty") }
         let taught = DictationSettings.parseVocabulary(vocabulary)
         guard let backend = SpeechBackends.make(model: model, directory: URL(fileURLWithPath: directory),
                                                 helper: URL(fileURLWithPath: engine), vocabulary: { taught }) else {
