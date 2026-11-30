@@ -83,11 +83,21 @@ does it in Swift.
   selection or `language.whisper-turbo-*` setting has to be chosen again.
   Speed and text are about as before: on an M5 Pro 10, 30 and 60 seconds of
   speech take 0.28, 0.45 and 0.83 s (MLX: 0.23, 0.43 and 0.78 s), Auto costs
-  no extra time, and the word error rate on the benchmark set is 6.8 % (8-bit)
-  and 6.3 % (5-bit) against 6.7 %. Auto still chooses only between German and
+  no extra time, and the word error rate on the benchmark set is 6.7 % for
+  both (8-bit and 5-bit), as before. Auto still chooses only between German and
   English, and the retry and hallucination guards stay. Silence or faint
   noise no longer turns into "Vielen Dank." or "Thank you.". The vocabulary
   prompt holds the last 223 tokens, as before.
+- Whisper hears a long utterance in one piece: speech that runs past 30
+  seconds without a pause is no longer cut into 30-second parts before
+  transcription (up to 10 minutes; whisper.cpp moves its own window and keeps
+  the text so far as context). The cut could put an extra word at the seam
+  ("we will make the update. two recordings"). The vocabulary stays in front
+  of Whisper for the whole utterance, and what it used to read into the quiet
+  end of a long one ("Vielen Dank.") is dropped. On two-minute recordings
+  without a vocabulary the word error rate falls from 8.6 % to 7.4 %; with one
+  it stays at 5 %, and a 60-second utterance can take 0.2 s longer. Qwen and
+  Parakeet still get 30 seconds per request.
 - Qwen3-ASR runs natively: the helper that ran Parakeet and Nemotron is now
   one engine helper, `localvoice-engine` (was `localvoice-parakeet`), and runs
   Qwen3-ASR 1.7B (8-bit) on the GPU with
