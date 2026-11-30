@@ -10,7 +10,10 @@ import Foundation
 /// language choice, the silence gate, the no-speech rule and the re-decode of a segment
 /// that still loops. Two patches to whisper.cpp (providers/engine/patches) let the decode
 /// reuse the encoding language detection made and read the no-speech probability from
-/// the logits after <|startoftranscript|>. Requests are served one at a time; nothing else touches the session.
+/// the logits after <|startoftranscript|>. A request is a whole utterance of up to ten
+/// minutes: `whisper_full` moves the 30-second window itself, and the helper keeps the
+/// vocabulary in front of every window and drops what Whisper reads into the quiet end.
+/// Requests are served one at a time; nothing else touches the session.
 final class WhisperSession: @unchecked Sendable {
     private let context: OpaquePointer
     private let state: OpaquePointer
@@ -138,6 +141,7 @@ final class WhisperSession: @unchecked Sendable {
         let language = try request.language.code ?? detectLanguage()
         var segments = try decode(language: language, prompt: prompt)
         segments = repairingLoops(in: segments, of: request.samples, language: language)
+        segments = WhisperRules.droppingUnvoiced(segments, samples: request.samples)
         return Transcript(text: WhisperRules.text(of: segments), language: language)
     }
 
@@ -161,7 +165,9 @@ final class WhisperSession: @unchecked Sendable {
                 repaired.append(segment)
                 continue
             }
-            repaired += retry
+            // The retry's times count from its own audio; the silence gate that follows
+            // reads the request's.
+            repaired += WhisperRules.placing(retry, in: segment)
         }
         return repaired
     }
@@ -205,6 +211,9 @@ final class WhisperSession: @unchecked Sendable {
         // Each request starts fresh; within it, every window sees the prompt and the text
         // decoded so far (openai's condition_on_previous_text), dropped above 0.5.
         parameters.no_context = true
+        // The vocabulary stays in front of every window. Without this it is ordinary
+        // context, which the text of a long request pushes out after about a minute.
+        parameters.carry_initial_prompt = true
         parameters.print_progress = false
         parameters.print_realtime = false
         parameters.print_timestamps = false

@@ -12,7 +12,7 @@ enum ProtocolTests {
         try testQwenFrames()
         testQwenRepetitions()
         try testWhisperRequests()
-        try testWhisperFrames()
+        try await testWhisperFrames()
         testWhisperRules()
         testWhisperBPE()
         testWhisperBPEAgainstReference()
@@ -256,8 +256,14 @@ enum ProtocolTests {
         expectInvalidWhisper(Data([PCMRequest.binaryQwenTag]) + qwenPayload(header: header, pcm: pcm), "Qwen tag")
     }
 
-    static func testWhisperFrames() throws {
-        let pcm = Data(count: PCMRequest.maximumPCMBytes)
+    static func testWhisperFrames() async throws {
+        // A whole utterance goes in one request: ten minutes, not the 30 seconds of the others.
+        expect(WhisperRequest.maximumSeconds == 600 && WhisperRequest.maximumPCMBytes == 38_400_000
+               && PCMRequest.maximumFrameBytes(tag: PCMRequest.binaryWhisperTag) == WhisperRequest.maximumFrameBytes
+               && PCMRequest.maximumFrameBytes(tag: PCMRequest.binaryQwenTag) < 2_000_000
+               && PCMRequest.maximumFrameBytes(tag: PCMRequest.binaryPCMTag) == 1_920_000,
+               "only Whisper takes more than 30 seconds")
+        let pcm = Data(count: WhisperRequest.maximumPCMBytes)
         let prompt = String(repeating: "Wort, ", count: 2_000)
         let header = #"{"language":"auto","prompt":"\#(prompt)"}"#
         let tag = PCMRequest.binaryWhisperTag
@@ -273,14 +279,41 @@ enum ProtocolTests {
         })
         guard case .bytes(let first)? = try reader.next() else { preconditionFailure("missing Whisper frame") }
         let request = try WhisperRequest.decode(first)
-        expect(request.samples.count == 480_000 && request.prompt == prompt && request.language == .auto,
-               "30 s Whisper frame with prompt rejected")
+        expect(request.samples.count == 9_600_000 && request.prompt == prompt && request.language == .auto,
+               "ten-minute Whisper frame with prompt rejected")
         guard case .bytes(let second)? = try reader.next() else { preconditionFailure("missing second Whisper frame") }
-        expectInvalidWhisper(second, "PCM over 30 seconds")
+        expectInvalidWhisper(second, "PCM over ten minutes")
+        do {
+            _ = try WhisperRequest.decode(second)
+        } catch {
+            expect(error.localizedDescription.contains("at most 600 seconds"), "the error must name Whisper's limit")
+        }
         try expect(reader.next() == .oversized, "oversized Whisper frame accepted")
         guard case .bytes(let json)? = try reader.next() else { preconditionFailure("lost line after a Whisper frame") }
         try expect(WhisperRequest.decode(json).language == .en, "wrong JSON request after frames")
         try expect(reader.next() == nil, "expected EOF after Whisper frames")
+
+        // The same limit as JSON: a minute passes, a sample over ten minutes does not.
+        let minute = Data(count: 60 * 16_000 * 4).base64EncodedString()
+        let line = try WhisperRequest.decode(Data(#"{"pcm":"\#(minute)","language":"de","prompt":"Qwen"}"#.utf8))
+        expect(line.samples.count == 960_000 && line.prompt == "Qwen", "a minute of Whisper audio as JSON rejected")
+        let over = (pcm + Data(count: 4)).base64EncodedString()
+        expectInvalidWhisper(Data(#"{"pcm":"\#(over)","language":"de"}"#.utf8), "JSON PCM over ten minutes")
+        // A minute is still too long for the models that take 30 seconds.
+        try expectInvalid(Data(#"{"pcm":"\#(minute)"}"#.utf8))
+        expectInvalidQwen(Data(#"{"pcm":"\#(minute)","language":"de"}"#.utf8), "a minute of Qwen audio")
+
+        // An oversized request is answered with the limit of the model being served.
+        let pipe = Pipe()
+        var served = [frame(tag: tag, payload: Data(count: WhisperRequest.maximumFrameBytes + 1)), Data()].makeIterator()
+        try await serve(output: pipe.fileHandleForWriting,
+                        reader: LineReader(limit: WhisperRequest.maximumLineBytes,
+                                           maximumSeconds: WhisperRequest.maximumSeconds,
+                                           nextChunk: { served.next() ?? Data() }),
+                        handle: { _ in .result("unreachable") })
+        try pipe.fileHandleForWriting.close()
+        let events = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        expect(events.contains("Request exceeds the limit of 600 seconds of audio"), "unclear oversize error: \(events)")
 
         // The result names the language Whisper used.
         let reply = try JSONEncoder().encode(Response.result("Hallo", language: "de"))
@@ -353,6 +386,36 @@ enum ProtocolTests {
         for index in 8_000..<9_600 { burst[index] = index % 2 == 0 ? 0.02 : -0.02 }
         expect(!WhisperRules.isSilent(burst), "one 100 ms frame at speech level must be decoded")
         expect(WhisperRules.isSilent([]), "no samples are silent")
+
+        // The same gate per segment. 40 s: speech level up to 38.2 s, then quiet.
+        func tone(_ seconds: Double, of total: Double) -> [Float] {
+            (0..<Int(total * 16_000)).map { $0 < Int(seconds * 16_000) ? ($0 % 2 == 0 ? 0.05 : -0.05) : 0 }
+        }
+        func segment(_ text: String, _ start: Int, _ end: Int) -> WhisperRules.Segment {
+            WhisperRules.Segment(text: text, start: start, end: end, noSpeechProb: 0)
+        }
+        let long = tone(38.2, of: 40)
+        let spoken = [segment(" Erster Satz.", 0, 2_800), segment(" Zweiter Satz.", 2_800, 3_800)]
+        // What Whisper reads into the quiet end: nothing at speech level in its span.
+        expect(WhisperRules.droppingUnvoiced(spoken + [segment(" Vielen Dank.", 3_900, 3_990)], samples: long) == spoken,
+               "a segment over silence must be dropped")
+        // A leftover that only holds the tail of the last word (0.2 s) is dropped too …
+        expect(WhisperRules.droppingUnvoiced(spoken + [segment(" Thank you.", 3_800, 3_900)], samples: long) == spoken,
+               "a leftover with 0.2 s at speech level must be dropped")
+        // … one with 0.3 s is a word, and so is anything before the last five seconds.
+        let word = spoken.dropLast() + [segment(" Zweiter", 2_800, 3_790), segment(" Satz.", 3_790, 3_900)]
+        expect(WhisperRules.droppingUnvoiced(Array(word), samples: long) == Array(word), "0.3 s at speech level is kept")
+        let early = [segment(" Ja.", 0, 20), segment(" Nein.", 3_000, 3_010), segment(" Ende.", 3_300, 3_820)]
+        expect(WhisperRules.droppingUnvoiced(early, samples: long) == early, "short segments outside a leftover are kept")
+        // Up to one window nothing but silence is dropped, and a segment without a span stays.
+        let quick = tone(9.1, of: 10)
+        let brief = [segment(" Hallo.", 0, 800), segment(" Ja.", 900, 990), segment(" Danke.", 950, 1_000),
+                     segment(" Ohne Zeit.", 1_000, 1_000), segment(" Zu spät.", 1_200, 1_300)]
+        expect(WhisperRules.droppingUnvoiced(brief, samples: quick).map(\.text) == [" Hallo.", " Ja.", " Ohne Zeit.", " Zu spät."],
+               "wrong gate for a short request")
+        let only = [segment(" Thank you.", 3_800, 3_900)]
+        expect(WhisperRules.droppingUnvoiced(only, samples: long) == only, "the only segment is not a leftover")
+        expect(WhisperRules.droppingUnvoiced([], samples: long).isEmpty, "no segments stay none")
     }
 
     static func testWhisperBPE() {
@@ -450,6 +513,21 @@ enum ProtocolTests {
                "the end of the span must be clamped")
         expect(WhisperRules.repairAudio(samples, start: 1_000, end: 1_100) == nil, "a span outside the audio has no samples")
         expect(WhisperRules.repairAudio(samples, start: 300, end: 300) == nil, "an empty span has no samples")
+
+        // What the repair returns is timed from its own audio; the silence gate reads the
+        // request. Speech at 20 s to 22 s of a quiet request, repaired, must survive it.
+        func piece(_ text: String, _ start: Int, _ end: Int) -> WhisperRules.Segment {
+            WhisperRules.Segment(text: text, start: start, end: end, noSpeechProb: 0)
+        }
+        var request = [Float](repeating: 0, count: 30 * 16_000)
+        for index in (20 * 16_000)..<(22 * 16_000) { request[index] = index % 2 == 0 ? 0.05 : -0.05 }
+        let looped = piece(" TN, TN, TN", 2_000, 2_200)
+        let retry = [piece(" Erster", 0, 90), piece(" Satz.", 90, 260)]
+        let placed = WhisperRules.placing(retry, in: looped)
+        expect(placed == [piece(" Erster", 2_000, 2_090), piece(" Satz.", 2_090, 2_200)],
+               "a repair must be timed in the request and end with its segment")
+        expect(WhisperRules.droppingUnvoiced(placed, samples: request) == placed, "a repaired segment was gated on other audio")
+        expect(WhisperRules.droppingUnvoiced(retry, samples: request).isEmpty, "the test does not tell the two timings apart")
     }
 
     static func testModelFile() throws {

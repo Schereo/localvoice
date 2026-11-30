@@ -550,18 +550,67 @@ struct EngineClientTests {
                                                   helper: URL(fileURLWithPath: "/engine"), vocabulary: { [] })
                 try expect((backend as? PromptedBackend)?.kind == .whisper, "Whisper takes a language and a prompt")
             }),
-            ("Whisper keeps the language detected on the first part", {
+            ("Whisper: a long utterance goes in one request, with its prompt and language", {
+                let fixture = EngineFixture()
+                vocabulary = ["LocalVoice", "Kubernetes"]
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(backend.maximumSamples, 600 * 16_000, "ten minutes per request")
+                // Quiet in the middle, where the 30 s split used to cut.
+                var speech = full(70 * 16_000, 0.5)
+                for index in (34 * 16_000)..<(36 * 16_000) { speech[index] = 0 }
+                try expectEqual(try backend.transcribe(speech, language: "auto"), "1120000 samples")
+                try expectEqual(try backend.transcribe(speech, language: "en"), "1120000 samples")
+                let requests = fixture.requests()
+                try expectEqual(requests.map { $0["samples"] as? Int }, [1_120_000, 1_120_000])
+                try expectEqual(requests.map { $0["language"] as? String }, ["auto", "en"])
+                try expectEqual(requests.map { $0["prompt"] as? String }, ["LocalVoice, Kubernetes", "LocalVoice, Kubernetes"])
+                try expectEqual(requests.map { $0["framing"] as? String }, ["binary", "binary"])
+                // Qwen and Parakeet keep 30 s per request.
+                let qwen = PromptedBackend(connection: fixture.connection("qwen"), kind: .qwen, vocabulary: words)
+                try expectEqual(qwen.maximumSamples, 30 * 16_000)
+                try expectEqual(AudioSplitting.evenly(speech).count, 3)
+            }),
+            ("Whisper: JSON fallback carries a long utterance too", {
+                let fixture = EngineFixture()
+                fixture.configure(binary: false)
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(45 * 16_000, 0.5), language: "de"), "720000 samples")
+                try expectEqual(fixture.requests().map { $0["framing"] as? String }, ["json"])
+            }),
+            ("a request's PCM is float32 little-endian and bounded; long requests get more time", {
+                let pcm = try EngineConnection.rawPCM([1, -0.5][...])
+                try expectEqual([UInt8](pcm), [0, 0, 128, 63, 0, 0, 0, 191])
+                try expectEqual(try EngineConnection.rawPCM(full(10, 0)[2..<5]).count, 12, "a slice sends only itself")
+                do {
+                    _ = try EngineConnection.rawPCM(full(30 * 16_000 + 1, 0)[...])
+                    throw TestFailure(description: "over 30 s accepted")
+                } catch EngineError.requestFailed {}
+                do {
+                    _ = try EngineConnection.rawPCM(full(5, 0)[...], maximum: 4)
+                    throw TestFailure(description: "over the maximum accepted")
+                } catch EngineError.requestFailed {}
+                try expectEqual(EngineConnection.requestTimeout(samples: 16_000), 45)
+                try expectEqual(EngineConnection.requestTimeout(samples: 30 * 16_000), 45)
+                try expectEqual(EngineConnection.requestTimeout(samples: 600 * 16_000), 615)
+            }),
+            ("Whisper beyond one request: cut at a quiet point, the detected language kept", {
                 let fixture = EngineFixture()
                 fixture.configure(mode: "en-auto")
-                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                // A small request size stands in for the helper's ten minutes.
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper,
+                                              maximumSamples: 30 * 16_000, vocabulary: words)
                 defer { backend.close() }
                 try expectEqual(try backend.transcribe(full(70 * 16_000, 0.5), language: "auto"), "part part part")
                 try expectEqual(fixture.requests().map { $0["language"] as? String }, ["auto", "en", "en"])
+                try expect(fixture.requests().allSatisfy { ($0["samples"] as? Int ?? .max) <= 30 * 16_000 }, "parts fit")
             }),
             ("Whisper does not pin a language it does not take", {
                 let fixture = EngineFixture()
                 fixture.configure(mode: "nl")
-                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper,
+                                              maximumSamples: 30 * 16_000, vocabulary: words)
                 defer { backend.close() }
                 _ = try backend.transcribe(full(40 * 16_000, 0.5), language: "auto")
                 try expectEqual(fixture.requests().map { $0["language"] as? String }, ["auto", "auto"])
@@ -598,7 +647,8 @@ struct EngineClientTests {
                 let fixture = EngineFixture()
                 vocabulary = ["vocabulary-private"] + (0..<2000).map { "another-private\($0)" }
                 fixture.configure(mode: "text:loop-private loop-private loop-private loop-private")
-                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper, vocabulary: words)
+                let backend = PromptedBackend(connection: fixture.connection("whisper"), kind: .whisper,
+                                              maximumSamples: 30 * 16_000, vocabulary: words)
                 defer { backend.close() }
                 try expectEqual(try backend.transcribe(full(40 * 16_000, 0), language: "auto"),
                                 "loop-private", "eight repeats over two parts collapse")

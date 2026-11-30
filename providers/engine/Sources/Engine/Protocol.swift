@@ -14,10 +14,14 @@ enum WorkerError: LocalizedError {
 }
 
 enum PCMRequest {
+    /// One request's audio for every model but Whisper, which takes `WhisperRequest.maximumSeconds`.
     static let maximumSeconds = 30
-    static let maximumPCMBytes = 16_000 * maximumSeconds * 4
-    static let maximumBase64Bytes = ((maximumPCMBytes + 2) / 3) * 4
+    static let maximumPCMBytes = pcmBytes(seconds: maximumSeconds)
+    static let maximumBase64Bytes = base64Bytes(seconds: maximumSeconds)
     static let maximumLineBytes = maximumBase64Bytes + 1024
+
+    static func pcmBytes(seconds: Int) -> Int { 16_000 * seconds * 4 }
+    static func base64Bytes(seconds: Int) -> Int { ((pcmBytes(seconds: seconds) + 2) / 3) * 4 }
     static let binaryPCMTag: UInt8 = 0x01
     static let binaryQwenTag: UInt8 = 0x03
     static let binaryWhisperTag: UInt8 = 0x04
@@ -43,8 +47,8 @@ enum PCMRequest {
         return try decodeBase64((try? JSONDecoder().decode(Payload.self, from: line))?.pcm)
     }
 
-    static func decodeRawPCM(_ bytes: Data) throws -> [Float] {
-        guard !bytes.isEmpty, bytes.count <= maximumPCMBytes, bytes.count.isMultiple(of: 4) else {
+    static func decodeRawPCM(_ bytes: Data, maximumSeconds: Int = PCMRequest.maximumSeconds) throws -> [Float] {
+        guard !bytes.isEmpty, bytes.count <= pcmBytes(seconds: maximumSeconds), bytes.count.isMultiple(of: 4) else {
             throw WorkerError.message("Expected nonempty float32 PCM at 16 kHz, at most \(maximumSeconds) seconds")
         }
         let count = bytes.count / 4
@@ -70,13 +74,13 @@ enum PCMRequest {
         return samples
     }
 
-    static func decodeBase64(_ pcm: String?) throws -> [Float] {
+    static func decodeBase64(_ pcm: String?, maximumSeconds: Int = PCMRequest.maximumSeconds) throws -> [Float] {
         guard let pcm, !pcm.isEmpty,
-              pcm.utf8.count <= maximumBase64Bytes,
+              pcm.utf8.count <= base64Bytes(seconds: maximumSeconds),
               let bytes = Data(base64Encoded: pcm) else {
             throw WorkerError.message("Expected nonempty base64 float32 PCM at 16 kHz, at most \(maximumSeconds) seconds")
         }
-        return try decodeRawPCM(bytes)
+        return try decodeRawPCM(bytes, maximumSeconds: maximumSeconds)
     }
 }
 
@@ -215,7 +219,8 @@ enum QwenText {
 /// a uint32 LE header length, the UTF-8 JSON header, then raw float32 PCM.
 enum HeaderedFrame {
     static func split<Header: Decodable>(
-        _ body: Data, maximumHeaderBytes: Int, as: Header.Type, error: String
+        _ body: Data, maximumHeaderBytes: Int, maximumSeconds: Int = PCMRequest.maximumSeconds,
+        as: Header.Type, error: String
     ) throws -> (Header, [Float]) {
         guard body.count >= 4 else {
             throw WorkerError.message(error)
@@ -229,7 +234,7 @@ enum HeaderedFrame {
               let header = try? JSONDecoder().decode(Header.self, from: body[(start + 4)..<(start + 4 + length)]) else {
             throw WorkerError.message(error)
         }
-        return (header, try PCMRequest.decodeRawPCM(body[(start + 4 + length)...]))
+        return (header, try PCMRequest.decodeRawPCM(body[(start + 4 + length)...], maximumSeconds: maximumSeconds))
     }
 }
 
@@ -279,8 +284,10 @@ enum ModelFile {
     }
 }
 
-/// One Whisper request: at most 30 seconds of PCM, the language and the prompt (the
-/// vocabulary as plain text; the helper tokenizes and caps it).
+/// One Whisper request: a whole utterance of up to ten minutes of PCM, the language and the
+/// prompt (the vocabulary as plain text; the helper tokenizes and caps it). `whisper_full`
+/// moves its own 30-second window over the audio and carries the text across windows, so
+/// nothing is cut on the way in.
 struct WhisperRequest: Equatable {
     enum Language: String, Decodable {
         case de, en, auto
@@ -291,10 +298,14 @@ struct WhisperRequest: Equatable {
         }
     }
 
+    /// Ten minutes: 38.4 MB of PCM in a frame (51.2 MB as base64), about 20 MB of
+    /// spectrogram, and well beyond one dictated utterance.
+    static let maximumSeconds = 600
+    static let maximumPCMBytes = PCMRequest.pcmBytes(seconds: maximumSeconds)
     static let maximumPromptBytes = 16 * 1024
     static let maximumHeaderBytes = maximumPromptBytes + 1024
-    static let maximumFrameBytes = 4 + maximumHeaderBytes + PCMRequest.maximumPCMBytes
-    static let maximumLineBytes = PCMRequest.maximumLineBytes + maximumHeaderBytes
+    static let maximumFrameBytes = 4 + maximumHeaderBytes + maximumPCMBytes
+    static let maximumLineBytes = PCMRequest.base64Bytes(seconds: maximumSeconds) + 1024 + maximumHeaderBytes
 
     let samples: [Float]
     let language: Language
@@ -316,14 +327,15 @@ struct WhisperRequest: Equatable {
     static func decode(_ line: Data) throws -> Self {
         if line.first == PCMRequest.binaryWhisperTag {
             let (header, samples) = try HeaderedFrame.split(
-                line.dropFirst(), maximumHeaderBytes: maximumHeaderBytes, as: Header.self,
-                error: "Expected a Whisper header with language de, en, or auto")
+                line.dropFirst(), maximumHeaderBytes: maximumHeaderBytes, maximumSeconds: maximumSeconds,
+                as: Header.self, error: "Expected a Whisper header with language de, en, or auto")
             return try make(samples, header.language, header.prompt)
         }
         guard let payload = try? JSONDecoder().decode(Payload.self, from: line) else {
             throw WorkerError.message("Expected a Whisper request with PCM and language de, en, or auto")
         }
-        return try make(PCMRequest.decodeBase64(payload.pcm), payload.language, payload.prompt)
+        return try make(PCMRequest.decodeBase64(payload.pcm, maximumSeconds: maximumSeconds),
+                        payload.language, payload.prompt)
     }
 
     private static func make(_ samples: [Float], _ language: Language?, _ prompt: String?) throws -> Self {
@@ -437,23 +449,70 @@ enum WhisperRules {
         return audio
     }
 
+    /// The segments of a repair, whose times count from the start of the repaired
+    /// segment's audio, moved to where that audio lies in the request and kept inside it
+    /// (the padding of a short repair is not part of the request).
+    static func placing(_ retry: [Segment], in segment: Segment) -> [Segment] {
+        retry.map { piece in
+            var placed = piece
+            placed.start = min(segment.start + max(piece.start, 0), segment.end)
+            placed.end = min(segment.start + max(piece.end, 0), segment.end)
+            return placed
+        }
+    }
+
     /// The loudest 100 ms frame must reach this RMS (about -40 dBFS, the level LocalVoice's
     /// recorder treats as speech without its VAD) for a request to be decoded at all.
     static let silenceRMS: Float = 0.01
 
+    /// Whether at least `count` 100 ms frames reach speech level.
+    static func hasSpeech(_ samples: ArraySlice<Float>, frames count: Int = 1, frame: Int = 1_600) -> Bool {
+        var found = 0
+        var index = samples.startIndex
+        while index < samples.endIndex {
+            let end = min(index + frame, samples.endIndex)
+            var sum: Float = 0
+            for sample in samples[index..<end] { sum += sample * sample }
+            if (sum / Float(end - index)).squareRoot() >= silenceRMS {
+                found += 1
+                if found >= count { return true }
+            }
+            index = end
+        }
+        return false
+    }
+
     /// Whisper Large V3 Turbo never scores silence as non-speech (its no-speech probability
     /// stays near 1e-10, in mlx-whisper too) and reads "Vielen Dank." or "Thank you." into
     /// it. Audio without a single frame at speech level is therefore not decoded.
-    static func isSilent(_ samples: [Float], frame: Int = 1_600) -> Bool {
-        var index = 0
-        while index < samples.count {
-            let end = min(index + frame, samples.count)
-            var sum: Float = 0
-            for sample in samples[index..<end] { sum += sample * sample }
-            if (sum / Float(end - index)).squareRoot() >= silenceRMS { return false }
-            index = end
-        }
-        return true
+    static func isSilent(_ samples: [Float]) -> Bool {
+        !hasSpeech(samples[...])
+    }
+
+    /// `whisper_full` decodes what is left after a window's last timestamp as a window of
+    /// its own, and one shorter than this (centiseconds) without the prompt or the text so
+    /// far. When that leftover is the quiet end of a recording, Whisper writes "Thank you."
+    /// or "Vielen Dank." there.
+    static let leftoverWindow = 500
+    /// What a segment from such a leftover must hold to count: 0.3 s at speech level, more
+    /// than the tail of the previous word.
+    static let leftoverSpeechFrames = 3
+    /// Requests up to one window are decoded as they always were.
+    static let window = 3_000
+
+    /// The silence gate per segment: one whose own time span has no frame at speech level
+    /// is dropped, and in a request longer than one window so is one that starts in the
+    /// last five seconds, after other text, with less than 0.3 s at speech level. A segment
+    /// without a span is kept.
+    static func droppingUnvoiced(_ segments: [Segment], samples: [Float]) -> [Segment] {
+        let total = samples.count / 160
+        return segments.enumerated().filter { index, segment in
+            let start = min(max(segment.start, 0) * 160, samples.count)
+            let end = min(max(segment.end, 0) * 160, samples.count)
+            guard end > start else { return true }
+            let leftover = index > 0 && total > window && segment.start >= total - leftoverWindow
+            return hasSpeech(samples[start..<end], frames: leftover ? leftoverSpeechFrames : 1)
+        }.map(\.element)
     }
 }
 
@@ -577,12 +636,17 @@ struct LineReader {
         case oversized
     }
 
-    private let limit: Int
+    /// The longest JSON line; a binary frame is also held to its tag's own limit.
+    let limit: Int
+    /// The audio one request may carry, for the error an oversized request gets.
+    let maximumSeconds: Int
     private let nextChunk: () throws -> Data
     private var chunk = Data()
 
-    init(limit: Int = PCMRequest.maximumLineBytes, nextChunk: (() throws -> Data)? = nil) {
+    init(limit: Int = PCMRequest.maximumLineBytes, maximumSeconds: Int = PCMRequest.maximumSeconds,
+         nextChunk: (() throws -> Data)? = nil) {
         self.limit = limit
+        self.maximumSeconds = maximumSeconds
         self.nextChunk = nextChunk ?? Self.readInput
     }
 
@@ -722,7 +786,8 @@ func serve(
         let response: Response
         do {
             guard case .bytes(let data) = line else {
-                throw WorkerError.message("Request exceeds the \(PCMRequest.maximumLineBytes)-byte limit")
+                throw WorkerError.message(
+                    "Request exceeds the limit of \(reader.maximumSeconds) seconds of audio (\(reader.limit) bytes)")
             }
             response = try await handle(data)
         } catch {

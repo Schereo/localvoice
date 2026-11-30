@@ -67,7 +67,10 @@ extension SpeechBackend {
 /// never touches a pipe that is in use: it signals the process, which ends the I/O in
 /// flight, and then waits its turn on `io` to reap it and close its pipes.
 final class EngineConnection: @unchecked Sendable {
+    /// One request's audio: 30 s, the helper's limit for every model but Whisper.
     static let maximumSamples = 30 * dictationSampleRate
+    /// Whisper takes a whole utterance of up to ten minutes (whisper.cpp windows it itself).
+    static let maximumWhisperSamples = 600 * dictationSampleRate
     static let maximumReply = 1024 * 1024
     static let loadTimeout: TimeInterval = 110
     static let requestTimeout: TimeInterval = 45
@@ -81,6 +84,12 @@ final class EngineConnection: @unchecked Sendable {
         var pending = Data()
         var binary = false
         init(_ process: ChildProcess) { self.process = process }
+    }
+
+    /// The time one request may take: 45 s for up to 30 s of audio, as before, and for a
+    /// longer one a second more for every second of audio beyond that.
+    static func requestTimeout(samples: Int) -> TimeInterval {
+        requestTimeout + max(0, Double(samples - maximumSamples) / Double(dictationSampleRate))
     }
 
     let helper: URL
@@ -214,12 +223,12 @@ final class EngineConnection: @unchecked Sendable {
     }
 
     /// Sends one request; returns the helper's result event.
-    func exchange(_ payload: Data) throws -> [String: Any] {
+    func exchange(_ payload: Data, timeout: TimeInterval = EngineConnection.requestTimeout) throws -> [String: Any] {
         try io.withLock {
             let helper = try loadLocked()
             let reply: [String: Any]
             do {
-                let deadline = Date().addingTimeInterval(Self.requestTimeout)
+                let deadline = Date().addingTimeInterval(timeout)
                 do {
                     try helper.process.writeAll(payload, deadline: deadline)
                 } catch is ChildProcess.Timeout {
@@ -271,13 +280,18 @@ final class EngineConnection: @unchecked Sendable {
 
     // MARK: Framing
 
-    static func rawPCM(_ samples: ArraySlice<Float>) throws -> Data {
-        guard samples.count <= maximumSamples else { throw EngineError.requestFailed }
+    static func rawPCM(_ samples: ArraySlice<Float>, maximum: Int = maximumSamples) throws -> Data {
+        guard samples.count <= maximum else { throw EngineError.requestFailed }
+        #if _endian(little)
+        // Float32 in memory is the wire format; ten minutes are one copy, not 9.6 million appends.
+        return samples.withUnsafeBytes { Data($0) }
+        #else
         var data = Data(capacity: samples.count * 4)
         for sample in samples {
             withUnsafeBytes(of: sample.bitPattern.littleEndian) { data.append(contentsOf: $0) }
         }
         return data
+        #endif
     }
 
     static func frame(tag: UInt8, _ payload: Data) -> Data {
@@ -310,8 +324,8 @@ enum AudioSplitting {
     static let window = 1_600       // 0.1 s
     static let search = 2 * 16_000  // 2 s around the target
 
-    /// Cuts audio longer than one request at quiet points near equal parts; every part
-    /// fits one request.
+    /// Cuts audio longer than one request (`maximum`) at quiet points near equal parts;
+    /// every part fits one request.
     static func atQuietPoints(_ samples: [Float], maximum: Int = EngineConnection.maximumSamples) -> [ArraySlice<Float>] {
         let total = samples.count
         let count = (total + maximum - 1) / maximum
@@ -560,8 +574,12 @@ final class NemotronUnifiedBackend: SpeechBackend {
     func finishStream() throws -> String { throw EngineError.requestFailed }
 }
 
-/// Qwen3-ASR and Whisper: a language and the vocabulary with every request, long audio
-/// cut at quiet points, prompt read-backs removed.
+/// Qwen3-ASR and Whisper: a language and the vocabulary with every request, prompt
+/// read-backs removed. Qwen gets audio over 30 s cut at quiet points: its decoder stops at
+/// 512 tokens, which 40 s of speech can reach. Whisper gets the whole utterance, since
+/// whisper.cpp moves its own window over it and carries the text along; a cut only costs
+/// it that context (and put an extra word at the seam). Only beyond the helper's ten
+/// minutes per request is Whisper's audio cut as well.
 final class PromptedBackend: SpeechBackend {
     enum Kind { case qwen, whisper }
 
@@ -572,13 +590,17 @@ final class PromptedBackend: SpeechBackend {
     let kind: Kind
     /// Read per request, so vocabulary edits apply at once.
     let vocabulary: () -> [String]
+    /// The most audio one request carries; longer audio is cut at quiet points.
+    let maximumSamples: Int
     var supportsForcedLanguage: Bool { true }
     var supportsStreaming: Bool { false }
     var streamingChunkMilliseconds: Int { 0 }
 
-    init(connection: EngineConnection, kind: Kind, vocabulary: @escaping () -> [String]) {
+    init(connection: EngineConnection, kind: Kind, maximumSamples: Int? = nil, vocabulary: @escaping () -> [String]) {
         self.connection = connection
         self.kind = kind
+        self.maximumSamples = maximumSamples
+            ?? (kind == .whisper ? EngineConnection.maximumWhisperSamples : EngineConnection.maximumSamples)
         self.vocabulary = vocabulary
     }
 
@@ -588,7 +610,7 @@ final class PromptedBackend: SpeechBackend {
 
     /// One part; returns its text and the language the helper used (Whisper).
     private func request(_ samples: ArraySlice<Float>, language: String, prompt: String) throws -> (String, String?) {
-        let pcm = try EngineConnection.rawPCM(samples)
+        let pcm = try EngineConnection.rawPCM(samples, maximum: maximumSamples)
         let key = kind == .qwen ? "context" : "prompt"
         let payload: Data
         if try connection.prepare() {
@@ -597,7 +619,7 @@ final class PromptedBackend: SpeechBackend {
         } else {
             payload = try EngineConnection.jsonLine(["pcm": pcm.base64EncodedString(), "language": language, key: prompt])
         }
-        let reply = try connection.exchange(payload)
+        let reply = try connection.exchange(payload, timeout: EngineConnection.requestTimeout(samples: samples.count))
         let used = reply["language"] as? String
         return ((reply["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                 Self.languages.contains(used ?? "") ? used : nil)
@@ -610,9 +632,10 @@ final class PromptedBackend: SpeechBackend {
         let words = vocabulary()
         let prompt = kind == .qwen ? TranscriptFilters.qwenContext(words) : TranscriptFilters.whisperPrompt(words)
         var texts: [String] = []
-        for part in AudioSplitting.atQuietPoints(samples) {
+        for part in AudioSplitting.atQuietPoints(samples, maximum: maximumSamples) {
             let (text, used) = try request(part, language: language, prompt: prompt)
-            // Whisper's "auto" is decided once per recording, on its first part.
+            // Whisper's "auto" is decided once per utterance: the helper keeps its choice
+            // within a request, and a second request (beyond ten minutes) is told it.
             if kind == .whisper, language == "auto", let used { language = used }
             texts.append(text)
         }

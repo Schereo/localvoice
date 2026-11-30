@@ -115,8 +115,8 @@ does not accept a language hint. The values:
 - `de` / `en` — transcribe everything as German / English.
 - `auto` — Whisper detects the language per recording, deliberately restricted
   to the German/English pair (the full 99-language ranking readily mistakes
-  German for Dutch). It decides on the first 30 seconds and keeps that choice
-  for the rest of the recording.
+  German for Dutch). It decides on the first 30 seconds of an utterance and keeps that
+  choice for the rest of it.
 
 The global `language` key of earlier versions is no longer read.
 
@@ -172,8 +172,8 @@ vocabulary = Ada, ctrlSPEAK, MLX, LocalVoice
 The list is handed to Whisper as its *prompt* — the model conditions on it
 as if those words had just been said, and then reuses their spelling when it
 hears them. It is a strong bias, not a hard guarantee. Edits apply from the
-very next recording, and every 30-second part of a long recording gets the
-same prompt. Whisper reads at most the last 223 tokens of the prompt (about
+very next recording, and the list stays in front of Whisper for the whole
+length of a long one. Whisper reads at most the last 223 tokens of the prompt (about
 100 words), so keep the list to the terms that actually come up; beyond that
 the oldest (first) entries silently fall off. Whisper's control-token
 strings such as `<|endoftext|>` are removed from the list.
