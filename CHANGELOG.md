@@ -193,6 +193,20 @@ does it in Swift.
 
 - Enter and Esc pressed to end a recording no longer also reach the app you
   are typing in (Enter used to send the message in Slack and similar apps).
+- Two dictations in quick succession no longer leave the first transcript on
+  the clipboard: what you had copied before comes back after both. A copy that
+  timed out behind a stalled pasteboard is dropped instead of overwriting what
+  you copy later.
+- When dictation restarts itself after a stall, the recording that stalled no
+  longer blocks the hotkey or pastes late into whatever has the focus.
+- With **Keep microphone open**, a microphone that was unplugged or failed to
+  open is opened again at the next recording instead of recording nothing, a
+  recording whose microphone goes away ends with what was said, and a
+  microphone chosen during a recording is used from the next one.
+- Quitting during a model download no longer leaves the partial download on
+  disk.
+- A vocabulary with quotes or backslashes close to the size limit no longer
+  makes every Whisper or Qwen3-ASR request fail.
 
 ## [1.4.0] — 2026-11-27
 
