@@ -160,11 +160,12 @@ def _warmup_model(model, work_queue):
         return
     try:
         lang = state.source_lang
-        if lang == "auto" and getattr(model, "supports_forced_language", True):
+        if (lang == "auto" and getattr(model, "supports_forced_language", True)
+                and not getattr(model, "language_bound_to_worker", False)):
             lang = "de"
         # 0.5 s of silence satisfies FluidAudio's 0.3 s minimum and exercises
-        # both encoder and decoder paths; Nemotron streaming uses one chunk.
-        samples = 35_840 if getattr(model, "supports_streaming", False) else 8_000
+        # both encoder and decoder paths.
+        samples = 8_000
         silence = np.zeros(samples, dtype=np.float32)
         transcribe_pcm(silence, lang, lang)
         logger.info("Worker model warmup complete.")

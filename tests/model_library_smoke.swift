@@ -6,8 +6,8 @@ import Foundation
 private struct ModelLibrarySmoke {
     private static let fp16 = "whisper-turbo-fp16"
     private static let q4 = "whisper-turbo-q4"
-    private static let parakeet = "parakeet-v3"
-    private static let nemotron = "nemotron-streaming"
+    private static let parakeet = "parakeet-ultra"
+    private static let nemotron = "nemotron-unified-0.6b"
     private static let qwen = "qwen3-asr-1.7b"
 
     static func main() {
@@ -189,8 +189,8 @@ private struct ModelLibrarySmoke {
             emit(models=[model(fp16, "FP16", 1613977880),
                          model(q4, "Q4", 463665005, present=installed.exists()),
                          model("legacy", "Legacy", 463665005, location="hf-cache"),
-                         model("parakeet-v3", "Parakeet v3", 500000000),
-                         model("nemotron-streaming", "Nemotron Streaming", 650000000),
+                         model("parakeet-ultra", "Parakeet Ultra", 632162964),
+                         model("nemotron-unified-0.6b", "Nemotron Unified 0.6B", 626478903),
                          model("qwen3-asr-1.7b", "Qwen3-ASR 1.7B", 2467775902),
                          dict(model("parakeet-redux", "Parakeet Redux", 220000000, present=False),
                               available=False, availability_reason="Requires macOS 15+")])

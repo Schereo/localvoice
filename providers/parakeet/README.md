@@ -1,6 +1,6 @@
 # Parakeet Worker
 
-Optional Apple Silicon executable for offline Parakeet and Nemotron inference with FluidAudio 0.18.4. Requires Swift 6.2 or later to build. Run v3, Ultra, and Nemotron on macOS 14 or later; Redux requires macOS 15 or later.
+Optional Apple Silicon executable for offline Parakeet and Nemotron Unified inference with FluidAudio 0.18.4. Requires Swift 6.2 or later to build. Run Ultra and Nemotron Unified on macOS 14 or later; Redux requires macOS 15 or later.
 
 ## Build
 
@@ -25,17 +25,16 @@ Pass a verified, absolute directory containing `parakeet_vocab.json` and the com
 
 | Variant | Hugging Face repository | Model revision |
 | --- | --- | --- |
-| `v3` | `FluidInference/parakeet-tdt-0.6b-v3-coreml` | `7dd20fe6b1797d35f5e3307e8b1732d9a178edfe` |
 | `ultra` | `FluidInference/parakeet-ultra-coreml` | `95eaa59a39d4394f047a4dc5cce480388a60d1b6` |
 | `redux` | `FluidInference/parakeet-redux-coreml` | `8c5ef97a29cd120dc76b354b3f22b7fec3b486f9` |
 
 The worker never downloads assets. The encoder uses `.cpuAndGPU`; the preprocessor, decoder, and joint use `.cpuOnly`.
 
-For `nemotron`, pass the verified **root** of `FluidInference/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b-CoreML` at revision `a70b9d1c33594f1f4cf3f4eca9b4a0a8f44a9f59`. The worker opens `multilingual/2240ms/` under that root. This tier supplies `metadata.json`, `tokenizer.json`, and `encoder.mlmodelc/`, `decoder_joint.mlmodelc/`, `decoder.mlmodelc/`, `joint.mlmodelc/`, and `preprocessor.mlmodelc/`. FluidAudio computes mel features in Swift and does not use the compiled preprocessor. The Nemotron encoder uses `.cpuAndGPU`; the fused decoder and other components use `.cpuOnly`.
+For `nemotron-unified`, pass the verified **root** of `FluidInference/nemotron-labs-unified-asr-0.6b-coreml` at revision `bd13ddde81d3134719c520845346b3252daf3175`, and a language (`de`, `en` or `auto`, the default). The worker opens `coreml/` under that root and needs `nemotron_unified_encoder_int8.mlmodelc/`, `nemotron_unified_decoder.mlmodelc/`, `nemotron_unified_joint_decision_single_step.mlmodelc/` and `vocab.json`. FluidAudio computes mel features in Swift, decodes offline in 15 s windows merged on their overlap, keeps the decoder and joint on the CPU and runs the int8 encoder on CPU and Neural Engine. The language prompt is loaded with the encoder, so one worker serves one language.
 
 ## Protocol
 
-Start `localvoice-parakeet <v3|ultra|redux> <absolute model directory>`. After loading models once, stdout emits `{"event":"ready"}`. A startup failure instead emits an `error` event and exits nonzero.
+Start `localvoice-parakeet <ultra|redux> <absolute model directory>` or `localvoice-parakeet nemotron-unified <absolute model directory> [de|en|auto]`. After loading models once, stdout emits `{"event":"ready","binary":true}`. A startup failure instead emits an `error` event and exits nonzero.
 
 Send one newline-terminated `{"pcm":"..."}` per utterance. The payload is base64 of raw little-endian mono float32 PCM sampled at 16 kHz, at most 30 seconds. Each line receives `{"event":"result","text":"..."}` or `{"event":"error","error":"..."}`. Decoder state is fresh for each utterance; the same process handles subsequent requests until stdin closes. Stdout carries only protocol events.
 

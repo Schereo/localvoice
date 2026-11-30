@@ -99,10 +99,9 @@ class ModelStoreTests(unittest.TestCase):
             [(row["id"], row["bytes"], row["status"]) for row in rows],
             [("whisper-turbo-fp16", 1_613_977_880, "not-installed"),
              ("whisper-turbo-q4", 463_665_005, "not-installed"),
-             ("parakeet-v3", 483_105_645, "not-installed"),
              ("parakeet-ultra", 632_162_964, "not-installed"),
              ("parakeet-redux", 220_304_193, "not-installed"),
-             ("nemotron-streaming", 615_434_988, "not-installed"),
+             ("nemotron-unified-0.6b", 626_478_903, "not-installed"),
              ("qwen3-asr-1.7b", 2_467_775_902, "not-installed")],
         )
         for row in rows:
@@ -114,11 +113,11 @@ class ModelStoreTests(unittest.TestCase):
 
     def use_worker_model(self, model_id="parakeet-redux"):
         self.data = ({
-            "multilingual/2240ms/encoder.mlmodelc/weights/weight.bin": b"fake encoder weights",
-            "multilingual/2240ms/decoder_joint.mlmodelc/weights/weight.bin": b"fake fused decoder weights",
-            "multilingual/2240ms/metadata.json": b'{"chunk_mel_frames":224}',
-            "multilingual/2240ms/tokenizer.json": b"{}",
-        } if model_id == "nemotron-streaming" else {
+            "coreml/nemotron_unified_encoder_int8.mlmodelc/weights/weight.bin": b"fake encoder weights",
+            "coreml/nemotron_unified_decoder.mlmodelc/weights/weight.bin": b"fake decoder weights",
+            "coreml/metadata.json": b'{"prompt_dictionary":{"de":9}}',
+            "coreml/vocab.json": b"{}",
+        } if model_id == "nemotron-unified-0.6b" else {
             "Encoder.mlmodelc/model.mil": b"fake compiled graph",
             "Encoder.mlmodelc/weights/weight.bin": b"fake nested weights",
             "parakeet_vocab.json": b"{}",
@@ -141,8 +140,6 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_parakeet_manifest_revisions_components_and_weights(self):
         expected = {
-            "parakeet-v3": ("parakeet-tdt-0.6b-v3-coreml", "7dd20fe6b1797d35f5e3307e8b1732d9a178edfe",
-                            445187200, "e2020f323703477a5b21d7c2d282c403e371afb5962e79877e3033e73ba6f421"),
             "parakeet-ultra": ("parakeet-ultra-coreml", "95eaa59a39d4394f047a4dc5cce480388a60d1b6",
                                594211328, "315ba01f33cadbf601d43ac7f5c86208b7aa75fdaa34705c9869d5abe3521c9b"),
             "parakeet-redux": ("parakeet-redux-coreml", "8c5ef97a29cd120dc76b354b3f22b7fec3b486f9",
@@ -158,7 +155,7 @@ class ModelStoreTests(unittest.TestCase):
                 for bundle in ("Encoder", "Preprocessor", "Decoder", "JointDecisionv3"):
                     for leaf in ("analytics/coremldata.bin", "coremldata.bin", "model.mil", "weights/weight.bin"):
                         paths.add(f"{bundle}.mlmodelc/{leaf}")
-                    if model_id == "parakeet-v3" or bundle == "Preprocessor":
+                    if bundle == "Preprocessor":
                         paths.add(f"{bundle}.mlmodelc/metadata.json")
                 self.assertEqual(set(by_path), paths)
                 weight = by_path["Encoder.mlmodelc/weights/weight.bin"]
@@ -197,41 +194,40 @@ class ModelStoreTests(unittest.TestCase):
             self.assertFalse(self.status_row()["available"])
             self.mac_ver.return_value = ("14.7", (), "arm64")
             os.environ["LOCALVOICE_PARAKEET_WORKER"] = str(self.worker)
-            self.assertEqual(store.parakeet_worker_path("parakeet-v3"), self.worker)
             self.assertEqual(store.parakeet_worker_path("parakeet-ultra"), self.worker)
+            self.assertEqual(store.parakeet_worker_path("nemotron-unified-0.6b"), self.worker)
 
-    def test_nemotron_manifest_is_the_minimal_pinned_multilingual_tier(self):
-        model = store.MODELS["nemotron-streaming"]
-        self.assertEqual(model.repo, "FluidInference/Nemotron-3.5-ASR-Streaming-Multilingual-0.6b-CoreML")
-        self.assertEqual(model.revision, "a70b9d1c33594f1f4cf3f4eca9b4a0a8f44a9f59")
+    def test_nemotron_unified_manifest_is_the_offline_int8_set(self):
+        model = store.MODELS["nemotron-unified-0.6b"]
+        self.assertEqual(model.repo, "FluidInference/nemotron-labs-unified-asr-0.6b-coreml")
+        self.assertEqual(model.revision, "bd13ddde81d3134719c520845346b3252daf3175")
+        self.assertEqual(model.minimum_macos, 14)
         by_path = {asset.name: asset for asset in model.assets}
-        sizes = {"metadata.json": 3005, "tokenizer.json": 284969}
-        for bundle, coremldata_size, graph_size, weights_size in (
-            ("encoder", 573, 1010788, 565336640),
-            ("decoder_joint", 454, 15801, 48782272),
+        sizes = {"metadata.json": 4139, "vocab.json": 67489}
+        for bundle, coremldata_size, metadata_size, graph_size, weights_size in (
+            ("nemotron_unified_encoder_int8", 538, 3359, 1089283, 599537984),
+            ("nemotron_unified_decoder", 564, 3445, 13106, 18360832),
+            ("nemotron_unified_joint_decision_single_step", 560, 3262, 9613, 7384000),
         ):
             sizes.update({f"{bundle}.mlmodelc/{leaf}": size for leaf, size in (
                 ("analytics/coremldata.bin", 243),
                 ("coremldata.bin", coremldata_size),
+                ("metadata.json", metadata_size),
                 ("model.mil", graph_size),
                 ("weights/weight.bin", weights_size),
             )})
         self.assertEqual(len(by_path), len(model.assets))
         self.assertEqual({path: asset.size for path, asset in by_path.items()},
-                         {f"multilingual/2240ms/{path}": size for path, size in sizes.items()})
+                         {f"coreml/{path}": size for path, size in sizes.items()})
         for asset in model.assets:
             self.assertRegex(asset.sha256, "^[0-9a-f]{64}$")
         self.assertEqual(
-            by_path["multilingual/2240ms/encoder.mlmodelc/weights/weight.bin"].sha256,
-            "2e00be98049a22e095452c020f183d2b23728e145cc814ba031436931b4f2e8f",
-        )
-        self.assertEqual(
-            by_path["multilingual/2240ms/decoder_joint.mlmodelc/weights/weight.bin"].sha256,
-            "01f21eb747fbc53bd0ed7efebea1bf0aa655ebf2816f21d0bb6554c9b7fcfc0b",
+            by_path["coreml/nemotron_unified_encoder_int8.mlmodelc/weights/weight.bin"].sha256,
+            "1b26ffb24eec5f5c72e29bb1eb2474151a3f47d33e4a4784937f1288bca29525",
         )
 
-    def test_nemotron_explicit_download_requires_worker_and_preserves_tier(self):
-        self.use_worker_model("nemotron-streaming")
+    def test_nemotron_explicit_download_requires_worker_and_rejects_extra_bundles(self):
+        self.use_worker_model("nemotron-unified-0.6b")
         self.mac_ver.return_value = ("13.6", (), "arm64")
         with patch.object(store, "_open_https", side_effect=AssertionError("network")):
             row = self.status_row()
@@ -252,8 +248,8 @@ class ModelStoreTests(unittest.TestCase):
         for name, data in self.data.items():
             self.assertEqual((root / name).read_bytes(), data)
         self.assertEqual(store.resolve_model(self.model.id), root)
-        tier = root / "multilingual/2240ms"
-        shadow = tier / "decoder_joint_argmax.mlpackage"
+        # The repository's fp16 encoder is not part of the verified set.
+        shadow = root / "coreml/nemotron_unified_encoder.mlmodelc"
         shadow.mkdir()
         self.assertEqual(self.status_row()["status"], "not-installed")
         self.assertFalse(self.status_row()["removable"])
@@ -263,9 +259,8 @@ class ModelStoreTests(unittest.TestCase):
         self.assertTrue(self.cli("remove", self.model.id)[1][0]["removed"])
         self.assertFalse(root.exists())
 
-    def test_nemotron_hf_cache_accepts_only_the_pinned_verified_tier_without_worker(self):
-        self.use_worker_model("nemotron-streaming")
-        self.legacy_snapshot("d" * 40)
+    def test_nemotron_hf_cache_accepts_a_verified_snapshot_without_worker(self):
+        self.use_worker_model("nemotron-unified-0.6b")
         del os.environ["LOCALVOICE_PARAKEET_WORKER"]
         with patch.object(store, "_open_https", side_effect=AssertionError("network")):
             self.assertEqual(self.status_row()["status"], "not-installed")
@@ -274,7 +269,7 @@ class ModelStoreTests(unittest.TestCase):
             snapshot = self.legacy_snapshot()
             self.assertFalse(self.status_row()["available"])
             self.assertEqual(store.resolve_model(self.model.id), snapshot)
-            (snapshot / "multilingual/2240ms/tokenizer.json").unlink()
+            (snapshot / "coreml/vocab.json").unlink()
             with self.assertRaisesRegex(store.ModelStoreError, "not installed"):
                 store.resolve_model(self.model.id)
         self.assertFalse(self.app.exists())

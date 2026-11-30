@@ -804,7 +804,7 @@ def _start_recording():
     try:
         if model_id := os.environ.get("LOCALVOICE_MODEL_ID"):
             # Apply a preference at the recording boundary, including for
-            # Nemotron's streaming prompt. Never change it mid-recording.
+            # Nemotron's language prompt. Never change it mid-recording.
             state.source_lang = state.target_lang = localvoice_config.model_language(model_id)
         paused = None
         if localvoice_config.as_bool("pause-media"):

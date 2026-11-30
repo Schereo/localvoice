@@ -19,19 +19,25 @@ enum Worker {
         let handle: @Sendable (Data) async throws -> String
         do {
             let arguments = CommandLine.arguments
-            guard arguments.count == 3, arguments[2].hasPrefix("/") else {
-                throw WorkerError.message("Usage: localvoice-parakeet <v3|ultra|redux|nemotron> <absolute model directory>")
+            guard (3...4).contains(arguments.count), arguments[2].hasPrefix("/") else {
+                throw WorkerError.message(
+                    "Usage: localvoice-parakeet <ultra|redux|nemotron-unified> <absolute model directory> [de|en|auto]"
+                )
             }
             let variant = arguments[1]
             let directory = URL(fileURLWithPath: arguments[2], isDirectory: true)
-            if variant == "nemotron" {
-                let session = try await NemotronSession.load(from: directory)
-                handle = { try await session.handle(NemotronCommand.decode($0)) }
+            if variant == "nemotron-unified" {
+                let language = try DictationLanguage(argument: arguments.count == 4 ? arguments[3] : "auto")
+                let session = try await NemotronUnifiedSession.load(from: directory, language: language)
+                handle = { try await session.handle($0) }
             } else {
+                guard arguments.count == 3 else {
+                    throw WorkerError.message("Parakeet does not accept a language")
+                }
                 handle = try loadParakeet(variant: variant, directory: directory)
             }
         } catch {
-            let backend = CommandLine.arguments.dropFirst().first == "nemotron" ? "Nemotron" : "Parakeet"
+            let backend = CommandLine.arguments.dropFirst().first == "nemotron-unified" ? "Nemotron" : "Parakeet"
             try? send(.failure("\(backend) startup failed: \(error.localizedDescription)"), to: output)
             exit(EXIT_FAILURE)
         }
@@ -49,7 +55,6 @@ enum Worker {
     ) throws -> @Sendable (Data) async throws -> String {
         let version: AsrModelVersion
         switch variant {
-        case "v3": version = .v3
         case "ultra": version = .ultra
         case "redux":
             guard #available(macOS 15, *) else {
@@ -57,7 +62,7 @@ enum Worker {
             }
             version = .redux
         default:
-            throw WorkerError.message("Unknown ASR variant; expected v3, ultra, redux, or nemotron")
+            throw WorkerError.message("Unknown ASR variant; expected ultra, redux, or nemotron-unified")
         }
         // Keep the smaller components on CPU and avoid Neural Engine compilation.
         let configuration = MLModelConfiguration()

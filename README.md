@@ -17,7 +17,7 @@
 
 ## Why
 
-LocalVoice runs **Whisper Large V3 Turbo**, **Parakeet**, **Nemotron Streaming** and **Qwen3-ASR** on your Mac for free. Dictation audio and text are processed locally. The private app's Model Library contacts Hugging Face only when you request a model download, and the app looks for updates on GitHub once a day (Settings › General › Updates turns that off). Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak), with a native recording pill, automatic speech recognition, and a configurable hotkey.
+LocalVoice runs **Whisper Large V3 Turbo**, **Parakeet**, **Nemotron Unified** and **Qwen3-ASR** on your Mac for free. Dictation audio and text are processed locally. The private app's Model Library contacts Hugging Face only when you request a model download, and the app looks for updates on GitHub once a day (Settings › General › Updates turns that off). Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak), with a native recording pill, automatic speech recognition, and a configurable hotkey.
 
 ## Install
 
@@ -57,4 +57,4 @@ For the private app, disable **Launch at Login**, quit LocalVoice, and move the 
 
 ## Credits & license
 
-Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel (MIT), [MLX Whisper](https://github.com/ml-explore/mlx-examples) by Apple, [Whisper Large V3 Turbo](https://huggingface.co/mlx-community/whisper-large-v3-turbo), [mlx-qwen3-asr](https://github.com/moona3k/mlx-qwen3-asr) and [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) by Alibaba's Qwen team. MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Built on [ctrlSPEAK](https://github.com/patelnav/ctrlspeak) by Nav Patel (MIT), [MLX Whisper](https://github.com/ml-explore/mlx-examples) by Apple, [Whisper Large V3 Turbo](https://huggingface.co/mlx-community/whisper-large-v3-turbo), [mlx-qwen3-asr](https://github.com/moona3k/mlx-qwen3-asr), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) by Alibaba's Qwen team and NVIDIA's [Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and [Nemotron](https://huggingface.co/nvidia/nemotron-labs-unified-asr-0.6b) models. MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
