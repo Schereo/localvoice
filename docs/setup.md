@@ -37,7 +37,7 @@ The build downloads the pinned Silero VAD weights and Sparkle, not model weights
 
 ## Releases and Dev Releases
 
-Every push to `main` (every merged PR) runs [`.github/workflows/build.yml`](../.github/workflows/build.yml) on a GitHub-hosted Apple Silicon runner: `scripts/check.sh`, then a build with `scripts/build-dev-app.py` that is signed with the Developer ID ([`scripts/sign-app.py`](../scripts/sign-app.py)) and packed into a signed disk image, which Apple notarizes ([`scripts/notarize-app.sh`](../scripts/notarize-app.sh)); it is published as a pre-release tagged `v<VERSION>-dev.<run>`. The last ten dev releases are kept. Changes that only touch `site/`, `docs/` or Markdown files don't trigger a build. It can also be started manually from the Actions tab.
+Every push to `main` (every merged PR) runs [`.github/workflows/build.yml`](../.github/workflows/build.yml) on a GitHub-hosted Apple Silicon runner: `scripts/check.sh`, then a build with `scripts/build-dev-app.py` that is signed with the Developer ID ([`scripts/sign-app.py`](../scripts/sign-app.py)) and packed into a signed disk image, which Apple notarizes ([`scripts/notarize-app.sh`](../scripts/notarize-app.sh)); it is published as a pre-release tagged `v<VERSION>-dev.<run>`. The last ten dev releases are kept. Changes that only touch `site/`, `docs/` or Markdown files don't trigger a build. When several PRs are merged in a row, a newer push cancels the main build still running, so only the newest merge is built and published; signing and publishing are never cancelled once started. It can also be started manually from the Actions tab.
 
 To install a dev release:
 

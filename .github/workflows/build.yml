@@ -39,14 +39,14 @@ on:
 permissions:
   contents: read
 
-# Queue rather than cancel, so a release is never interrupted halfway.
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Several merges in a row build only the newest: a newer push to main cancels
+    # a main build still running. Tag builds are never cancelled.
+    concurrency:
+      group: build-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
     runs-on: macos-26
     timeout-minutes: 60
     outputs:
@@ -200,6 +200,10 @@ jobs:
   # shares a machine with pip installs or the build.
   sign:
     needs: [build, launch-check]
+    # Publishing queues instead: a release or dev feed is never left half written.
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: macos-26
     timeout-minutes: 200 # notarization can take 150 minutes, the delta patches a few more
     environment: release

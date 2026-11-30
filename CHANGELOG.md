@@ -5,7 +5,7 @@ All notable changes to LocalVoice are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Versions refer to LocalVoice itself. Up to 1.5 the dictation service was a
+Versions refer to LocalVoice itself. Up to 1.4 the dictation service was a
 patched copy of ctrlSPEAK 1.8.0 on a bundled Python runtime; since then the app
 does it in Swift.
 
