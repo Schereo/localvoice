@@ -21,8 +21,8 @@ defaults delete com.localvoice.app vocabulary          # back to the default
 Dictation reads most of these where it uses them: the language, vocabulary,
 sounds, media pause and live preview at every recording, so **a `defaults
 write` from Terminal applies from the next recording**. The hotkey, the
-microphone, standby, idle unloading, the menu bar icon and the appearance
-follow a `defaults write` at the next launch of LocalVoice (quit it from the
+microphone, standby, idle unloading, the menu bar icon, the appearance and the
+theme follow a `defaults write` at the next launch of LocalVoice (quit it from the
 menu bar and open it again); changed in Settings, they apply at once. Unknown
 keys are ignored, and an invalid value falls back to the default rather than
 breaking anything.
@@ -45,6 +45,7 @@ breaking anything.
 | `sounds` | `on` · `off` | `on` | Play the start and stop sounds of a recording |
 | `idle-unload` | `off` · minutes (`5`, `15`, `30`, `60`) | `off` | Unload the model after that long without dictation |
 | `appearance` | `system` · `light` · `dark` | `system` | Light or dark windows and pill, or follow macOS |
+| `theme` | `system` · `field` · `graphite` · `ember` · `tide` · `dusk` · `contrast` | `system` | The recording pill's surface and colours |
 
 ### `hotkey`
 
@@ -222,3 +223,22 @@ minutes unloads it after that long without a dictation, which frees about
 
 `system` (default) follows macOS. `light` and `dark` fix every LocalVoice
 window and the recording pill to that look, whatever macOS uses.
+
+### `theme`
+
+How the recording pill looks: its material, fill, edge and colours. Shape,
+size and motion are the same in every theme, and each theme has a light and a
+dark look that `appearance` picks between. **Settings › Theme** shows every
+theme drawn as the pill draws it.
+
+| Theme | Look |
+|---|---|
+| `system` (default) | The adaptive frosted glass of macOS, macOS blue |
+| `field` | Opaque matte paper and sage, the LocalVoice brand |
+| `graphite` | Opaque and flat, monochrome; only recording is red |
+| `ember` | Warm tinted glass with a glowing edge |
+| `tide` | Cool deep-sea glass, teal and coral |
+| `dusk` | A violet to plum gradient across the glass |
+| `contrast` | Opaque black or white with a strong edge |
+
+Chosen in Settings, the next pill shows it; an unknown value gives `system`.

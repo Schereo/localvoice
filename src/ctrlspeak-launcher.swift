@@ -1590,6 +1590,13 @@ func applyAppearance() {
     NSApp.appearance = AppAppearance.current.appearance
 }
 
+/// The recording pill's theme from the stored setting (Settings › Theme). The pill
+/// takes it up the next time it comes on screen.
+@MainActor
+func applyTheme() {
+    PillTheme.active = PillTheme.named(readSetting(PillTheme.key))
+}
+
 // MARK: - Menu bar
 
 /// The names of every device CoreAudio will record from, in system order.
@@ -2436,18 +2443,104 @@ private final class SettingsRow: NSView {
     }
 }
 
+/// One theme in Settings › Theme: its name and one line on the left, the pill drawn in
+/// that theme on the right. Clicking anywhere on the row chooses it.
+@MainActor
+private final class SettingsThemeRow: NSView {
+    let theme: PillTheme
+    var onChoose: ((PillTheme) -> Void)?
+    private let stage: PillStageView
+    private let check = NSImageView()
+
+    var isChosen = false {
+        didSet {
+            stage.isSelected = isChosen
+            check.isHidden = !isChosen
+            setAccessibilityValue(isChosen)
+        }
+    }
+
+    init(theme: PillTheme, separator: Bool) {
+        self.theme = theme
+        stage = PillStageView(theme: theme)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        stage.translatesAutoresizingMaskIntoConstraints = false
+
+        let name = modelLibraryLabel(theme.name, size: 13, weight: .medium)
+        check.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
+        check.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        check.contentTintColor = .controlAccentColor
+        check.isHidden = true
+        check.setAccessibilityElement(false)
+        let title = NSStackView(views: [name, check])
+        title.spacing = 5
+        title.detachesHiddenViews = true
+        let summary = NSTextField(wrappingLabelWithString: theme.summary)
+        summary.font = .systemFont(ofSize: 11.5)
+        summary.textColor = .secondaryLabelColor
+        summary.maximumNumberOfLines = 3
+        let textWidth = SettingsMetrics.cardWidth - SettingsMetrics.inset * 2 - SettingsMetrics.gap
+            - stage.intrinsicContentSize.width
+        summary.preferredMaxLayoutWidth = textWidth
+        let labels = NSStackView(views: [title, summary])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 2
+        labels.translatesAutoresizingMaskIntoConstraints = false
+
+        let rule = ModelLibrarySeparator()
+        rule.isHidden = !separator
+        for view in [rule, labels, stage] { addSubview(view) }
+        NSLayoutConstraint.activate([
+            rule.topAnchor.constraint(equalTo: topAnchor),
+            rule.leadingAnchor.constraint(equalTo: leadingAnchor, constant: SettingsMetrics.inset),
+            rule.trailingAnchor.constraint(equalTo: trailingAnchor),
+            labels.leadingAnchor.constraint(equalTo: leadingAnchor, constant: SettingsMetrics.inset),
+            labels.centerYAnchor.constraint(equalTo: centerYAnchor),
+            labels.widthAnchor.constraint(lessThanOrEqualToConstant: textWidth),
+            stage.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -SettingsMetrics.inset),
+            stage.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            stage.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
+        ])
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(theme.name)
+        setAccessibilityHelp(theme.summary)
+        setAccessibilityValue(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    // The pills inside are pictures; a click anywhere on the row is the row's.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onChoose?(theme)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onChoose?(theme)
+        return true
+    }
+}
+
 private final class SettingsDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
 /// The sections of the Settings window, in sidebar order.
 private enum SettingsPage: Int, CaseIterable {
-    case general, dictation, recording, models
+    case general, dictation, recording, theme, models
 
     var title: String {
         switch self {
         case .dictation: "Dictation"
         case .recording: "Recording"
+        case .theme: "Theme"
         case .models: "Models"
         case .general: "General"
         }
@@ -2458,6 +2551,7 @@ private enum SettingsPage: Int, CaseIterable {
         switch self {
         case .dictation: ("waveform", "waveform", .systemBlue)
         case .recording: ("record.circle.fill", "record.circle", .systemRed)
+        case .theme: ("paintpalette.fill", "paintbrush.fill", .systemPink)
         case .models: ("square.stack.3d.up.fill", "square.stack.3d.up", .systemPurple)
         case .general: ("gearshape.fill", "gearshape", .systemGray)
         }
@@ -2721,6 +2815,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private let menuBar = NSSwitch()
     private let idleUnload = NSPopUpButton()
     private let appearance = NSPopUpButton()
+    private var themeRows: [SettingsThemeRow] = []
     private let login = NSSwitch()
     private let autoUpdate = NSSwitch()
     private let updateAction = NSButton(title: "", target: nil, action: nil)
@@ -2878,12 +2973,29 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         }
         let general = card("General", generalRows)
 
+        themeRows = PillTheme.all.enumerated().map { index, theme in
+            let row = SettingsThemeRow(theme: theme, separator: index > 0)
+            row.onChoose = { [weak self] theme in self?.chooseTheme(theme) }
+            return row
+        }
+        let themeNote = NSTextField(wrappingLabelWithString:
+            "Each theme has a light and a dark look. Appearance in General picks which one the pill shows.")
+        themeNote.font = .systemFont(ofSize: 11.5)
+        themeNote.textColor = .secondaryLabelColor
+        themeNote.preferredMaxLayoutWidth = SettingsMetrics.cardWidth - SettingsMetrics.inset
+        let themes = NSStackView(views: [card("Theme", themeRows), themeNote])
+        themes.orientation = .vertical
+        themes.alignment = .leading
+        themes.spacing = 8
+        themeNote.leadingAnchor.constraint(equalTo: themes.leadingAnchor, constant: SettingsMetrics.inset).isActive = true
+
         message.isHidden = true
         message.setAccessibilityRole(.staticText)
 
         pageViews[.dictation] = makePage(.dictation, dictation)
         pageViews[.recording] = makePage(.recording, recording)
         pageViews[.general] = makePage(.general, general)
+        pageViews[.theme] = makePage(.theme, themes)
         if let models {
             addChild(models)
             pageViews[.models] = models.view
@@ -3062,6 +3174,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         sounds.state = Self.isOn("sounds", default: true) ? .on : .off
         select(readSetting("idle-unload") ?? "off", fallback: "off", on: idleUnload)
         select(AppAppearance.current.rawValue, fallback: AppAppearance.system.rawValue, on: appearance)
+        showTheme()
         refreshLive()
         updatePauseNote()
     }
@@ -3390,6 +3503,16 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         if let value = appearance.selectedItem?.representedObject as? String { save(AppAppearance.key, value) }
     }
 
+    private func chooseTheme(_ theme: PillTheme) {
+        save(PillTheme.key, theme.id)
+        showTheme()
+    }
+
+    private func showTheme() {
+        let chosen = PillTheme.named(readSetting(PillTheme.key)).id
+        for row in themeRows { row.isChosen = row.theme.id == chosen }
+    }
+
     @objc private func changeToggle(_ sender: NSSwitch) {
         if let key = sender.identifier?.rawValue { save(key, sender.state == .on ? "on" : "off") }
         if sender === pauseMedia {
@@ -3671,6 +3794,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         menuBar.installApplicationMenu()
         applyMenuVisibility()
         applyAppearance()
+        applyTheme()
         observeSettings()
         shortcuts.perform = { [weak self] command in self?.service?.handle(command) }
         if permissionsGranted {
@@ -3739,6 +3863,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 if keys.contains("menubar") { self?.applyMenuVisibility() }
                 if keys.contains(AppAppearance.key) { applyAppearance() }
+                if keys.contains(PillTheme.key) { applyTheme() }
                 if keys.contains(where: liveDictationSettings.contains) { self?.service?.settingsChanged() }
             }
         }
@@ -4404,6 +4529,15 @@ private enum SettingsPreview {
         app.setActivationPolicy(.regular)
         // The stored Appearance decides, as in the app, also when it is changed in the
         // open window; SETTINGS_PREVIEW_APPEARANCE overrides it for a snapshot.
+        applyTheme()
+        _ = NotificationCenter.default.addObserver(
+            forName: .localVoiceSettingsChanged, object: nil, queue: .main
+        ) { note in
+            let keys = note.object as? [String] ?? []
+            MainActor.assumeIsolated {
+                if keys.contains(PillTheme.key) { applyTheme() }
+            }
+        }
         if let appearance = environment["SETTINGS_PREVIEW_APPEARANCE"] {
             app.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
         } else {

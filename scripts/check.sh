@@ -33,11 +33,15 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   while read -r source; do
     [[ -z "$source" || "$source" == \#* ]] || app_sources+=("src/$source")
   done < src/app-sources.txt
-  for product in ctrlspeak-icon ctrlspeak-overlay ctrlspeak-mic; do
+  for product in ctrlspeak-icon ctrlspeak-mic; do
     xcrun swiftc -target arm64-apple-macosx15.0 \
       -module-cache-path "$BUILD/module-cache" \
       "src/$product.swift" -o "$BUILD/$product"
   done
+  # The standalone pill scripts/preview-overlay.sh drives.
+  xcrun swiftc -parse-as-library -target arm64-apple-macosx15.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    src/localvoice-theme.swift src/ctrlspeak-overlay.swift -o "$BUILD/ctrlspeak-overlay"
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
     "${app_sources[@]}" -o "$BUILD/LocalVoice"
@@ -104,8 +108,13 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   # It shows at the bottom of the screen for a few seconds.
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
-    src/ctrlspeak-overlay.swift tests/overlay_smoke.swift -o "$BUILD/overlay-smoke"
+    src/localvoice-theme.swift src/ctrlspeak-overlay.swift tests/overlay_smoke.swift -o "$BUILD/overlay-smoke"
   "$BUILD/overlay-smoke"
+  # Every pill theme: complete, legible on its own surface, found by its ID.
+  xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
+    -module-cache-path "$BUILD/module-cache" \
+    src/localvoice-theme.swift tests/theme_tests.swift -o "$BUILD/theme-tests"
+  "$BUILD/theme-tests"
   # The dictation pipeline, suite by suite: each compiles the sources it covers with the
   # shared test support and runs on its own (no microphone, keyboard or model).
   pipeline_suite() {

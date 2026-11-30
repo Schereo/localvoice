@@ -5,13 +5,17 @@ set -euo pipefail
 # Drives the pill from the current source: it is compiled into a temporary
 # directory first (a few seconds). LOCALVOICE_OVERLAY=<binary> uses an existing
 # build instead, e.g. LocalVoice.app/Contents/Helpers/ctrlspeak-overlay.
+# LOCALVOICE_THEME=<id> (system, field, graphite, ember, tide, dusk, contrast)
+# picks the pill's theme and LOCALVOICE_APPEARANCE=light|dark its look; the app
+# takes both from Settings instead.
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OVERLAY="${LOCALVOICE_OVERLAY:-}"
 if [[ -z "$OVERLAY" ]]; then
   BUILD="$(mktemp -d "${TMPDIR:-/tmp}/localvoice-overlay.XXXXXXXX")"
   trap 'rm -r "$BUILD"' EXIT
   xcrun swiftc -module-cache-path "$BUILD/module-cache" \
-    "$PROJECT_DIR/src/ctrlspeak-overlay.swift" -o "$BUILD/ctrlspeak-overlay"
+    "$PROJECT_DIR/src/localvoice-theme.swift" "$PROJECT_DIR/src/ctrlspeak-overlay.swift" \
+    -o "$BUILD/ctrlspeak-overlay"
   OVERLAY="$BUILD/ctrlspeak-overlay"
 fi
 
@@ -89,36 +93,24 @@ case "$MODE" in
     } | "$OVERLAY" standby
     ;;
 
-  permission)
+  results)
+    # One short recording per outcome, so every result pill can be checked in
+    # turn: inserted, copied, nothing heard, discarded.
     {
-      printf 'detail Microphone · Accessibility\n'
-      sleep 6
-      printf 'quit\n'
-    } | "$OVERLAY" permission
-    ;;
-
-  download)
-    TOTAL_MB=1614
-    {
-      # Start indeterminate, the way a real run looks until the repo size
-      # comes back from Hugging Face.
-      printf 'detail whisper-large-v3-turbo · starting\n'
-      sleep 1.5
-
-      for step in $(seq 0 100); do
-        awk -v step="$step" 'BEGIN { printf "progress %.4f\n", step / 100 }'
-        awk -v step="$step" -v total="$TOTAL_MB" \
-          'BEGIN { printf "detail whisper-large-v3-turbo · %d MB of 1.6 GB\n", total * step / 100 }'
-        sleep 0.05
+      for outcome in success clipboard empty cancelled; do
+        printf 'show\n'
+        for step in $(seq 0 25); do
+          awk -v step="$step" 'BEGIN { printf "level %.4f\n", 0.2 + 0.7 * (sin(step / 3.0) ^ 2) }'
+          sleep 0.04
+        done
+        printf 'state %s\n' "$outcome"
+        sleep 2.4
       done
-
-      sleep 0.5
-      printf 'quit\n'
-    } | "$OVERLAY" download
+    } | "$OVERLAY" standby
     ;;
 
   *)
-    echo "Usage: $(basename "$0") [preview|recording|start|live|permission|download]" >&2
+    echo "Usage: $(basename "$0") [preview|recording|start|live|results]" >&2
     exit 1
     ;;
 esac
