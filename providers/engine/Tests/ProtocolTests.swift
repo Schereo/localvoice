@@ -12,7 +12,7 @@ enum ProtocolTests {
         try testQwenFrames()
         testQwenRepetitions()
         try testWhisperRequests()
-        try testWhisperFrames()
+        try await testWhisperFrames()
         testWhisperRules()
         testWhisperBPE()
         testWhisperBPEAgainstReference()
@@ -256,8 +256,14 @@ enum ProtocolTests {
         expectInvalidWhisper(Data([PCMRequest.binaryQwenTag]) + qwenPayload(header: header, pcm: pcm), "Qwen tag")
     }
 
-    static func testWhisperFrames() throws {
-        let pcm = Data(count: PCMRequest.maximumPCMBytes)
+    static func testWhisperFrames() async throws {
+        // A whole utterance goes in one request: ten minutes, not the 30 seconds of the others.
+        expect(WhisperRequest.maximumSeconds == 600 && WhisperRequest.maximumPCMBytes == 38_400_000
+               && PCMRequest.maximumFrameBytes(tag: PCMRequest.binaryWhisperTag) == WhisperRequest.maximumFrameBytes
+               && PCMRequest.maximumFrameBytes(tag: PCMRequest.binaryQwenTag) < 2_000_000
+               && PCMRequest.maximumFrameBytes(tag: PCMRequest.binaryPCMTag) == 1_920_000,
+               "only Whisper takes more than 30 seconds")
+        let pcm = Data(count: WhisperRequest.maximumPCMBytes)
         let prompt = String(repeating: "Wort, ", count: 2_000)
         let header = #"{"language":"auto","prompt":"\#(prompt)"}"#
         let tag = PCMRequest.binaryWhisperTag
@@ -273,14 +279,41 @@ enum ProtocolTests {
         })
         guard case .bytes(let first)? = try reader.next() else { preconditionFailure("missing Whisper frame") }
         let request = try WhisperRequest.decode(first)
-        expect(request.samples.count == 480_000 && request.prompt == prompt && request.language == .auto,
-               "30 s Whisper frame with prompt rejected")
+        expect(request.samples.count == 9_600_000 && request.prompt == prompt && request.language == .auto,
+               "ten-minute Whisper frame with prompt rejected")
         guard case .bytes(let second)? = try reader.next() else { preconditionFailure("missing second Whisper frame") }
-        expectInvalidWhisper(second, "PCM over 30 seconds")
+        expectInvalidWhisper(second, "PCM over ten minutes")
+        do {
+            _ = try WhisperRequest.decode(second)
+        } catch {
+            expect(error.localizedDescription.contains("at most 600 seconds"), "the error must name Whisper's limit")
+        }
         try expect(reader.next() == .oversized, "oversized Whisper frame accepted")
         guard case .bytes(let json)? = try reader.next() else { preconditionFailure("lost line after a Whisper frame") }
         try expect(WhisperRequest.decode(json).language == .en, "wrong JSON request after frames")
         try expect(reader.next() == nil, "expected EOF after Whisper frames")
+
+        // The same limit as JSON: a minute passes, a sample over ten minutes does not.
+        let minute = Data(count: 60 * 16_000 * 4).base64EncodedString()
+        let line = try WhisperRequest.decode(Data(#"{"pcm":"\#(minute)","language":"de","prompt":"Qwen"}"#.utf8))
+        expect(line.samples.count == 960_000 && line.prompt == "Qwen", "a minute of Whisper audio as JSON rejected")
+        let over = (pcm + Data(count: 4)).base64EncodedString()
+        expectInvalidWhisper(Data(#"{"pcm":"\#(over)","language":"de"}"#.utf8), "JSON PCM over ten minutes")
+        // A minute is still too long for the models that take 30 seconds.
+        try expectInvalid(Data(#"{"pcm":"\#(minute)"}"#.utf8))
+        expectInvalidQwen(Data(#"{"pcm":"\#(minute)","language":"de"}"#.utf8), "a minute of Qwen audio")
+
+        // An oversized request is answered with the limit of the model being served.
+        let pipe = Pipe()
+        var served = [frame(tag: tag, payload: Data(count: WhisperRequest.maximumFrameBytes + 1)), Data()].makeIterator()
+        try await serve(output: pipe.fileHandleForWriting,
+                        reader: LineReader(limit: WhisperRequest.maximumLineBytes,
+                                           maximumSeconds: WhisperRequest.maximumSeconds,
+                                           nextChunk: { served.next() ?? Data() }),
+                        handle: { _ in .result("unreachable") })
+        try pipe.fileHandleForWriting.close()
+        let events = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        expect(events.contains("Request exceeds the limit of 600 seconds of audio"), "unclear oversize error: \(events)")
 
         // The result names the language Whisper used.
         let reply = try JSONEncoder().encode(Response.result("Hallo", language: "de"))

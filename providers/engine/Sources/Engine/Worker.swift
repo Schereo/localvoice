@@ -57,7 +57,8 @@ enum Worker {
                     let transcript = try session.transcribe(request)
                     return .result(transcript.text, language: transcript.language)
                 }
-                reader = LineReader(limit: WhisperRequest.maximumLineBytes)
+                reader = LineReader(limit: WhisperRequest.maximumLineBytes,
+                                    maximumSeconds: WhisperRequest.maximumSeconds)
                 finish = session.close
             default:
                 handle = try loadParakeet(variant: variant, directory: directory)
