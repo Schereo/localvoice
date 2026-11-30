@@ -11,6 +11,14 @@ does it in Swift.
 
 ## [Unreleased]
 
+### Added
+
+- **Settings › Theme**: seven looks for the recording pill, each with its own
+  material, edge and colours, in light and dark: System (as before, with a
+  slightly darker recording dot on light frost), Field, Graphite, Ember, Tide,
+  Dusk and High Contrast. The section draws every theme with the pill itself.
+  Config key `theme`.
+
 ### Removed
 
 - The pill's download and permission states, which nothing has shown since

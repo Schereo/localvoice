@@ -40,7 +40,7 @@ Please include:
 You never need to record to see your changes:
 
 ```bash
-./scripts/preview-overlay.sh [preview|recording|start|live|results]
+LOCALVOICE_THEME=ember ./scripts/preview-overlay.sh [preview|recording|start|live|results]
 ```
 
 compiles `src/ctrlspeak-overlay.swift` into a temporary directory and drives
@@ -48,6 +48,9 @@ that build, so it always shows your current source.
 
 The standalone pill speaks a line protocol on stdin — `state <mode>`, `level <0..1>`,
 `detail <text>`, `quit` — so you can also puppet it directly from a shell.
+`LOCALVOICE_THEME` and `LOCALVOICE_APPEARANCE=light|dark` pick its theme and look.
+A new theme is one entry in `src/localvoice-theme.swift`; Settings › Theme picks
+it up, and `tests/theme_tests.swift` checks its contrast.
 
 ## Working on dictation
 

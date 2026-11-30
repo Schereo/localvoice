@@ -7,6 +7,7 @@ localvoice-model-store.swift
 localvoice-updater.swift
 localvoice-shortcuts.swift
 localvoice-shortcut-recorder.swift
+localvoice-theme.swift
 ctrlspeak-overlay.swift
 localvoice-dictation-commands.swift
 localvoice-pipeline-support.swift

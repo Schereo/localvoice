@@ -5,13 +5,17 @@ set -euo pipefail
 # Drives the pill from the current source: it is compiled into a temporary
 # directory first (a few seconds). LOCALVOICE_OVERLAY=<binary> uses an existing
 # build instead, e.g. LocalVoice.app/Contents/Helpers/ctrlspeak-overlay.
+# LOCALVOICE_THEME=<id> (system, field, graphite, ember, tide, dusk, contrast)
+# picks the pill's theme and LOCALVOICE_APPEARANCE=light|dark its look; the app
+# takes both from Settings instead.
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OVERLAY="${LOCALVOICE_OVERLAY:-}"
 if [[ -z "$OVERLAY" ]]; then
   BUILD="$(mktemp -d "${TMPDIR:-/tmp}/localvoice-overlay.XXXXXXXX")"
   trap 'rm -r "$BUILD"' EXIT
   xcrun swiftc -module-cache-path "$BUILD/module-cache" \
-    "$PROJECT_DIR/src/ctrlspeak-overlay.swift" -o "$BUILD/ctrlspeak-overlay"
+    "$PROJECT_DIR/src/localvoice-theme.swift" "$PROJECT_DIR/src/ctrlspeak-overlay.swift" \
+    -o "$BUILD/ctrlspeak-overlay"
   OVERLAY="$BUILD/ctrlspeak-overlay"
 fi
 

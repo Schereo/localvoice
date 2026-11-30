@@ -29,21 +29,21 @@ final class RecorderHUDView: NSView {
         didSet { needsDisplay = true }
     }
 
-    // The native dictation HUD is light frost with dark ink in light mode and
-    // the inverse in dark mode. All chrome colors derive from these two.
+    /// The theme this pill draws with; nil follows `PillTheme.active`. Settings ›
+    /// Theme pins one per preview.
+    var theme: PillTheme? {
+        didSet { needsDisplay = true }
+    }
+
     private var isDarkAppearance: Bool {
         effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .aqua
     }
 
-    private var ink: NSColor {
-        isDarkAppearance ? .white : NSColor(calibratedWhite: 0.16, alpha: 1)
-    }
+    private var currentTheme: PillTheme { theme ?? PillTheme.active }
 
-    private var accent: NSColor {
-        isDarkAppearance
-            ? NSColor(calibratedRed: 0.46, green: 0.70, blue: 1, alpha: 1)
-            : NSColor(calibratedRed: 0.09, green: 0.36, blue: 0.87, alpha: 1)
-    }
+    /// Every colour comes from the theme, in the variant for this appearance.
+    private var style: PillStyle { currentTheme.style(dark: isDarkAppearance) }
+    private var ink: NSColor { style.ink }
 
     private(set) var mode: OverlayMode = .recording
     private var targetLevel: CGFloat = 0
@@ -62,7 +62,7 @@ final class RecorderHUDView: NSView {
     private var partialTranscript = ""
     private var transcriptCacheKey = ""
     private var transcriptCache: (text: NSAttributedString, lines: Int)?
-    private var rimCacheKey: (width: Int, height: Int, dark: Bool)?
+    private var rimCacheKey: (width: Int, height: Int, dark: Bool, theme: String)?
     private var rimCacheImage: NSImage?
     private static let timerFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
     private var cachedTimerSeconds: Int = -1
@@ -136,6 +136,21 @@ final class RecorderHUDView: NSView {
 
     private var modeChangedAt = Date()
 
+    // A still picture of the pill (Settings › Theme): no clock runs, every stroke
+    // is drawn in full and the timer shows this many seconds.
+    private var stillSeconds: Int?
+
+    /// Freezes the pill in `mode` for a picture of it.
+    func showStill(_ mode: OverlayMode, level: CGFloat = 0.62, seconds: Int = 7) {
+        setMode(mode)
+        stopAnimating()
+        modeChangedAt = .distantPast
+        displayedLevel = level
+        targetLevel = level
+        stillSeconds = seconds
+        needsDisplay = true
+    }
+
     // Set the moment recording stops, while the pill waits for the result in
     // full size: the dot goes grey and the timer stands still.
     private var stoppedAt: Date?
@@ -181,7 +196,7 @@ final class RecorderHUDView: NSView {
     private func fittedTranscript(width: CGFloat, maxLines: Int) -> (text: NSAttributedString, lines: Int)? {
         guard hasTranscript, width > 40 else { return nil }
 
-        let cacheKey = "\(width)|\(isDarkAppearance)|\(finalTranscript)\u{1}\(partialTranscript)"
+        let cacheKey = "\(width)|\(isDarkAppearance)|\(currentTheme.id)|\(finalTranscript)\u{1}\(partialTranscript)"
         if cacheKey == transcriptCacheKey, let cached = transcriptCache {
             return cached
         }
@@ -322,7 +337,8 @@ final class RecorderHUDView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        drawGlassRim()
+        drawSurface()
+        drawRim()
 
         let context = NSGraphicsContext.current?.cgContext
         let faded = contentAlpha < 1
@@ -348,21 +364,13 @@ final class RecorderHUDView: NSView {
         case .success:
             drawOutcomeMark(.check)
         case .empty, .failed:
-            drawResult(
-                title: RecorderHUDView.resultTitle(mode)!,
-                color: NSColor(calibratedRed: 0.95, green: 0.62, blue: 0.15, alpha: 1),
-                symbol: "exclamationmark"
-            )
+            drawResult(title: RecorderHUDView.resultTitle(mode)!, color: style.warning, symbol: "exclamationmark")
         case .cancelled:
             drawOutcomeMark(.cross)
         case .clipboard:
-            drawResult(title: RecorderHUDView.resultTitle(mode)!, color: accent, symbol: "checkmark")
+            drawResult(title: RecorderHUDView.resultTitle(mode)!, color: style.accent, symbol: "checkmark")
         case .error:
-            drawResult(
-                title: RecorderHUDView.resultTitle(mode)!,
-                color: NSColor(calibratedRed: 0.95, green: 0.62, blue: 0.15, alpha: 1),
-                symbol: "exclamationmark"
-            )
+            drawResult(title: RecorderHUDView.resultTitle(mode)!, color: style.warning, symbol: "exclamationmark")
         }
     }
 
@@ -404,9 +412,9 @@ final class RecorderHUDView: NSView {
             let pulse = (sin(phase * 0.72) + 1) / 2
             let haloRadius = 5.5 + pulse * 2.5
             let haloRect = NSRect(x: 27 - haloRadius, y: centerY - haloRadius, width: haloRadius * 2, height: haloRadius * 2)
-            NSColor(calibratedRed: 1, green: 0.25, blue: 0.30, alpha: 0.10 + pulse * 0.10).setFill()
+            style.recording.withAlphaComponent(0.10 + pulse * 0.10).setFill()
             NSBezierPath(ovalIn: haloRect).fill()
-            NSColor(calibratedRed: 1, green: 0.27, blue: 0.31, alpha: 1).setFill()
+            style.recording.setFill()
         } else {
             // Stopped: no longer recording, so no longer red.
             ink.withAlphaComponent(0.35).setFill()
@@ -419,7 +427,7 @@ final class RecorderHUDView: NSView {
         let gap: CGFloat = 16
         let dotRightEdge: CGFloat = 30
 
-        let seconds = max(0, Int((stoppedAt ?? Date()).timeIntervalSince(recordingStartedAt)))
+        let seconds = stillSeconds ?? max(0, Int((stoppedAt ?? Date()).timeIntervalSince(recordingStartedAt)))
         if seconds != cachedTimerSeconds {
             cachedTimerSeconds = seconds
             cachedTimerText = String(format: "%02d:%02d", seconds / 60, seconds % 60)
@@ -447,14 +455,50 @@ final class RecorderHUDView: NSView {
         )
     }
 
+    /// The theme's fill over the material: a faint lift on the system frost, a
+    /// tint or gradient on coloured glass, the whole surface on an opaque theme.
+    /// The capsule clips it; the effect view's layer masks to its shape.
+    private func drawSurface() {
+        let colors = style.fill
+        guard let first = colors.first else { return }
+        if colors.count == 1 {
+            first.setFill()
+            bounds.fill(using: .sourceOver)
+        } else {
+            NSGradient(colors: colors)?.draw(in: bounds, angle: style.fillAcross ? 0 : -90)
+        }
+    }
+
+    private func drawRim() {
+        switch style.rim {
+        case .glass(let color):
+            drawGlassRim(color)
+        case .line(let color, let width):
+            let radius = capsuleRadius(forHeight: bounds.height)
+            let inset = width / 2
+            let path = NSBezierPath(
+                roundedRect: bounds.insetBy(dx: inset, dy: inset),
+                xRadius: max(0, radius - inset),
+                yRadius: max(0, radius - inset)
+            )
+            path.lineWidth = width
+            color.setStroke()
+            path.stroke()
+        }
+    }
+
     // Apple's glass edge is not a uniform outline. The rim reads as the edge
     // of a curved lens: bright where it catches the light along the top,
     // nearly vanishing at the sides, with a fainter counter-glint along the
     // bottom. Layered here as a wide soft glow for thickness, a crisp
     // hairline carrying that dual-glint gradient, and a faint sheen across
-    // the upper face of the capsule.
-    private func drawGlassRim() {
-        let key = (width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()), dark: isDarkAppearance)
+    // the upper face of the capsule. White on the system frost; a theme can
+    // light it in its own colour.
+    private func drawGlassRim(_ light: NSColor) {
+        let key = (
+            width: Int(bounds.width.rounded()), height: Int(bounds.height.rounded()),
+            dark: isDarkAppearance, theme: currentTheme.id
+        )
         guard key.width > 0, key.height > 0 else { return }
 
         if rimCacheKey == nil || rimCacheKey! != key || rimCacheImage == nil {
@@ -482,9 +526,9 @@ final class RecorderHUDView: NSView {
                 NSGraphicsContext.saveGraphicsState()
                 ring(0.5, 4.0).addClip()
                 NSGradient(colorsAndLocations:
-                    (NSColor.white.withAlphaComponent(0.15), 0.0),
-                    (NSColor.white.withAlphaComponent(0.02), 0.45),
-                    (NSColor.white.withAlphaComponent(0.08), 1.0)
+                    (light.withAlphaComponent(0.15), 0.0),
+                    (light.withAlphaComponent(0.02), 0.45),
+                    (light.withAlphaComponent(0.08), 1.0)
                 )?.draw(in: rect, angle: -90)
                 NSGraphicsContext.restoreGraphicsState()
 
@@ -493,10 +537,10 @@ final class RecorderHUDView: NSView {
                 NSGraphicsContext.saveGraphicsState()
                 ring(0.5, 1.8).addClip()
                 NSGradient(colorsAndLocations:
-                    (NSColor.white.withAlphaComponent(0.62), 0.0),
-                    (NSColor.white.withAlphaComponent(0.11), 0.38),
-                    (NSColor.white.withAlphaComponent(0.05), 0.66),
-                    (NSColor.white.withAlphaComponent(0.30), 1.0)
+                    (light.withAlphaComponent(0.62), 0.0),
+                    (light.withAlphaComponent(0.11), 0.38),
+                    (light.withAlphaComponent(0.05), 0.66),
+                    (light.withAlphaComponent(0.30), 1.0)
                 )?.draw(in: rect, angle: -90)
                 NSGraphicsContext.restoreGraphicsState()
 
@@ -508,9 +552,9 @@ final class RecorderHUDView: NSView {
                     yRadius: radius - 1.5
                 ).addClip()
                 NSGradient(colorsAndLocations:
-                    (NSColor.white.withAlphaComponent(0.08), 0.0),
-                    (NSColor.white.withAlphaComponent(0.02), 0.35),
-                    (NSColor.white.withAlphaComponent(0.0), 0.55)
+                    (light.withAlphaComponent(0.08), 0.0),
+                    (light.withAlphaComponent(0.02), 0.35),
+                    (light.withAlphaComponent(0.0), 0.55)
                 )?.draw(in: rect, angle: -90)
                 NSGraphicsContext.restoreGraphicsState()
                 return true
@@ -582,9 +626,7 @@ final class RecorderHUDView: NSView {
     // waveform: inserted is a green check, discarded (Esc) a red cross.
     // Outcomes that differ from what the user expected keep their label.
     private func drawOutcomeMark(_ kind: OutcomeMark) {
-        let color = kind == .check
-            ? emphasized(NSColor(calibratedRed: 0.24, green: 0.78, blue: 0.50, alpha: 1))
-            : emphasized(NSColor(calibratedRed: 0.94, green: 0.42, blue: 0.30, alpha: 1))
+        let color = kind == .check ? style.success : style.danger
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
         let elapsed = Date().timeIntervalSince(modeChangedAt)
 
@@ -663,9 +705,8 @@ final class RecorderHUDView: NSView {
         mark.stroke()
     }
 
-    private func drawResult(title: String, color rawColor: NSColor, symbol: String) {
+    private func drawResult(title: String, color: NSColor, symbol: String) {
         let centerY = bounds.midY
-        let color = emphasized(rawColor)
         color.withAlphaComponent(0.20).setFill()
         NSBezierPath(ovalIn: NSRect(x: 17, y: centerY - 9, width: 18, height: 18)).fill()
 
@@ -720,17 +761,9 @@ final class RecorderHUDView: NSView {
             detailText,
             in: NSRect(x: textX, y: 11, width: textWidth, height: 15),
             font: RecorderHUDView.quietDetailFont,
-            color: emphasized(color),
+            color: color,
             alignment: .left
         )
-    }
-
-    /// Semantic colors tuned per appearance: darkened on light frost, where
-    /// the pastel variants lose almost all contrast.
-    private func emphasized(_ color: NSColor) -> NSColor {
-        isDarkAppearance
-            ? color
-            : color.blended(withFraction: 0.38, of: .black) ?? color
     }
 
     /// Draw one line with its cap-height block optically centred on the
@@ -890,10 +923,11 @@ final class OverlayController: NSObject {
         let visualEffect = NSVisualEffectView(
             frame: NSRect(x: margin, y: margin, width: capsuleSize.width, height: capsuleSize.height)
         )
-        // .popover adapts to the system appearance (light frost in light
-        // mode, dark in dark mode) and is opaque enough that text contrast
-        // no longer depends on whatever happens to sit behind the pill —
-        // .hudWindow is dark-only and washed out over bright windows.
+        // The theme picks the material (applyTheme). The system theme's
+        // .popover adapts to the appearance (light frost in light mode, dark
+        // in dark mode) and is opaque enough that text contrast no longer
+        // depends on whatever happens to sit behind the pill — .hudWindow is
+        // dark-only and washed out over bright windows.
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
@@ -905,14 +939,13 @@ final class OverlayController: NSObject {
         // the window server itself honours.
         visualEffect.maskImage = OverlayController.capsuleMask(size: capsuleSize)
 
-        // The frosted look comes from the material itself: a faint white lift
-        // instead of the old near-black tint, so the backdrop shows through
-        // the blur the way the native dictation HUD lets it. The rim is drawn
-        // by the HUD view as a lit glass edge instead of a flat layer border.
+        // The frosted look comes from the material itself. The HUD view paints
+        // the theme's fill over it (a faint white lift on the system frost, so
+        // the backdrop shows through the blur the way the native dictation HUD
+        // lets it) and draws the rim, clipped to this layer's capsule.
         visualEffect.wantsLayer = true
         visualEffect.layer?.cornerRadius = capsuleRadius(forHeight: capsuleSize.height)
         visualEffect.layer?.masksToBounds = true
-        visualEffect.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.07).cgColor
         effectView = visualEffect
 
         hudView = RecorderHUDView(frame: visualEffect.bounds)
@@ -929,7 +962,7 @@ final class OverlayController: NSObject {
         // of this one, whose path always matches the capsule.
         containerView.layer?.masksToBounds = false
         containerView.layer?.shadowColor = NSColor.black.cgColor
-        containerView.layer?.shadowOpacity = 0.32
+        containerView.layer?.shadowOpacity = PillTheme.active.style(dark: false).shadowOpacity
         containerView.layer?.shadowRadius = 15
         containerView.layer?.shadowOffset = CGSize(width: 0, height: -5)
         containerView.layer?.shadowPath = CGPath(
@@ -950,6 +983,7 @@ final class OverlayController: NSObject {
         panel.contentView = containerView
 
         positionPanel(panelSize: panelSize)
+        applyTheme()
 
         if embedded || launchMode == "standby" {
             // Started ahead of the hotkey: AppKit, the window and the blur
@@ -982,6 +1016,18 @@ final class OverlayController: NSObject {
             }
             if readsCommands { startReadingCommands() }
         }
+    }
+
+    /// The surface of `PillTheme.active`: its material, or none for an opaque
+    /// theme, and its shadow. The HUD view draws the fill, rim and colours itself.
+    /// Applied whenever the pill comes on screen, so a theme chosen meanwhile is
+    /// the one it shows.
+    private func applyTheme() {
+        let theme = PillTheme.active
+        theme.apply(to: effectView)
+        let dark = effectView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        containerView.layer?.shadowOpacity = theme.style(dark: dark).shadowOpacity
+        hudView.needsDisplay = true
     }
 
     /// Capsule the window server can use to clip the blur material.
@@ -1217,6 +1263,7 @@ final class OverlayController: NSObject {
     /// Put the hidden standby pill on screen as a small circle.
     private func revealSeed() {
         positionPanel(panelSize: panel.frame.size)
+        applyTheme()
         applyCapsule(capsuleRect(size: seedSize), settled: false)
         showPanel()
     }
@@ -1613,19 +1660,167 @@ final class OverlayController: NSObject {
     }
 }
 
-#if !OVERLAY_EMBEDDED
-private let _runOverlayMain: Void = MainActor.assumeIsolated {
-    let application = NSApplication.shared
-    application.setActivationPolicy(.accessory)
-    application.finishLaunching()
+/// Still pictures of the pill in one theme on a backdrop like a desktop, for Settings ›
+/// Theme. They are the pill's own views and drawing code, frozen, so a theme looks here
+/// as it does on screen; a theme added to `PillTheme.all` gets its pictures for free.
+@MainActor
+final class PillStageView: NSView {
+    /// A few states, not all of them: the recording with its waveform, the check
+    /// after inserting, and a result pill in the accent colour.
+    static let modes: [OverlayMode] = [.recording, .success, .clipboard]
+    static let padding: CGFloat = 8
+    private static let gap: CGFloat = 8
+    private static let pillHeight: CGFloat = 44
 
-    let arguments = Array(CommandLine.arguments.dropFirst())
-    // Callers still pass a language as the second argument (and after "show");
-    // the pill no longer shows one, so it is ignored.
-    let launchMode = arguments.first ?? "recording"
-    let controller = OverlayController(application: application, launchMode: launchMode)
-    withExtendedLifetime(controller) {
-        application.run()
+    let theme: PillTheme
+    private var pills: [(container: NSView, hud: RecorderHUDView)] = []
+    private let contentSize: NSSize
+
+    /// Rings the stage in the accent colour.
+    var isSelected = false {
+        didSet { updateBorder() }
+    }
+
+    init(theme: PillTheme) {
+        self.theme = theme
+        var x = PillStageView.padding
+        var frames: [(OverlayMode, NSRect)] = []
+        for mode in PillStageView.modes {
+            let probe = RecorderHUDView(frame: .zero)
+            probe.stopAnimating()
+            probe.theme = theme
+            probe.showStill(mode)
+            let size = probe.desiredSize()
+                ?? NSSize(width: PillStageView.pillHeight, height: PillStageView.pillHeight)
+            frames.append((mode, NSRect(x: x, y: PillStageView.padding, width: size.width, height: size.height)))
+            x += size.width + PillStageView.gap
+        }
+        contentSize = NSSize(
+            width: x - PillStageView.gap + PillStageView.padding,
+            height: PillStageView.pillHeight + PillStageView.padding * 2
+        )
+        super.init(frame: NSRect(origin: .zero, size: contentSize))
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.masksToBounds = true
+        setAccessibilityElement(false)
+
+        for (mode, frame) in frames {
+            let container = NSView(frame: frame)
+            container.wantsLayer = true
+            container.layer?.masksToBounds = false
+            container.layer?.shadowColor = NSColor.black.cgColor
+            container.layer?.shadowRadius = 6
+            container.layer?.shadowOffset = CGSize(width: 0, height: -2)
+            let radius = capsuleRadius(forHeight: frame.height)
+            container.layer?.shadowPath = CGPath(
+                roundedRect: container.bounds, cornerWidth: radius, cornerHeight: radius, transform: nil
+            )
+
+            // Within the window: the blur takes the stage's backdrop, as the real
+            // pill's takes the desktop.
+            let effect = NSVisualEffectView(frame: container.bounds)
+            effect.blendingMode = .withinWindow
+            theme.apply(to: effect)
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = radius
+            effect.layer?.masksToBounds = true
+            effect.autoresizingMask = [.width, .height]
+
+            let hud = RecorderHUDView(frame: effect.bounds)
+            hud.theme = theme
+            hud.showStill(mode)
+            hud.autoresizingMask = [.width, .height]
+            effect.addSubview(hud)
+            container.addSubview(effect)
+            addSubview(container)
+            pills.append((container, hud))
+        }
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize { contentSize }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private var isDark: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private func updateAppearance() {
+        let opacity = theme.style(dark: isDark).shadowOpacity
+        for pill in pills {
+            pill.container.layer?.shadowOpacity = opacity * 0.8
+            pill.hud.needsDisplay = true
+        }
+        updateBorder()
+        needsDisplay = true
+    }
+
+    private func updateBorder() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderWidth = isSelected ? 2 : 1
+            layer?.borderColor = (isSelected ? NSColor.controlAccentColor : NSColor.separatorColor).cgColor
+        }
+    }
+
+    /// Soft blobs of colour on a pale or dark wash, so glass themes have something
+    /// to blur and tint.
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = isDark
+        let (top, bottom) = dark
+            ? (NSColor(srgbRed: 0.098, green: 0.110, blue: 0.133, alpha: 1),
+               NSColor(srgbRed: 0.141, green: 0.129, blue: 0.118, alpha: 1))
+            : (NSColor(srgbRed: 0.914, green: 0.929, blue: 0.949, alpha: 1),
+               NSColor(srgbRed: 0.957, green: 0.945, blue: 0.918, alpha: 1))
+        NSGradient(starting: top, ending: bottom)?.draw(in: bounds, angle: -45)
+
+        let blobs: [(x: CGFloat, y: CGFloat, radius: CGFloat, color: NSColor)] = [
+            (0.12, 0.70, 0.30, NSColor(srgbRed: 1.00, green: dark ? 0.47 : 0.67, blue: dark ? 0.24 : 0.35,
+                                       alpha: dark ? 0.30 : 0.55)),
+            (0.55, 0.20, 0.32, NSColor(srgbRed: dark ? 0.31 : 0.35, green: dark ? 0.47 : 0.59, blue: 1.00,
+                                       alpha: dark ? 0.30 : 0.45)),
+            (0.88, 0.80, 0.28, NSColor(srgbRed: dark ? 0.31 : 0.47, green: dark ? 0.71 : 0.78, blue: dark ? 0.47 : 0.55,
+                                       alpha: dark ? 0.28 : 0.45)),
+        ]
+        for blob in blobs {
+            let center = NSPoint(x: bounds.width * blob.x, y: bounds.height * blob.y)
+            let radius = bounds.width * blob.radius
+            NSGradient(starting: blob.color, ending: blob.color.withAlphaComponent(0))?
+                .draw(fromCenter: center, radius: 0, toCenter: center, radius: radius, options: [])
+        }
+    }
+}
+
+#if !OVERLAY_EMBEDDED
+@main
+struct StandaloneOverlay {
+    @MainActor
+    static func main() {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        application.finishLaunching()
+        let environment = ProcessInfo.processInfo.environment
+        PillTheme.active = PillTheme.named(environment["LOCALVOICE_THEME"])
+        if let appearance = environment["LOCALVOICE_APPEARANCE"] {
+            application.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
+        }
+
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        // Callers still pass a language as the second argument (and after "show");
+        // the pill no longer shows one, so it is ignored.
+        let launchMode = arguments.first ?? "recording"
+        let controller = OverlayController(application: application, launchMode: launchMode)
+        withExtendedLifetime(controller) {
+            application.run()
+        }
     }
 }
 #endif
