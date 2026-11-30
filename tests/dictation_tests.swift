@@ -566,14 +566,23 @@ struct DictationTests {
             ("a wedged command is reported by the watchdog", {
                 let h = try Harness().start()
                 defer { h.stop() }
-                h.service.watchdogTimeout = 0.2
                 let wedged = DispatchSemaphore(value: 0)
                 h.service.onWedged = { wedged.signal() }
-                let unblock = DispatchSemaphore(value: 0)
-                h.insertion.onCopy = { _ in _ = unblock.wait(timeout: .now() + 3) }
-                h.service.handle(.toggle)
+                let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+                h.insertion.onCopy = { _ in
+                    entered.signal()
+                    _ = unblock.wait(timeout: .now() + 10)
+                }
+                // The recording has to run before there is speech in it: a toggle still on
+                // its way would drop the audio, and nothing would be inserted.
+                h.command(.toggle)
                 h.speak()
                 h.service.handle(.finish)
+                try expect(entered.wait(timeout: .now() + 3) == .success, "the insertion began")
+                // Only now does the watchdog get a short limit: the one command it can
+                // time out is the stuck insertion, however slowly the ones before it ran.
+                try expect(wedged.wait(timeout: .now()) == .timedOut, "reported before anything was stuck")
+                h.service.watchdogTimeout = 0.2
                 try expect(wedged.wait(timeout: .now() + 3) == .success, "reported")
                 try expectEqual(h.overlay.statuses.value.last, "error ")
                 unblock.signal()

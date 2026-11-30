@@ -87,7 +87,17 @@ final class DictationService: @unchecked Sendable {
 
     let environment: DictationEnvironment
     /// A command running longer than this is a wedge.
-    var watchdogTimeout: TimeInterval = 90
+    /// Read by the watchdog under its lock; a change applies to the command that is
+    /// running, too.
+    var watchdogTimeout: TimeInterval {
+        get { watch.withLock { watchdogLimit } }
+        set {
+            watch.withLock {
+                watchdogLimit = newValue
+                watch.broadcast()
+            }
+        }
+    }
     let segmenter: AudioSegmenter
     let jobs = JobQueue<TranscriptionJob>()
     private let commands = JobQueue<(String, () -> Void)>()
@@ -123,6 +133,7 @@ final class DictationService: @unchecked Sendable {
     // The watchdog's view of the command worker.
     private let watch = NSCondition()
     private var commandStartedAt: Date?
+    private var watchdogLimit: TimeInterval = 90
     private var commandName: String?
     private let overlay: OverlayLevels
 
@@ -291,8 +302,8 @@ final class DictationService: @unchecked Sendable {
                 continue
             }
             let elapsed = Date().timeIntervalSince(started)
-            if elapsed < watchdogTimeout {
-                _ = watch.wait(until: started.addingTimeInterval(watchdogTimeout))
+            if elapsed < watchdogLimit {
+                _ = watch.wait(until: started.addingTimeInterval(watchdogLimit))
                 continue
             }
             dictationLog.error("Watchdog: '\(commandName ?? "?")' has not finished after \(Int(elapsed)) s; "
