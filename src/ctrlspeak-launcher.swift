@@ -3687,6 +3687,10 @@ final class AppOverlay: OverlaySink, @unchecked Sendable {
 
     @MainActor
     func hide() { controller?.hideNow() }
+
+    /// Builds the hidden pill ahead of the first hotkey, so it answers within a frame.
+    @MainActor
+    func prepare() { _ = pill() }
 }
 
 // MARK: - Managed service
@@ -3806,7 +3810,6 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         applyAppearance()
         observeSettings()
         shortcuts.perform = { [weak self] command in self?.service?.handle(command) }
-        shortcuts.startWatching()
         if permissionsGranted {
             startUpdater()
             start(savedModel ?? Self.defaultModel)
@@ -4166,6 +4169,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                 self.stopService()
             }
         }
+        // At every start, as Input Monitoring may have been granted since the last one.
+        shortcuts.startWatching()
         service = dictation
         childModel = model
         permissionChecklist?.serviceDidChange()
@@ -4197,6 +4202,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         }
         runningModel = model
         readySince = ProcessInfo.processInfo.systemUptime
+        overlay.prepare()
         startUpdater()
         // Decide before the library updates, so its own "ready" note stays quiet.
         let showReady = setupCompletedThisRun || !UserDefaults.standard.bool(forKey: Self.readyShownKey)
