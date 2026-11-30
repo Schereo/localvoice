@@ -76,20 +76,23 @@ jobs:
         run: ./scripts/check.sh
 
       # The engine helper's MLX kernels (mlx.metallib) need Xcode's Metal compiler, a
-      # separate download on current Xcode releases.
-      - name: Metal toolchain
+      # separate download on current Xcode releases; whisper.cpp builds with CMake.
+      - name: Metal toolchain and CMake
         run: |
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
             xcrun -sdk macosx metal --version
           fi
+          command -v cmake || brew install cmake
+          cmake --version
 
-      # SwiftPM's build and checkouts, and the metallib, which is skipped when unchanged.
+      # SwiftPM's build and checkouts, the whisper.cpp libraries and the metallib, each
+      # skipped when unchanged. build-engine.sh pins whisper.cpp; patches/ holds its patch.
       - name: Cache engine build
         uses: actions/cache@v4
         with:
           path: build/engine
-          key: engine-${{ runner.os }}-${{ hashFiles('providers/engine/Package.swift', 'providers/engine/Package.resolved', 'providers/engine/Sources/**') }}
+          key: engine-${{ runner.os }}-${{ hashFiles('providers/engine/Package.swift', 'providers/engine/Package.resolved', 'providers/engine/Sources/**', 'providers/engine/patches/**', 'scripts/build-engine.sh') }}
 
       - name: Version
         id: version

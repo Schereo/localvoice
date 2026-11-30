@@ -21,7 +21,12 @@ let package = Package(
             dependencies: [
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Qwen3ASR", package: "speech-swift"),
+                "CWhisper",
             ]
         ),
+        // whisper.cpp is not a Swift package: scripts/build-engine.sh builds the pinned
+        // release with CMake (Metal, its shader library embedded) and points swift build
+        // at the headers and static libraries.
+        .systemLibrary(name: "CWhisper", path: "Sources/CWhisper"),
     ]
 )

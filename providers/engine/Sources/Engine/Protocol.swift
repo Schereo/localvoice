@@ -20,11 +20,16 @@ enum PCMRequest {
     static let maximumLineBytes = maximumBase64Bytes + 1024
     static let binaryPCMTag: UInt8 = 0x01
     static let binaryQwenTag: UInt8 = 0x03
-    static let binaryTags: Set<UInt8> = [binaryPCMTag, binaryQwenTag]
+    static let binaryWhisperTag: UInt8 = 0x04
+    static let binaryTags: Set<UInt8> = [binaryPCMTag, binaryQwenTag, binaryWhisperTag]
 
     /// The largest payload a binary frame with this tag may carry.
     static func maximumFrameBytes(tag: UInt8) -> Int {
-        tag == binaryQwenTag ? QwenRequest.maximumFrameBytes : maximumPCMBytes
+        switch tag {
+        case binaryQwenTag: QwenRequest.maximumFrameBytes
+        case binaryWhisperTag: WhisperRequest.maximumFrameBytes
+        default: maximumPCMBytes
+        }
     }
 
     private struct Payload: Decodable {
@@ -126,20 +131,9 @@ struct QwenRequest: Equatable {
     /// `{"language":…,"context":…}` and raw float32 PCM. JSON: `{"pcm":…,"language":…,"context":…}`.
     static func decode(_ line: Data) throws -> Self {
         if line.first == PCMRequest.binaryQwenTag {
-            let body = line.dropFirst()
-            guard body.count >= 4 else {
-                throw WorkerError.message("Qwen frame is missing its header")
-            }
-            let start = body.startIndex
-            let length = Int(UInt32(body[start])
-                | (UInt32(body[start + 1]) << 8)
-                | (UInt32(body[start + 2]) << 16)
-                | (UInt32(body[start + 3]) << 24))
-            guard length <= maximumHeaderBytes, length <= body.count - 4,
-                  let header = try? JSONDecoder().decode(Header.self, from: body[(start + 4)..<(start + 4 + length)]) else {
-                throw WorkerError.message("Expected a Qwen header with language de, en, or auto")
-            }
-            let samples = try PCMRequest.decodeRawPCM(body[(start + 4 + length)...])
+            let (header, samples) = try HeaderedFrame.split(
+                line.dropFirst(), maximumHeaderBytes: maximumHeaderBytes, as: Header.self,
+                error: "Expected a Qwen header with language de, en, or auto")
             return try make(samples, header.language, header.context)
         }
         guard let payload = try? JSONDecoder().decode(Payload.self, from: line) else {
@@ -214,6 +208,227 @@ enum QwenText {
             index += 1
         }
         return String(output)
+    }
+}
+
+/// PCM followed by a JSON header, as Qwen and Whisper frames carry it after their tag:
+/// a uint32 LE header length, the UTF-8 JSON header, then raw float32 PCM.
+enum HeaderedFrame {
+    static func split<Header: Decodable>(
+        _ body: Data, maximumHeaderBytes: Int, as: Header.Type, error: String
+    ) throws -> (Header, [Float]) {
+        guard body.count >= 4 else {
+            throw WorkerError.message(error)
+        }
+        let start = body.startIndex
+        let length = Int(UInt32(body[start])
+            | (UInt32(body[start + 1]) << 8)
+            | (UInt32(body[start + 2]) << 16)
+            | (UInt32(body[start + 3]) << 24))
+        guard length <= maximumHeaderBytes, length <= body.count - 4,
+              let header = try? JSONDecoder().decode(Header.self, from: body[(start + 4)..<(start + 4 + length)]) else {
+            throw WorkerError.message(error)
+        }
+        return (header, try PCMRequest.decodeRawPCM(body[(start + 4 + length)...]))
+    }
+}
+
+/// One Whisper request: at most 30 seconds of PCM, the language and the prompt (the
+/// vocabulary as plain text; the helper tokenizes and caps it).
+struct WhisperRequest: Equatable {
+    enum Language: String, Decodable {
+        case de, en, auto
+
+        /// Whisper's language code; nil detects German or English.
+        var code: String? {
+            self == .auto ? nil : rawValue
+        }
+    }
+
+    static let maximumPromptBytes = 16 * 1024
+    static let maximumHeaderBytes = maximumPromptBytes + 1024
+    static let maximumFrameBytes = 4 + maximumHeaderBytes + PCMRequest.maximumPCMBytes
+    static let maximumLineBytes = PCMRequest.maximumLineBytes + maximumHeaderBytes
+
+    let samples: [Float]
+    let language: Language
+    let prompt: String
+
+    private struct Header: Decodable {
+        let language: Language?
+        let prompt: String?
+    }
+
+    private struct Payload: Decodable {
+        let pcm: String?
+        let language: Language?
+        let prompt: String?
+    }
+
+    /// Binary: tag 0x04, then a uint32 LE header length, the JSON header
+    /// `{"language":…,"prompt":…}` and raw float32 PCM. JSON: `{"pcm":…,"language":…,"prompt":…}`.
+    static func decode(_ line: Data) throws -> Self {
+        if line.first == PCMRequest.binaryWhisperTag {
+            let (header, samples) = try HeaderedFrame.split(
+                line.dropFirst(), maximumHeaderBytes: maximumHeaderBytes, as: Header.self,
+                error: "Expected a Whisper header with language de, en, or auto")
+            return try make(samples, header.language, header.prompt)
+        }
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: line) else {
+            throw WorkerError.message("Expected a Whisper request with PCM and language de, en, or auto")
+        }
+        return try make(PCMRequest.decodeBase64(payload.pcm), payload.language, payload.prompt)
+    }
+
+    private static func make(_ samples: [Float], _ language: Language?, _ prompt: String?) throws -> Self {
+        guard let language else {
+            throw WorkerError.message("Whisper requests require language de, en, or auto")
+        }
+        let prompt = prompt ?? ""
+        guard prompt.utf8.count <= maximumPromptBytes else {
+            throw WorkerError.message("Whisper prompt exceeds \(maximumPromptBytes) bytes")
+        }
+        return WhisperRequest(samples: samples, language: language, prompt: prompt)
+    }
+}
+
+/// The decoding rules LocalVoice's Python Whisper backend (mlx-whisper 0.4.3 plus
+/// LocalVoice's guards) applied, as values and pure functions the protocol tests check
+/// without a model. `WhisperSession` hands the values to whisper.cpp's `whisper_full`.
+enum WhisperRules {
+    /// Whisper's fallback ladder: 0.0, 0.2, … 1.0, one sample per rung (mlx-whisper's
+    /// `transcribe()` sets no `best_of`).
+    static let temperatureIncrement: Float = 0.2
+    static let temperatures: [Float] = stride(from: 0, through: 1.0001, by: 0.2).map { Float($0) }
+    static let samplesPerTemperature = 1
+    /// openai-whisper's thresholds. whisper.cpp tests repetition inside the ladder by the
+    /// entropy of the last 32 sampled tokens, at the same 2.4 it documents as the analogue of
+    /// openai's compression-ratio threshold; the zlib ratio itself is checked on the result
+    /// (`isLooped`).
+    static let compressionRatioThreshold: Float = 2.4
+    static let entropyThreshold: Float = 2.4
+    static let logProbThreshold: Float = -1.0
+    /// A window the model scores above this as non-speech is dropped, whatever its text.
+    static let noSpeechThreshold: Float = 0.6
+    /// openai-whisper keeps the last `n_text_ctx / 2 - 1` prompt tokens (448 / 2 - 1), and
+    /// so does whisper.cpp after its <|startofprev|>.
+    static let maximumPromptTokens = 448 / 2 - 1
+
+    /// `<|endoftext|>` and the other special-token strings. The tokenizer would read them
+    /// as control tokens; the prompt is text only.
+    static func strippingSpecialTokens(_ text: String) -> String {
+        text.replacingOccurrences(of: #"<\|[^<>|]*\|>"#, with: "", options: .regularExpression)
+    }
+
+    /// The prompt tokens: openai-whisper encodes `" " + prompt.strip()`, drops nothing but
+    /// special tokens, and keeps the last tokens when the prompt is too long.
+    static func promptTokens(_ prompt: String, specialTokenBegin: Int, encode: (String) -> [Int]) -> [Int] {
+        let text = strippingSpecialTokens(prompt).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+        let tokens = encode(" " + text).filter { $0 < specialTokenBegin }
+        return Array(tokens.suffix(maximumPromptTokens))
+    }
+
+    /// German or English, whichever the model scores higher. Whisper's own ranking over 99
+    /// languages readily picks Dutch or Afrikaans for German speech.
+    static func restrictedLanguage(german: Float, english: Float) -> String {
+        german > english ? "de" : "en"
+    }
+
+    /// zlib ratio of the UTF-8 text, as openai-whisper computes it. Empty text is not a loop.
+    static func compressionRatio(_ text: String) -> Float {
+        let data = Data(text.utf8)
+        guard !data.isEmpty, let compressed = try? (data as NSData).compressed(using: .zlib),
+              compressed.length > 0 else { return 0 }
+        return Float(data.count) / Float(compressed.length)
+    }
+
+    /// A segment that still fails openai's repetition check after the whole ladder:
+    /// mlx-whisper returned the last attempt regardless, which is how loops reached the text.
+    static func isLooped(compressionRatio: Float, noSpeechProb: Float) -> Bool {
+        compressionRatio > compressionRatioThreshold && noSpeechProb <= noSpeechThreshold
+    }
+
+    /// One decoded segment: its text, time span in centiseconds and no-speech probability.
+    struct Segment: Equatable {
+        var text: String
+        var start: Int
+        var end: Int
+        var noSpeechProb: Float
+
+        var isLooped: Bool {
+            WhisperRules.isLooped(compressionRatio: WhisperRules.compressionRatio(text), noSpeechProb: noSpeechProb)
+        }
+    }
+
+    /// The transcript: segments the model scores as non-speech contribute nothing (whisper.cpp
+    /// drops them only when they are also unsure, as openai-whisper does), the rest are
+    /// trimmed and joined with single spaces.
+    static func text(of segments: [Segment]) -> String {
+        segments
+            .filter { $0.noSpeechProb <= noSpeechThreshold }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// The loudest 100 ms frame must reach this RMS (about -40 dBFS, the level LocalVoice's
+    /// recorder treats as speech without its VAD) for a request to be decoded at all.
+    static let silenceRMS: Float = 0.01
+
+    /// Whisper Large V3 Turbo never scores silence as non-speech (its no-speech probability
+    /// stays near 1e-10, in mlx-whisper too) and reads "Vielen Dank." or "Thank you." into
+    /// it. Audio without a single frame at speech level is therefore not decoded.
+    static func isSilent(_ samples: [Float], frame: Int = 1_600) -> Bool {
+        var index = 0
+        while index < samples.count {
+            let end = min(index + frame, samples.count)
+            var sum: Float = 0
+            for sample in samples[index..<end] { sum += sample * sample }
+            if (sum / Float(end - index)).squareRoot() >= silenceRMS { return false }
+            index = end
+        }
+        return true
+    }
+}
+
+/// Whisper's byte-level BPE (tiktoken's algorithm): the text is split with GPT-2's
+/// pattern, and each piece's bytes are merged pairwise, always the pair whose merged bytes
+/// have the lowest rank, which in Whisper's vocabulary is the token ID. whisper.cpp's own
+/// tokenizer matches the longest vocabulary entry instead and splits words differently
+/// (" Parakeet" as " Para|kee|t" where Whisper was trained on " Par|ake|et"), which
+/// weakens the vocabulary prompt.
+struct WhisperBPE {
+    /// Text token bytes to ID; every single byte has an entry.
+    let ranks: [[UInt8]: Int]
+
+    private static let pattern = try! NSRegularExpression(
+        pattern: #"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"#)
+
+    /// The pre-tokenized pieces, as tiktoken splits them.
+    static func pieces(_ text: String) -> [String] {
+        let range = NSRange(text.startIndex..., in: text)
+        return pattern.matches(in: text, range: range).compactMap { Range($0.range, in: text).map { String(text[$0]) } }
+    }
+
+    func encode(_ text: String) -> [Int] {
+        Self.pieces(text).flatMap { encode(piece: Array($0.utf8)) }
+    }
+
+    private func encode(piece: [UInt8]) -> [Int] {
+        if let whole = ranks[piece] { return [whole] }
+        var parts = piece.map { [$0] }
+        while parts.count > 1 {
+            var best: (index: Int, rank: Int)?
+            for index in 0..<(parts.count - 1) {
+                if let rank = ranks[parts[index] + parts[index + 1]], rank < (best?.rank ?? .max) {
+                    best = (index, rank)
+                }
+            }
+            guard let (index, _) = best else { break }
+            parts[index] += parts.remove(at: index + 1)
+        }
+        return parts.compactMap { ranks[$0] }
     }
 }
 
@@ -341,9 +556,12 @@ struct Response: Encodable {
     var text: String? = nil
     var error: String? = nil
     var binary: Bool? = nil
+    var language: String? = nil
 
     static let ready = Response(event: "ready", binary: true)
-    static func result(_ text: String) -> Self { Response(event: "result", text: text) }
+    static func result(_ text: String, language: String? = nil) -> Self {
+        Response(event: "result", text: text, language: language)
+    }
     static func failure(_ error: String) -> Self { Response(event: "error", error: error) }
 }
 
@@ -357,7 +575,7 @@ func serve(
     output: FileHandle,
     reader: LineReader = LineReader(),
     isolation: isolated (any Actor)? = #isolation,
-    handle: (Data) async throws -> String
+    handle: (Data) async throws -> Response
 ) async throws {
     var reader = reader
     try send(.ready, to: output)
@@ -367,7 +585,7 @@ func serve(
             guard case .bytes(let data) = line else {
                 throw WorkerError.message("Request exceeds the \(PCMRequest.maximumLineBytes)-byte limit")
             }
-            response = try await .result(handle(data))
+            response = try await handle(data)
         } catch {
             response = .failure(error.localizedDescription)
         }

@@ -16,15 +16,16 @@ enum Worker {
         AppLogger.mirrorsToConsole = false
         AppLogger.minimumLevel = .fault
 
-        let handle: @Sendable (Data) async throws -> String
+        let handle: @Sendable (Data) async throws -> Response
         var reader = LineReader()
+        var finish: () -> Void = {}
         do {
             let arguments = CommandLine.arguments
             // Nemotron Unified takes its language, which it loads with the encoder.
             guard arguments.count == 3 || (arguments.count == 4 && arguments[1] == "nemotron-unified"),
                   arguments[2].hasPrefix("/") else {
                 throw WorkerError.message(
-                    "Usage: localvoice-engine <ultra|redux|nemotron-unified|qwen> <absolute model directory>"
+                    "Usage: localvoice-engine <ultra|redux|nemotron-unified|qwen|whisper> <absolute model directory>"
                         + " [<Nemotron Unified language: de|en|auto>]")
             }
             let variant = arguments[1]
@@ -33,14 +34,23 @@ enum Worker {
             case "nemotron-unified":
                 let language = try DictationLanguage(argument: arguments.count == 4 ? arguments[3] : "auto")
                 let session = try await NemotronUnifiedSession.load(from: directory, language: language)
-                handle = { try await session.handle($0) }
+                handle = { try await .result(session.handle($0)) }
             case "qwen":
                 let session = try await QwenSession.load(from: directory)
                 handle = { data in
                     let request = try QwenRequest.decode(data)
-                    return try await session.transcribe(request)
+                    return try await .result(session.transcribe(request))
                 }
                 reader = LineReader(limit: QwenRequest.maximumLineBytes)
+            case "whisper":
+                let session = try WhisperSession.load(from: directory)
+                handle = { data in
+                    let request = try WhisperRequest.decode(data)
+                    let transcript = try session.transcribe(request)
+                    return .result(transcript.text, language: transcript.language)
+                }
+                reader = LineReader(limit: WhisperRequest.maximumLineBytes)
+                finish = session.close
             default:
                 handle = try loadParakeet(variant: variant, directory: directory)
             }
@@ -48,6 +58,7 @@ enum Worker {
             let backend = switch CommandLine.arguments.dropFirst().first {
             case "nemotron-unified": "Nemotron"
             case "qwen": "Qwen3-ASR"
+            case "whisper": "Whisper"
             default: "Parakeet"
             }
             try? send(.failure("\(backend) startup failed: \(error.localizedDescription)"), to: output)
@@ -56,21 +67,23 @@ enum Worker {
 
         do {
             try await serve(output: output, reader: reader, handle: handle)
+            finish()
         } catch {
             // Broken I/O ends the session. Do not try to write a second response.
+            finish()
             exit(EXIT_FAILURE)
         }
     }
 
     private static func loadParakeet(
         variant: String, directory: URL
-    ) throws -> @Sendable (Data) async throws -> String {
+    ) throws -> @Sendable (Data) async throws -> Response {
         let version: AsrModelVersion
         switch variant {
         case "ultra": version = .ultra
         case "redux": version = .redux
         default:
-            throw WorkerError.message("Unknown ASR variant; expected ultra, redux, nemotron-unified, or qwen")
+            throw WorkerError.message("Unknown ASR variant; expected ultra, redux, nemotron-unified, qwen, or whisper")
         }
         // Keep the smaller components on CPU and avoid Neural Engine compilation.
         let configuration = MLModelConfiguration()
@@ -84,7 +97,7 @@ enum Worker {
             let samples = try PCMRequest.decode(data)
             var state = try TdtDecoderState(decoderLayers: version.decoderLayers)
             let result = try await manager.transcribe(samples, decoderState: &state)
-            return result.text
+            return .result(result.text)
         }
     }
 

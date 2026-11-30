@@ -11,6 +11,10 @@ enum ProtocolTests {
         try testQwenRequests()
         try testQwenFrames()
         testQwenRepetitions()
+        try testWhisperRequests()
+        try testWhisperFrames()
+        testWhisperRules()
+        testWhisperBPE()
         try await testSession()
         print("Engine protocol tests passed")
     }
@@ -108,7 +112,7 @@ enum ProtocolTests {
             let samples = try PCMRequest.decode(data)
             calls += 1
             if calls == 2 { throw WorkerError.message("inference failed") }
-            return "\(samples[0])\n"
+            return .result("\(samples[0])\n")
         }
         try pipe.fileHandleForWriting.close()
         struct EventReply: Decodable, Equatable {
@@ -116,6 +120,7 @@ enum ProtocolTests {
             let text: String?
             let error: String?
             let binary: Bool?
+            var language: String? = nil
         }
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         let json = try output.split(separator: "\n").map {
@@ -123,6 +128,7 @@ enum ProtocolTests {
         }
         expect(json.map(\.event) == ["ready", "result", "error", "error", "result"], "wrong events")
         expect(json[0].binary == true, "ready must advertise binary support")
+        expect(json[1].language == nil, "only Whisper results name a language")
         expect(json[1] == EventReply(event: "result", text: "1.0\n", error: nil, binary: nil), "wrong result")
         expect(json[3] == EventReply(event: "error", text: nil, error: "inference failed", binary: nil), "wrong error")
         expect(json[4] == json[1] && calls == 3, "worker did not recover")
@@ -202,6 +208,167 @@ enum ProtocolTests {
         try expect(reader.next() == .oversized, "oversized Qwen frame accepted")
         try expect(reader.next() == .bytes(Data(#"{"command":"finish"}"#.utf8)), "lost line after an oversized Qwen frame")
         try expect(reader.next() == nil, "expected EOF after Qwen frames")
+    }
+
+    static func expectInvalidWhisper(_ line: Data, _ message: String) {
+        do {
+            _ = try WhisperRequest.decode(line)
+        } catch WorkerError.message {
+            return
+        } catch {
+            preconditionFailure("unexpected error for \(message): \(error)")
+        }
+        preconditionFailure("invalid Whisper request accepted: \(message)")
+    }
+
+    static func testWhisperRequests() throws {
+        let pcm = Data([0, 0, 128, 63, 0, 0, 0, 191]) // [1.0, -0.5]
+        let encoded = pcm.base64EncodedString()
+        let json = try WhisperRequest.decode(Data(
+            #"{"pcm":"\#(encoded)","language":"de","prompt":"LocalVoice, Qwen"}"#.utf8))
+        expect(json == WhisperRequest(samples: [1, -0.5], language: .de, prompt: "LocalVoice, Qwen"),
+               "wrong JSON Whisper request")
+        let noPrompt = try WhisperRequest.decode(Data(#"{"pcm":"\#(encoded)","language":"auto"}"#.utf8))
+        expect(noPrompt.prompt.isEmpty && noPrompt.language == .auto, "prompt must be optional")
+
+        let header = #"{"language":"en","prompt":"Kubernetes, Sparkle"}"#
+        let binary = try WhisperRequest.decode(Data([PCMRequest.binaryWhisperTag]) + qwenPayload(header: header, pcm: pcm))
+        expect(binary == WhisperRequest(samples: [1, -0.5], language: .en, prompt: "Kubernetes, Sparkle"),
+               "wrong binary Whisper request")
+        expect(WhisperRequest.Language.de.code == "de" && WhisperRequest.Language.en.code == "en"
+               && WhisperRequest.Language.auto.code == nil, "wrong Whisper language codes")
+
+        expectInvalidWhisper(Data(#"{"pcm":"\#(encoded)"}"#.utf8), "missing language")
+        expectInvalidWhisper(Data(#"{"pcm":"\#(encoded)","language":"nl"}"#.utf8), "unsupported language")
+        expectInvalidWhisper(Data(#"{"language":"de"}"#.utf8), "missing PCM")
+        let longPrompt = String(repeating: "a", count: WhisperRequest.maximumPromptBytes + 1)
+        expectInvalidWhisper(Data(#"{"pcm":"\#(encoded)","language":"de","prompt":"\#(longPrompt)"}"#.utf8),
+                             "oversized prompt")
+        let tag = Data([PCMRequest.binaryWhisperTag])
+        expectInvalidWhisper(tag + Data([1, 0]), "truncated header length")
+        expectInvalidWhisper(tag + littleEndian(1_000) + Data("{}".utf8), "header longer than the frame")
+        expectInvalidWhisper(tag + qwenPayload(header: #"{"language":"fr"}"#, pcm: pcm), "binary unsupported language")
+        expectInvalidWhisper(tag + qwenPayload(header: #"{"language":"de"}"#, pcm: Data()), "binary without PCM")
+        // A Qwen frame is not a Whisper request.
+        expectInvalidWhisper(Data([PCMRequest.binaryQwenTag]) + qwenPayload(header: header, pcm: pcm), "Qwen tag")
+    }
+
+    static func testWhisperFrames() throws {
+        let pcm = Data(count: PCMRequest.maximumPCMBytes)
+        let prompt = String(repeating: "Wort, ", count: 2_000)
+        let header = #"{"language":"auto","prompt":"\#(prompt)"}"#
+        let tag = PCMRequest.binaryWhisperTag
+        let full = frame(tag: tag, payload: qwenPayload(header: header, pcm: pcm))
+        let tooLong = frame(tag: tag, payload: qwenPayload(header: header, pcm: pcm + Data(count: 4)))
+        let oversized = frame(tag: tag, payload: Data(count: WhisperRequest.maximumFrameBytes + 1))
+        let stream = full + tooLong + oversized + Data(#"{"pcm":"AACAPw==","language":"en"}"#.utf8) + Data([0x0a])
+        var offset = 0
+        var reader = LineReader(limit: WhisperRequest.maximumLineBytes, nextChunk: {
+            let end = min(offset + 65_536, stream.count)
+            defer { offset = end }
+            return stream[offset..<end]
+        })
+        guard case .bytes(let first)? = try reader.next() else { preconditionFailure("missing Whisper frame") }
+        let request = try WhisperRequest.decode(first)
+        expect(request.samples.count == 480_000 && request.prompt == prompt && request.language == .auto,
+               "30 s Whisper frame with prompt rejected")
+        guard case .bytes(let second)? = try reader.next() else { preconditionFailure("missing second Whisper frame") }
+        expectInvalidWhisper(second, "PCM over 30 seconds")
+        try expect(reader.next() == .oversized, "oversized Whisper frame accepted")
+        guard case .bytes(let json)? = try reader.next() else { preconditionFailure("lost line after a Whisper frame") }
+        try expect(WhisperRequest.decode(json).language == .en, "wrong JSON request after frames")
+        try expect(reader.next() == nil, "expected EOF after Whisper frames")
+
+        // The result names the language Whisper used.
+        let reply = try JSONEncoder().encode(Response.result("Hallo", language: "de"))
+        let object = try JSONSerialization.jsonObject(with: reply) as? [String: String]
+        expect(object == ["event": "result", "text": "Hallo", "language": "de"], "wrong Whisper result event")
+    }
+
+    static func testWhisperRules() {
+        // Prompt: special-token strings stripped, a leading space as openai-whisper encodes
+        // it, special token IDs dropped, and only the newest (last) 223 tokens kept.
+        var seen: [String] = []
+        let encodeWords: (String) -> [Int] = { text in
+            seen.append(text)
+            return text.split(separator: " ").map { Int($0.dropFirst(1)) ?? 0 } + [50_257]
+        }
+        let prompt = (0..<300).map { "w\($0)" }.joined(separator: " ")
+        let tokens = WhisperRules.promptTokens("  " + prompt + " <|endoftext|><|de|> ", specialTokenBegin: 50_257,
+                                               encode: encodeWords)
+        expect(seen == [" " + prompt], "prompt must be encoded as one space plus the stripped text")
+        expect(tokens.count == WhisperRules.maximumPromptTokens && WhisperRules.maximumPromptTokens == 223,
+               "prompt must be capped at openai-whisper's 223 tokens")
+        expect(tokens.first == 300 - 223 && tokens.last == 299, "the newest tokens must survive the cap")
+        let short = WhisperRules.promptTokens("w1 w2", specialTokenBegin: 50_257, encode: encodeWords)
+        expect(short == [1, 2], "a short prompt must be kept whole")
+        expect(WhisperRules.promptTokens("<|endoftext|>", specialTokenBegin: 50_257, encode: encodeWords).isEmpty,
+               "a prompt of special tokens only must be empty")
+        expect(WhisperRules.strippingSpecialTokens("Ada<|nospeech|>, C#, <|0.00|>MLX") == "Ada, C#, MLX",
+               "special-token strings not stripped")
+
+        // Language: only German or English, whatever else the model prefers.
+        expect(WhisperRules.restrictedLanguage(german: 0.3, english: 0.1) == "de", "German not chosen")
+        expect(WhisperRules.restrictedLanguage(german: 0.02, english: 0.15) == "en", "English not chosen")
+
+        // The ladder and thresholds whisper.cpp is configured with: openai-whisper's.
+        expect(WhisperRules.temperatures.count == 6 && WhisperRules.temperatures.first == 0
+               && abs(WhisperRules.temperatures.last! - 1.0) < 1e-5, "ladder must be 0.0 … 1.0")
+        expect(zip(WhisperRules.temperatures, WhisperRules.temperatures.dropFirst())
+               .allSatisfy { abs($1 - $0 - WhisperRules.temperatureIncrement) < 1e-5 }, "ladder must step by 0.2")
+        expect(WhisperRules.samplesPerTemperature == 1, "one sample per temperature, as mlx-whisper's transcribe()")
+        expect(WhisperRules.compressionRatioThreshold == 2.4 && WhisperRules.entropyThreshold == 2.4
+               && WhisperRules.logProbThreshold == -1 && WhisperRules.noSpeechThreshold == 0.6, "openai thresholds")
+
+        // Loop repair: openai's zlib test on the result.
+        expect(WhisperRules.compressionRatio("") == 0, "empty text is not a loop")
+        let loop = String(repeating: "TN, ", count: 60)
+        expect(WhisperRules.compressionRatio(loop) > 2.4, "a loop must fail the repetition test")
+        let speech = "Bitte prüfe morgen das Update für LocalVoice und schick mir das Ergebnis."
+        expect(WhisperRules.compressionRatio(speech) < 2.4, "speech must pass the repetition test")
+        expect(WhisperRules.isLooped(compressionRatio: 2.6, noSpeechProb: 0.2), "a looped segment must be repaired")
+        expect(!WhisperRules.isLooped(compressionRatio: 2.6, noSpeechProb: 0.7), "non-speech is dropped, not repaired")
+        expect(!WhisperRules.isLooped(compressionRatio: 1.8, noSpeechProb: 0.2), "speech must not be re-decoded")
+        expect(WhisperRules.Segment(text: loop, start: 0, end: 300, noSpeechProb: 0.1).isLooped,
+               "a looped segment's text must be recognized")
+
+        // The transcript: non-speech segments dropped even when whisper.cpp kept them,
+        // the rest trimmed and joined.
+        let segments = [
+            WhisperRules.Segment(text: " Guten Morgen.", start: 0, end: 150, noSpeechProb: 0.01),
+            WhisperRules.Segment(text: " Vielen Dank.", start: 150, end: 300, noSpeechProb: 0.9),
+            WhisperRules.Segment(text: "  ", start: 300, end: 320, noSpeechProb: 0.01),
+            WhisperRules.Segment(text: " Bis später. ", start: 320, end: 500, noSpeechProb: 0.6),
+        ]
+        expect(WhisperRules.text(of: segments) == "Guten Morgen. Bis später.", "wrong Whisper transcript")
+        expect(WhisperRules.text(of: []) == "", "no segments must give empty text")
+
+        // Silence gate: about -40 dBFS in the loudest 100 ms frame.
+        expect(WhisperRules.isSilent([Float](repeating: 0, count: 16_000)), "digital silence must be silent")
+        expect(WhisperRules.isSilent((0..<16_000).map { Float($0 % 2 == 0 ? 0.005 : -0.005) }), "-46 dBFS must be silent")
+        var burst = [Float](repeating: 0, count: 16_000)
+        for index in 8_000..<9_600 { burst[index] = index % 2 == 0 ? 0.02 : -0.02 }
+        expect(!WhisperRules.isSilent(burst), "one 100 ms frame at speech level must be decoded")
+        expect(WhisperRules.isSilent([]), "no samples are silent")
+    }
+
+    static func testWhisperBPE() {
+        // tiktoken's pre-tokenizer: contractions, a leading space joins letters, digits
+        // and symbols; trailing whitespace stays apart.
+        expect(WhisperBPE.pieces(" It's 12 ok!!  zwölf") == [" It", "'s", " 12", " ok", "!!", " ", " zwölf"],
+               "wrong pre-tokenization")
+        // Merges by rank, lowest first: " Parakeet" must not become the longest match.
+        var ranks: [[UInt8]: Int] = [:]
+        for byte in UInt8.min...UInt8.max { ranks[[byte]] = 1_000 + Int(byte) }
+        let merges = [" P", " Pa", " Par", "ak", "ake", "et", " Para", "ee", "kee"]
+        for (rank, merge) in merges.enumerated() { ranks[Array(merge.utf8)] = rank }
+        let bpe = WhisperBPE(ranks: ranks)
+        let ids = bpe.encode(" Parakeet")
+        expect(ids == [ranks[Array(" Par".utf8)]!, ranks[Array("ake".utf8)]!, ranks[Array("et".utf8)]!],
+               "BPE must merge by rank, not by longest match: \(ids)")
+        expect(bpe.encode("") == [], "empty text must have no tokens")
+        let umlaut = bpe.encode("ö")
+        expect(umlaut == Array("ö".utf8).map { 1_000 + Int($0) }, "unmerged bytes must stay single-byte tokens")
     }
 
     static func testQwenRepetitions() {
