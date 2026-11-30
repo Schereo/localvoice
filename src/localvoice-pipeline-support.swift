@@ -372,6 +372,12 @@ final class ChildProcess: @unchecked Sendable {
         closePipes()
     }
 
+    /// SIGTERM, without waiting and without touching the pipes: wakes a thread that is
+    /// reading from or writing to the child, which then cleans up itself.
+    func interrupt() {
+        if isRunning { Darwin.kill(pid, SIGTERM) }
+    }
+
     /// SIGKILL: the kernel releases whatever the child held (the microphone) at once.
     /// `closing: false` leaves the pipes to the threads reading them, which close their
     /// own end at EOF (a descriptor closed under a reader could be reused meanwhile).

@@ -22,9 +22,11 @@ enum FakeEngine {
             FileHandle.standardOutput.write(data)
         }
         if mode == "ready-error" {
-            send(["event": "error", "error": "no"])
+            send(["event": "error", "error": "Missing model file at /models/x\nsecond line"])
             exit(1)
         }
+        if mode == "ready-crash" { exit(3) }
+        if mode == "slow-ready" { usleep(300_000) }
         send(["event": "ready", "binary": binary])
         let input = FileHandle.standardInput
         var buffer = Data()
@@ -85,6 +87,9 @@ enum FakeEngine {
             }
             let language = header["language"] as? String ?? ""
             switch mode {
+            case "slow":
+                usleep(400_000)
+                send(["event": "result", "text": "slow"])
             case "error":
                 send(["event": "error", "error": "bad"])
             case "garbage":
@@ -232,6 +237,98 @@ struct EngineClientTests {
                     throw TestFailure(description: "loaded")
                 } catch EngineError.loadFailed {}
                 try expect(backend.connection.processIdentifier == nil, "no helper kept")
+            }),
+            ("a startup error is logged in one bounded line, a crash with its exit status", {
+                let logged = Shared<[String]>([])
+                DictationLog.shared.sink = { _, message in logged.mutate { $0.append(message) } }
+                defer { DictationLog.shared.sink = nil }
+                let fixture = EngineFixture()
+                fixture.configure(mode: "ready-error")
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                do { try backend.load(); throw TestFailure(description: "loaded") } catch EngineError.loadFailed {}
+                try expectEqual(logged.value, ["The engine helper could not start: Missing model file at /models/x second line"])
+                try expectEqual(EngineConnection.diagnostic(String(repeating: "x", count: 1000)).count,
+                                EngineConnection.maximumDiagnostic + 1)
+                logged.value = []
+                fixture.configure(mode: "ready-crash")
+                do { try backend.load(); throw TestFailure(description: "loaded") } catch EngineError.loadFailed {}
+                try expectEqual(logged.value, ["The engine helper ended while loading (exit status 3)."])
+            }),
+            ("dropping the helper during a request ends the request, not the process's descriptors", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "slow")
+                let backend = ParakeetBackend(connection: fixture.connection("ultra"))
+                defer { backend.close() }
+                // Unload from another thread at every point of a request: before it is
+                // written, while the helper works, as the reply arrives.
+                for round in 0..<12 {
+                    try backend.load()
+                    let pid = backend.connection.processIdentifier!
+                    let outcome = Shared<String?>(nil)
+                    let started = Date()
+                    let connection = backend.connection
+                    Thread.detachNewThread {
+                        do {
+                            let frame = EngineConnection.frame(tag: 0x01, try EngineConnection.rawPCM(full(16_000, 0.1)[...]))
+                            outcome.value = "answered \(try connection.exchange(frame)["text"] as? String ?? "")"
+                        } catch { outcome.value = "\(error)" }
+                    }
+                    usleep(useconds_t(round * 40_000))
+                    backend.unload()
+                    try expect(eventually(3) { outcome.value != nil }, "round \(round): the request hangs")
+                    try expect(Date().timeIntervalSince(started) < 3, "round \(round): waited for the timeout")
+                    try expect(!isAlive(pid), "round \(round): the helper survived")
+                    // Either the reply won the race or the request failed; never a crash,
+                    // and never a reply read from the next helper.
+                    try expect(outcome.value == "answered slow" || outcome.value == "\(EngineError.exited)"
+                               || outcome.value == "\(EngineError.closed)", "round \(round): \(outcome.value ?? "")")
+                }
+                fixture.configure()
+                try expectEqual(try backend.transcribe(full(10, 0.1), language: "auto"), "10 samples", "recovers")
+            }),
+            ("closing during the load leaves no helper behind", {
+                let fixture = EngineFixture()
+                fixture.configure(mode: "slow-ready")
+                for delay in [0, 20_000, 100_000, 250_000] as [useconds_t] {
+                    let connection = fixture.connection("ultra")
+                    let outcome = Shared<String?>(nil)
+                    Thread.detachNewThread {
+                        do { try connection.load(); outcome.value = "loaded" } catch { outcome.value = "\(error)" }
+                    }
+                    usleep(delay)
+                    let pid = connection.processIdentifier
+                    connection.close()
+                    try expect(eventually(3) { outcome.value != nil }, "the load hangs")
+                    try expect(connection.processIdentifier == nil, "a helper is still registered")
+                    if let pid { try expect(eventually { !isAlive(pid) }, "the helper survived the close") }
+                    do { try connection.load(); throw TestFailure(description: "loaded after close") } catch EngineError.closed {}
+                }
+            }),
+            ("the model is verified again before every helper start, and extra arguments reach the helper", {
+                let fixture = EngineFixture()
+                let valid = Shared(true)
+                let checks = Shared(0)
+                let connection = EngineConnection(helper: fixture.helper, variant: "whisper", modelDirectory: fixture.model,
+                                                  arguments: ["ggml-model.bin", "123"], verify: {
+                    checks.mutate { $0 += 1 }
+                    if !valid.value { throw TestFailure(description: "changed on disk") }
+                })
+                let backend = ParakeetBackend(connection: connection)
+                defer { backend.close() }
+                try expectEqual(try backend.transcribe(full(10, 0.1), language: "auto"), "10 samples")
+                try expectEqual(try backend.transcribe(full(10, 0.1), language: "auto"), "10 samples")
+                try expectEqual(checks.value, 1, "once per helper, not per request")
+                try expectEqual(fixture.requests()[0]["arguments"] as? [String], ["ggml-model.bin", "123"])
+                // The file is replaced while the app runs; the helper is unloaded when idle.
+                backend.unload()
+                valid.value = false
+                do {
+                    _ = try backend.transcribe(full(10, 0.1), language: "auto")
+                    throw TestFailure(description: "a model that no longer verifies was loaded")
+                } catch EngineError.modelUnavailable {}
+                try expect(connection.processIdentifier == nil, "no helper was started")
+                try expectEqual(fixture.requests().count, 2)
             }),
             ("a missing helper or model directory is reported before anything starts", {
                 let fixture = EngineFixture()

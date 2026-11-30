@@ -60,165 +60,212 @@ extension SpeechBackend {
 }
 
 /// One helper process and the request/reply exchange with it.
+///
+/// Two locks. `io` is held for a whole load or exchange: whoever holds it owns the
+/// helper's pipes and its reply buffer, and only that owner closes the pipes. `state`
+/// guards which helper is current. Dropping a helper from another thread (unload, close)
+/// never touches a pipe that is in use: it signals the process, which ends the I/O in
+/// flight, and then waits its turn on `io` to reap it and close its pipes.
 final class EngineConnection: @unchecked Sendable {
     static let maximumSamples = 30 * dictationSampleRate
     static let maximumReply = 1024 * 1024
     static let loadTimeout: TimeInterval = 110
     static let requestTimeout: TimeInterval = 45
+    /// What of a helper's startup error reaches the log.
+    static let maximumDiagnostic = 300
+
+    /// One running helper with the bytes read from it so far; `pending` and `binary`
+    /// belong to the holder of `io`.
+    private final class Helper {
+        let process: ChildProcess
+        var pending = Data()
+        var binary = false
+        init(_ process: ChildProcess) { self.process = process }
+    }
 
     let helper: URL
     let variant: String
     let modelDirectory: URL
-    /// Extra arguments after the model directory (Nemotron Unified: the language).
+    /// Extra arguments after the model directory (Whisper: the model file's name).
     let arguments: [String]
-    private let guardLock = NSLock()
-    private var process: ChildProcess?
-    private var binary = false
-    private var pending = Data()
+    /// Runs before every helper start, not just the first: the model the store verified
+    /// when dictation began may have changed on disk before a respawn (after an idle
+    /// unload or a crash). Throwing keeps the helper from starting.
+    private let verify: (@Sendable () throws -> Void)?
+    private let io = NSRecursiveLock()
+    private let state = NSLock()
+    private var current: Helper?
     private var closed = false
 
-    init(helper: URL, variant: String, modelDirectory: URL, arguments: [String] = []) {
+    init(helper: URL, variant: String, modelDirectory: URL, arguments: [String] = [],
+         verify: (@Sendable () throws -> Void)? = nil) {
         self.helper = helper
         self.variant = variant
         self.modelDirectory = modelDirectory
         self.arguments = arguments
+        self.verify = verify
     }
 
-    var processIdentifier: pid_t? { guardLock.withLock { process?.pid } }
-    var isLoaded: Bool { guardLock.withLock { process?.isRunning ?? false } }
-    var usesBinaryFrames: Bool { guardLock.withLock { binary } }
+    var processIdentifier: pid_t? { state.withLock { current?.process.pid } }
+    var isLoaded: Bool { state.withLock { current?.process.isRunning ?? false } }
+    var usesBinaryFrames: Bool { io.withLock { state.withLock { current }?.binary ?? false } }
 
     func load() throws {
-        guardLock.lock()
-        if closed {
-            guardLock.unlock()
-            throw EngineError.closed
+        try io.withLock { _ = try loadLocked() }
+    }
+
+    /// The running helper, started if there is none (`io` held).
+    private func loadLocked() throws -> Helper {
+        let (running, stale): (Helper?, Helper?) = try state.withLock {
+            if closed { throw EngineError.closed }
+            if let current, current.process.isRunning { return (current, nil) }
+            // A helper that crashed or was killed is replaced, not mourned.
+            defer { current = nil }
+            return (nil, current)
         }
-        if let process, process.isRunning {
-            guardLock.unlock()
-            return
-        }
-        // A helper that crashed or was killed is replaced, not mourned.
-        let stale = process
-        process = nil
-        binary = false
-        pending.removeAll()
+        if let running { return running }
+        stale?.process.terminate()
         var isDirectory: ObjCBool = false
         let manager = FileManager.default
         guard helper.path.hasPrefix("/"), manager.fileExists(atPath: helper.path, isDirectory: &isDirectory),
               !isDirectory.boolValue, manager.isExecutableFile(atPath: helper.path) else {
-            guardLock.unlock()
-            stale?.terminate()
             throw EngineError.helperUnavailable
         }
         guard modelDirectory.path.hasPrefix("/"),
               manager.fileExists(atPath: modelDirectory.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            guardLock.unlock()
-            stale?.terminate()
             throw EngineError.modelUnavailable
         }
-        let started: ChildProcess
-        do {
-            started = try ChildProcess.spawn(helper.path, [variant, modelDirectory.path] + arguments)
-        } catch {
-            guardLock.unlock()
-            stale?.terminate()
-            throw EngineError.helperUnavailable
+        if let verify {
+            do { try verify() } catch {
+                dictationLog.error("The model no longer verifies; the engine helper was not started.")
+                throw EngineError.modelUnavailable
+            }
         }
-        _ = fcntl(started.input, F_SETFL, fcntl(started.input, F_GETFL) | O_NONBLOCK)
-        process = started
-        guardLock.unlock()
-        stale?.terminate()
+        // Starting and publishing in one step with the closed check: a close either
+        // finds this helper and ends it, or came first and nothing starts.
+        let started: Helper = try state.withLock {
+            if closed { throw EngineError.closed }
+            guard let process = try? ChildProcess.spawn(helper.path, [variant, modelDirectory.path] + arguments) else {
+                throw EngineError.helperUnavailable
+            }
+            _ = fcntl(process.input, F_SETFL, fcntl(process.input, F_GETFL) | O_NONBLOCK)
+            let started = Helper(process)
+            current = started
+            return started
+        }
         do {
             let ready = try readMessage(started, deadline: Date().addingTimeInterval(Self.loadTimeout))
-            guard ready["event"] as? String == "ready" else { throw EngineError.loadFailed }
-            guardLock.withLock { binary = ready["binary"] as? Bool ?? false }
+            guard ready["event"] as? String == "ready" else {
+                // Nothing of the user's has been sent yet: what the helper says about
+                // its own startup (a missing file, an unreadable model) is safe to keep.
+                if let reason = ready["error"] as? String {
+                    dictationLog.error("The engine helper could not start: \(Self.diagnostic(reason))")
+                }
+                throw EngineError.loadFailed
+            }
+            started.binary = ready["binary"] as? Bool ?? false
+            return started
         } catch {
-            discard()
-            if let error = error as? EngineError, error == .loadFailed { throw error }
+            // Still current: it ended by itself, nobody here dropped it.
+            let ownEnd = state.withLock { current === started }
+            drop(started)
+            if ownEnd, error as? EngineError == .exited, let status = started.process.exitStatus {
+                dictationLog.error("The engine helper ended while loading (\(Self.describe(exit: status))).")
+            }
+            if state.withLock({ closed }) { throw EngineError.closed }
             throw EngineError.loadFailed
         }
     }
 
-    private func readMessage(_ process: ChildProcess, deadline: Date) throws -> [String: Any] {
+    /// One line of a helper's startup error, bounded.
+    static func diagnostic(_ text: String) -> String {
+        let line = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return line.count > maximumDiagnostic ? String(line.prefix(maximumDiagnostic)) + "…" : line
+    }
+
+    static func describe(exit status: Int32) -> String {
+        let signal = status & 0x7f
+        return signal == 0 ? "exit status \((status >> 8) & 0xff)" : "signal \(signal)"
+    }
+
+    private func readMessage(_ helper: Helper, deadline: Date) throws -> [String: Any] {
         while true {
-            if let newline = pending.firstIndex(of: 0x0A) {
-                let line = pending[pending.startIndex..<newline]
-                pending.removeSubrange(pending.startIndex...newline)
+            if let newline = helper.pending.firstIndex(of: 0x0A) {
+                let line = helper.pending[helper.pending.startIndex..<newline]
+                defer { helper.pending.removeSubrange(helper.pending.startIndex...newline) }
                 guard line.count <= Self.maximumReply,
                       let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
                     throw EngineError.invalidReply
                 }
                 return message
             }
-            guard pending.count <= Self.maximumReply else { throw EngineError.invalidReply }
+            guard helper.pending.count <= Self.maximumReply else { throw EngineError.invalidReply }
             do {
-                try ChildProcess.waitFor(process.output, events: Int16(POLLIN), deadline: deadline)
+                try ChildProcess.waitFor(helper.process.output, events: Int16(POLLIN), deadline: deadline)
             } catch is ChildProcess.Timeout {
                 throw EngineError.timedOut
             }
             var chunk = [UInt8](repeating: 0, count: 65_536)
-            let count = chunk.withUnsafeMutableBytes { Darwin.read(process.output, $0.baseAddress, $0.count) }
+            let count = chunk.withUnsafeMutableBytes { Darwin.read(helper.process.output, $0.baseAddress, $0.count) }
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { throw EngineError.exited }
-            pending.append(contentsOf: chunk[0..<count])
+            helper.pending.append(contentsOf: chunk[0..<count])
         }
-    }
-
-    private func ensureProcess() throws -> ChildProcess {
-        if let process = guardLock.withLock({ process }), process.isRunning { return process }
-        // The previous helper died or was dropped after an error: a fresh one, so one
-        // stall does not break every later dictation.
-        try load()
-        guard let process = guardLock.withLock({ process }) else { throw EngineError.helperUnavailable }
-        return process
     }
 
     /// Sends one request; returns the helper's result event.
     func exchange(_ payload: Data) throws -> [String: Any] {
-        let process = try ensureProcess()
-        let reply: [String: Any]
-        do {
-            let deadline = Date().addingTimeInterval(Self.requestTimeout)
+        try io.withLock {
+            let helper = try loadLocked()
+            let reply: [String: Any]
             do {
-                try process.writeAll(payload, deadline: deadline)
-            } catch is ChildProcess.Timeout {
-                throw EngineError.timedOut
-            } catch let error as EngineError {
-                throw error
+                let deadline = Date().addingTimeInterval(Self.requestTimeout)
+                do {
+                    try helper.process.writeAll(payload, deadline: deadline)
+                } catch is ChildProcess.Timeout {
+                    throw EngineError.timedOut
+                } catch let error as EngineError {
+                    throw error
+                } catch {
+                    throw EngineError.exited
+                }
+                reply = try readMessage(helper, deadline: deadline)
             } catch {
-                throw EngineError.exited
+                // The pipe may be out of step; the next request starts a new helper.
+                drop(helper)
+                throw error
             }
-            reply = try readMessage(process, deadline: deadline)
-        } catch {
-            // The pipe may be out of step; the next request starts a new helper.
-            discard()
-            throw error
+            guard reply["event"] as? String == "result", reply["text"] is String else {
+                throw EngineError.requestFailed
+            }
+            return reply
         }
-        guard reply["event"] as? String == "result", reply["text"] is String else {
-            throw EngineError.requestFailed
-        }
-        return reply
     }
 
     /// Ensures the helper runs and reports whether it takes binary frames.
     func prepare() throws -> Bool {
-        _ = try ensureProcess()
-        return usesBinaryFrames
+        try io.withLock { try loadLocked().binary }
     }
 
+    /// Ends `helper` if it still is the current one (`io` held: its pipes are ours).
+    private func drop(_ helper: Helper) {
+        state.withLock { if current === helper { current = nil } }
+        helper.process.terminate(grace: 1)
+    }
+
+    /// Ends the helper, from any thread. An exchange in flight fails once the process
+    /// has the signal; its pipes are closed only after that exchange has let go of them.
     func discard() {
-        let old: ChildProcess? = guardLock.withLock {
-            let old = process
-            process = nil
-            pending.removeAll()
-            return old
-        }
-        old?.terminate(grace: 1)
+        guard let old = state.withLock({ () -> Helper? in
+            defer { current = nil }
+            return current
+        }) else { return }
+        old.process.interrupt()
+        io.withLock { old.process.terminate(grace: 1) }
     }
 
     func close() {
-        guardLock.withLock { closed = true }
+        state.withLock { closed = true }
         discard()
     }
 
@@ -578,18 +625,21 @@ enum SpeechBackends {
         }
     }
 
-    /// `language` is the configured language, for the one model whose helper is started
-    /// with it (Nemotron Unified).
-    static func make(model: String, directory: URL, helper: URL,
+    /// `arguments` and `verify`: see EngineConnection. `language` is the configured
+    /// language, for the one model whose helper is started with it (Nemotron Unified).
+    static func make(model: String, directory: URL, helper: URL, arguments: [String] = [],
+                     verify: (@Sendable () throws -> Void)? = nil,
                      language: @escaping () -> String = { "auto" },
                      vocabulary: @escaping () -> [String]) -> SpeechBackend? {
         guard let variant = variant(for: model) else { return nil }
         if variant == "nemotron-unified" {
             return NemotronUnifiedBackend(language: language) {
-                EngineConnection(helper: helper, variant: variant, modelDirectory: directory, arguments: [$0])
+                EngineConnection(helper: helper, variant: variant, modelDirectory: directory,
+                                 arguments: [$0], verify: verify)
             }
         }
-        let connection = EngineConnection(helper: helper, variant: variant, modelDirectory: directory)
+        let connection = EngineConnection(helper: helper, variant: variant, modelDirectory: directory,
+                                          arguments: arguments, verify: verify)
         switch variant {
         case "qwen": return PromptedBackend(connection: connection, kind: .qwen, vocabulary: vocabulary)
         case "whisper": return PromptedBackend(connection: connection, kind: .whisper, vocabulary: vocabulary)
