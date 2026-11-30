@@ -503,6 +503,9 @@ final class NemotronUnifiedBackend: SpeechBackend {
 final class PromptedBackend: SpeechBackend {
     enum Kind { case qwen, whisper }
 
+    /// The languages Qwen and Whisper are asked for; "auto" chooses among them.
+    static let languages: Set<String> = ["de", "en"]
+
     let connection: EngineConnection
     let kind: Kind
     /// Read per request, so vocabulary edits apply at once.
@@ -535,12 +538,12 @@ final class PromptedBackend: SpeechBackend {
         let reply = try connection.exchange(payload)
         let used = reply["language"] as? String
         return ((reply["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                ["de", "en"].contains(used ?? "") ? used : nil)
+                Self.languages.contains(used ?? "") ? used : nil)
     }
 
     func transcribe(_ samples: [Float], language: String) throws -> String {
         var language = language.lowercased()
-        guard ["de", "en", "auto"].contains(language) else { throw EngineError.invalidLanguage }
+        guard Self.languages.contains(language) || language == "auto" else { throw EngineError.invalidLanguage }
         guard !samples.isEmpty else { return "" }
         let words = vocabulary()
         let prompt = kind == .qwen ? TranscriptFilters.qwenContext(words) : TranscriptFilters.whisperPrompt(words)
