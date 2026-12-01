@@ -46,6 +46,7 @@ breaking anything.
 | `idle-unload` | `off` · minutes (`5`, `15`, `30`, `60`) | `off` | Unload the model after that long without dictation |
 | `appearance` | `system` · `light` · `dark` | `system` | Light or dark windows and pill, or follow macOS |
 | `theme` | `system` · `field` · `graphite` · `ember` · `tide` · `dusk` · `contrast` | `system` | The recording pill's surface and colours |
+| `pill-opacity` | `0`–`100` | `0` | How far a glass theme is filled in: `0` as the theme draws it, `100` nothing behind the pill shows through |
 
 ### `hotkey`
 
@@ -242,3 +243,10 @@ theme drawn as the pill draws it.
 | `contrast` | Opaque black or white with a strong edge |
 
 Chosen in Settings, the next pill shows it; an unknown value gives `system`.
+
+### `pill-opacity`
+
+The Opacity slider in **Settings › Theme**, from Glass (`0`, the default: the
+theme as drawn) to Solid (`100`). It lays the frost's own colour under a glass
+theme's fill, so the colours stay and less of what is behind the pill shows
+through. `field`, `graphite` and `contrast` are opaque already and ignore it.

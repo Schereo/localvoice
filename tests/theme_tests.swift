@@ -18,6 +18,7 @@ struct ThemeTests {
 
     static func main() {
         lookup()
+        opacity()
         for theme in PillTheme.all {
             for dark in [false, true] {
                 check(theme, dark: dark)
@@ -25,6 +26,19 @@ struct ThemeTests {
         }
         if failures > 0 { exit(1) }
         print("Pill themes: \(PillTheme.all.count) checked")
+    }
+
+    static func opacity() {
+        expect(PillTheme.opacity(from: nil) == 0, "no opacity setting must draw the theme as it is")
+        expect(PillTheme.opacity(from: "junk") == 0, "an unreadable opacity must draw the theme as it is")
+        expect(PillTheme.opacity(from: "nan") == 0, "a non-number must draw the theme as it is")
+        expect(PillTheme.opacity(from: " 60 ") == 0.6, "60 must be 0.6")
+        expect(PillTheme.opacity(from: "100") == 1, "100 must be solid")
+        expect(PillTheme.opacity(from: "250") == 1, "above 100 must stay solid")
+        expect(PillTheme.opacity(from: "-5") == 0, "below 0 must stay as the theme draws it")
+        for dark in [false, true] {
+            expect(rgba(PillTheme.frost(dark: dark)).a > 0.999, "the frost the glass is filled in with must be opaque")
+        }
     }
 
     static func lookup() {
@@ -55,7 +69,9 @@ struct ThemeTests {
 
         // The surface each fill stop makes. Glass sits on the system frost, whose real
         // colour depends on the desktop behind it; these greys are its usual look.
-        let frost: RGBA = dark ? RGBA(r: 0.19, g: 0.19, b: 0.20, a: 1) : RGBA(r: 0.93, g: 0.93, b: 0.93, a: 1)
+        // The same colour Settings › Theme › Opacity fills the glass in with, so these
+        // checks hold at every opacity.
+        let frost = rgba(PillTheme.frost(dark: dark))
         let surfaces = style.fill.map { stop -> RGBA in
             theme.material == nil ? rgba(stop) : rgba(stop).over(frost)
         }

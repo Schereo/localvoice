@@ -41,6 +41,12 @@ final class RecorderHUDView: NSView {
 
     private var currentTheme: PillTheme { theme ?? PillTheme.active }
 
+    /// How far the glass is filled in, 0 to 1; nil follows `PillTheme.activeOpacity`.
+    /// Settings › Theme sets it on its previews while the slider moves.
+    var opacity: CGFloat? {
+        didSet { needsDisplay = true }
+    }
+
     /// Every colour comes from the theme, in the variant for this appearance.
     private var style: PillStyle { currentTheme.style(dark: isDarkAppearance) }
     private var ink: NSColor { style.ink }
@@ -459,6 +465,13 @@ final class RecorderHUDView: NSView {
     /// tint or gradient on coloured glass, the whole surface on an opaque theme.
     /// The capsule clips it; the effect view's layer masks to its shape.
     private func drawSurface() {
+        // Raising the opacity lays the frost's own colour under a glass theme's fill,
+        // up to a pill nothing shows through. An opaque theme covers it anyway.
+        let opacity = min(max(self.opacity ?? PillTheme.activeOpacity, 0), 1)
+        if !currentTheme.isOpaque, opacity > 0 {
+            PillTheme.frost(dark: isDarkAppearance).withAlphaComponent(opacity).setFill()
+            bounds.fill(using: .sourceOver)
+        }
         let colors = style.fill
         guard let first = colors.first else { return }
         if colors.count == 1 {
@@ -1681,6 +1694,11 @@ final class PillStageView: NSView {
         didSet { updateBorder() }
     }
 
+    /// The opacity the pictures show, while Settings › Theme's slider moves.
+    var opacity: CGFloat = 0 {
+        didSet { for pill in pills { pill.hud.opacity = opacity } }
+    }
+
     init(theme: PillTheme) {
         self.theme = theme
         var x = PillStageView.padding
@@ -1729,6 +1747,7 @@ final class PillStageView: NSView {
 
             let hud = RecorderHUDView(frame: effect.bounds)
             hud.theme = theme
+            hud.opacity = 0
             hud.showStill(mode)
             hud.autoresizingMask = [.width, .height]
             effect.addSubview(hud)
@@ -1809,6 +1828,7 @@ struct StandaloneOverlay {
         application.finishLaunching()
         let environment = ProcessInfo.processInfo.environment
         PillTheme.active = PillTheme.named(environment["LOCALVOICE_THEME"])
+        PillTheme.activeOpacity = PillTheme.opacity(from: environment["LOCALVOICE_OPACITY"])
         if let appearance = environment["LOCALVOICE_APPEARANCE"] {
             application.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
         }

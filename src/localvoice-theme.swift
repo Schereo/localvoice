@@ -70,6 +70,32 @@ extension PillTheme {
     /// The theme the pill draws with. The app sets it from the stored setting, the
     /// standalone pill (scripts/preview-overlay.sh) from LOCALVOICE_THEME.
     @MainActor static var active: PillTheme = all[0]
+
+    /// The user defaults key of Settings › Theme › Opacity: 0 to 100.
+    static let opacityKey = "pill-opacity"
+
+    /// How far a glass theme is filled in, from 0 (as the theme draws it) to 1
+    /// (nothing behind shows through), from the stored value; 0 for none or junk.
+    static func opacity(from stored: String?) -> CGFloat {
+        guard let stored, let value = Double(stored.trimmingCharacters(in: .whitespaces)), value.isFinite else {
+            return 0
+        }
+        return CGFloat(min(max(value, 0), 100) / 100)
+    }
+
+    /// The opacity the pill draws with, set beside `active`.
+    @MainActor static var activeOpacity: CGFloat = 0
+
+    /// The system frost's usual colour. As the opacity rises it is laid under a glass
+    /// theme's fill, so a fully opaque pill keeps the look the glass had over a plain
+    /// backdrop. tests/theme_tests.swift checks every theme's colours against it.
+    static func frost(dark: Bool) -> NSColor {
+        dark ? NSColor(srgbRed: 0.19, green: 0.19, blue: 0.20, alpha: 1)
+            : NSColor(srgbRed: 0.93, green: 0.93, blue: 0.93, alpha: 1)
+    }
+
+    /// No material behind it: the theme covers the pill on its own.
+    var isOpaque: Bool { material == nil }
 }
 
 // MARK: - The themes

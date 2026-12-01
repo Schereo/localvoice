@@ -6,8 +6,9 @@ set -euo pipefail
 # directory first (a few seconds). LOCALVOICE_OVERLAY=<binary> uses an existing
 # build instead, e.g. LocalVoice.app/Contents/Helpers/ctrlspeak-overlay.
 # LOCALVOICE_THEME=<id> (system, field, graphite, ember, tide, dusk, contrast)
-# picks the pill's theme and LOCALVOICE_APPEARANCE=light|dark its look; the app
-# takes both from Settings instead.
+# picks the pill's theme, LOCALVOICE_OPACITY=0..100 how far its glass is filled
+# in, and LOCALVOICE_APPEARANCE=light|dark its look; the app takes them from
+# Settings instead.
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OVERLAY="${LOCALVOICE_OVERLAY:-}"
 if [[ -z "$OVERLAY" ]]; then

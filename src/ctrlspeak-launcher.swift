@@ -1595,6 +1595,7 @@ func applyAppearance() {
 @MainActor
 func applyTheme() {
     PillTheme.active = PillTheme.named(readSetting(PillTheme.key))
+    PillTheme.activeOpacity = PillTheme.opacity(from: readSetting(PillTheme.opacityKey))
 }
 
 // MARK: - Menu bar
@@ -2460,6 +2461,11 @@ private final class SettingsThemeRow: NSView {
         }
     }
 
+    var opacity: CGFloat {
+        get { stage.opacity }
+        set { stage.opacity = newValue }
+    }
+
     init(theme: PillTheme, separator: Bool) {
         self.theme = theme
         stage = PillStageView(theme: theme)
@@ -2816,6 +2822,9 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private let idleUnload = NSPopUpButton()
     private let appearance = NSPopUpButton()
     private var themeRows: [SettingsThemeRow] = []
+    private let opacitySlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+    private var opacityRow: SettingsRow?
+    private static let opacityHelp = "How much of what is behind the glass shows through."
     private let login = NSSwitch()
     private let autoUpdate = NSSwitch()
     private let updateAction = NSButton(title: "", target: nil, action: nil)
@@ -2973,21 +2982,26 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         }
         let general = card("General", generalRows)
 
-        themeRows = PillTheme.all.enumerated().map { index, theme in
-            let row = SettingsThemeRow(theme: theme, separator: index > 0)
+        themeRows = PillTheme.all.map { theme in
+            let row = SettingsThemeRow(theme: theme, separator: true)
             row.onChoose = { [weak self] theme in self?.chooseTheme(theme) }
             return row
         }
-        let themeNote = NSTextField(wrappingLabelWithString:
-            "Each theme has a light and a dark look. Appearance in General picks which one the pill shows.")
-        themeNote.font = .systemFont(ofSize: 11.5)
-        themeNote.textColor = .secondaryLabelColor
-        themeNote.preferredMaxLayoutWidth = SettingsMetrics.cardWidth - SettingsMetrics.inset
-        let themes = NSStackView(views: [card("Theme", themeRows), themeNote])
-        themes.orientation = .vertical
-        themes.alignment = .leading
-        themes.spacing = 8
-        themeNote.leadingAnchor.constraint(equalTo: themes.leadingAnchor, constant: SettingsMetrics.inset).isActive = true
+        opacitySlider.controlSize = .small
+        opacitySlider.isContinuous = true
+        opacitySlider.target = self
+        opacitySlider.action = #selector(changeOpacity)
+        opacitySlider.setAccessibilityLabel("Opacity")
+        opacitySlider.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        let glass = modelLibraryLabel("Glass", size: 11, color: .secondaryLabelColor)
+        let solid = modelLibraryLabel("Solid", size: 11, color: .secondaryLabelColor)
+        let opacityControl = NSStackView(views: [glass, opacitySlider, solid])
+        opacityControl.spacing = 8
+        let opacityRow = SettingsRow(
+            symbol: "drop.halffull", fallback: "circle.lefthalf.filled", tint: .systemTeal, title: "Opacity",
+            detail: Self.opacityHelp, accessory: opacityControl, separator: false)
+        self.opacityRow = opacityRow
+        let themes = card("Theme", [opacityRow] + themeRows)
 
         message.isHidden = true
         message.setAccessibilityRole(.staticText)
@@ -3508,9 +3522,28 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         showTheme()
     }
 
+    @objc private func changeOpacity() {
+        let value = opacitySlider.doubleValue.rounded()
+        // The pictures follow the slider at once; the pill takes it up when it next shows.
+        for row in themeRows { row.opacity = CGFloat(value / 100) }
+        save(PillTheme.opacityKey, String(Int(value)))
+    }
+
     private func showTheme() {
-        let chosen = PillTheme.named(readSetting(PillTheme.key)).id
-        for row in themeRows { row.isChosen = row.theme.id == chosen }
+        let chosen = PillTheme.named(readSetting(PillTheme.key))
+        let opacity = PillTheme.opacity(from: readSetting(PillTheme.opacityKey))
+        for row in themeRows {
+            row.isChosen = row.theme.id == chosen.id
+            row.opacity = opacity
+        }
+        opacitySlider.doubleValue = Double(opacity * 100)
+        // An opaque theme has no glass to fill in.
+        opacitySlider.isEnabled = !chosen.isOpaque
+        let detail = chosen.isOpaque ? "\(chosen.name) is solid already." : Self.opacityHelp
+        if opacityRow?.detail.stringValue != detail {
+            opacityRow?.setDetail(detail)
+            opacitySlider.setAccessibilityHelp(detail)
+        }
     }
 
     @objc private func changeToggle(_ sender: NSSwitch) {
@@ -3863,7 +3896,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 if keys.contains("menubar") { self?.applyMenuVisibility() }
                 if keys.contains(AppAppearance.key) { applyAppearance() }
-                if keys.contains(PillTheme.key) { applyTheme() }
+                if keys.contains(PillTheme.key) || keys.contains(PillTheme.opacityKey) { applyTheme() }
                 if keys.contains(where: liveDictationSettings.contains) { self?.service?.settingsChanged() }
             }
         }
@@ -4535,7 +4568,7 @@ private enum SettingsPreview {
         ) { note in
             let keys = note.object as? [String] ?? []
             MainActor.assumeIsolated {
-                if keys.contains(PillTheme.key) { applyTheme() }
+                if keys.contains(PillTheme.key) || keys.contains(PillTheme.opacityKey) { applyTheme() }
             }
         }
         if let appearance = environment["SETTINGS_PREVIEW_APPEARANCE"] {

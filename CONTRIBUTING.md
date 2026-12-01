@@ -48,7 +48,8 @@ that build, so it always shows your current source.
 
 The standalone pill speaks a line protocol on stdin — `state <mode>`, `level <0..1>`,
 `detail <text>`, `quit` — so you can also puppet it directly from a shell.
-`LOCALVOICE_THEME` and `LOCALVOICE_APPEARANCE=light|dark` pick its theme and look.
+`LOCALVOICE_THEME`, `LOCALVOICE_OPACITY=0..100` and `LOCALVOICE_APPEARANCE=light|dark`
+pick its theme, opacity and look.
 A new theme is one entry in `src/localvoice-theme.swift`; Settings › Theme picks
 it up, and `tests/theme_tests.swift` checks its contrast.
 
