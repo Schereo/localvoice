@@ -71,31 +71,64 @@ extension PillTheme {
     /// standalone pill (scripts/preview-overlay.sh) from LOCALVOICE_THEME.
     @MainActor static var active: PillTheme = all[0]
 
-    /// The user defaults key of Settings › Theme › Opacity: 0 to 100.
+    /// The user defaults key of Settings › Theme › Opacity: 0 to 100. Unset, every
+    /// theme draws at its own opacity; set, the value holds for every theme.
     static let opacityKey = "pill-opacity"
 
-    /// How far a glass theme is filled in, from 0 (as the theme draws it) to 1
-    /// (nothing behind shows through), from the stored value; 0 for none or junk.
-    static func opacity(from stored: String?) -> CGFloat {
+    /// The stored opacity, 0 (see-through) to 1 (solid); nil for none or junk.
+    static func opacity(from stored: String?) -> CGFloat? {
         guard let stored, let value = Double(stored.trimmingCharacters(in: .whitespaces)), value.isFinite else {
-            return 0
+            return nil
         }
         return CGFloat(min(max(value, 0), 100) / 100)
     }
 
-    /// The opacity the pill draws with, set beside `active`.
-    @MainActor static var activeOpacity: CGFloat = 0
+    /// The opacity the pill draws every theme with, or nil for each theme's own.
+    @MainActor static var activeOpacity: CGFloat?
 
-    /// The system frost's usual colour. As the opacity rises it is laid under a glass
-    /// theme's fill, so a fully opaque pill keeps the look the glass had over a plain
-    /// backdrop. tests/theme_tests.swift checks every theme's colours against it.
+    /// At the see-through end a theme keeps this much of its surface, so its colour
+    /// still shows on the glass.
+    static let leastOpacity: CGFloat = 0.12
+
+    /// The system frost's usual colour: what glass themes are designed over, so their
+    /// solid surface is their fill laid over it. tests/theme_tests.swift checks every
+    /// theme's colours against it.
     static func frost(dark: Bool) -> NSColor {
         dark ? NSColor(srgbRed: 0.19, green: 0.19, blue: 0.20, alpha: 1)
             : NSColor(srgbRed: 0.93, green: 0.93, blue: 0.93, alpha: 1)
     }
 
-    /// No material behind it: the theme covers the pill on its own.
+    /// Designed without a material: at its own opacity the theme covers the pill.
     var isOpaque: Bool { material == nil }
+
+    /// The surface this theme draws at full opacity, in `dark` or light: a glass
+    /// theme's fill laid over the frost, an opaque theme's fill as it is. Every stop
+    /// is opaque; the pill draws them with the opacity's alpha.
+    func solidFill(dark: Bool) -> [NSColor] {
+        let style = style(dark: dark)
+        guard !isOpaque else { return style.fill }
+        let frost = PillTheme.frost(dark: dark).usingColorSpace(.sRGB) ?? PillTheme.frost(dark: dark)
+        return style.fill.map { stop in
+            let color = stop.usingColorSpace(.sRGB) ?? stop
+            let a = color.alphaComponent
+            return NSColor(
+                srgbRed: color.redComponent * a + frost.redComponent * (1 - a),
+                green: color.greenComponent * a + frost.greenComponent * (1 - a),
+                blue: color.blueComponent * a + frost.blueComponent * (1 - a),
+                alpha: 1
+            )
+        }
+    }
+
+    /// The opacity this theme is designed at: 1 for an opaque one, about its fill's
+    /// alpha for a tinted glass one, 0 for the system frost's faint lift.
+    func designOpacity(dark: Bool) -> CGFloat {
+        guard !isOpaque else { return 1 }
+        let fill = style(dark: dark).fill
+        let alpha = fill.map { ($0.usingColorSpace(.sRGB) ?? $0).alphaComponent }.reduce(0, +)
+            / CGFloat(max(fill.count, 1))
+        return min(max((alpha - PillTheme.leastOpacity) / (1 - PillTheme.leastOpacity), 0), 1)
+    }
 }
 
 // MARK: - The themes
@@ -284,15 +317,11 @@ extension PillTheme {
 }
 
 extension PillTheme {
-    /// Puts this theme's material behind a pill. An opaque theme switches the blur off;
-    /// its fill covers the pill anyway.
+    /// Puts this theme's material behind a pill. An opaque theme gets the system
+    /// frost too: below full opacity it shows through.
     @MainActor
     func apply(to effectView: NSVisualEffectView) {
-        if let material {
-            effectView.material = material
-            effectView.state = .active
-        } else {
-            effectView.state = .inactive
-        }
+        effectView.material = material ?? .popover
+        effectView.state = .active
     }
 }

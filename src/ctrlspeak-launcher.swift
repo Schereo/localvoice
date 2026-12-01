@@ -2461,7 +2461,7 @@ private final class SettingsThemeRow: NSView {
         }
     }
 
-    var opacity: CGFloat {
+    var opacity: RecorderHUDView.Opacity {
         get { stage.opacity }
         set { stage.opacity = newValue }
     }
@@ -2824,7 +2824,8 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private var themeRows: [SettingsThemeRow] = []
     private let opacitySlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
     private var opacityRow: SettingsRow?
-    private static let opacityHelp = "How much of what is behind the glass shows through."
+    private let opacityReset = NSButton(title: "Reset", target: nil, action: nil)
+    private static let opacityHelp = "How much shows through, in every theme."
     private let login = NSSwitch()
     private let autoUpdate = NSSwitch()
     private let updateAction = NSButton(title: "", target: nil, action: nil)
@@ -2995,11 +2996,20 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         opacitySlider.widthAnchor.constraint(equalToConstant: 160).isActive = true
         let glass = modelLibraryLabel("Glass", size: 11, color: .secondaryLabelColor)
         let solid = modelLibraryLabel("Solid", size: 11, color: .secondaryLabelColor)
-        let opacityControl = NSStackView(views: [glass, opacitySlider, solid])
+        // Back to each theme's own opacity; shown only once the slider has set one.
+        opacityReset.bezelStyle = .push
+        opacityReset.controlSize = .small
+        opacityReset.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        opacityReset.target = self
+        opacityReset.action = #selector(resetOpacity)
+        opacityReset.setAccessibilityLabel("Reset Opacity to Each Theme's Own")
+        opacityReset.isHidden = true
+        let opacityControl = NSStackView(views: [opacityReset, glass, opacitySlider, solid])
         opacityControl.spacing = 8
+        opacityControl.detachesHiddenViews = true
         let opacityRow = SettingsRow(
             symbol: "drop.halffull", fallback: "circle.lefthalf.filled", tint: .systemTeal, title: "Opacity",
-            detail: Self.opacityHelp, accessory: opacityControl, separator: false)
+            detail: Self.opacityHelp, accessory: opacityControl, reserve: 330, separator: false)
         self.opacityRow = opacityRow
         let themes = card("Theme", [opacityRow] + themeRows)
 
@@ -3525,25 +3535,27 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     @objc private func changeOpacity() {
         let value = opacitySlider.doubleValue.rounded()
         // The pictures follow the slider at once; the pill takes it up when it next shows.
-        for row in themeRows { row.opacity = CGFloat(value / 100) }
+        for row in themeRows { row.opacity = .value(CGFloat(value / 100)) }
+        opacityReset.isHidden = false
         save(PillTheme.opacityKey, String(Int(value)))
+    }
+
+    @objc private func resetOpacity() {
+        save(PillTheme.opacityKey, "")
+        showTheme()
     }
 
     private func showTheme() {
         let chosen = PillTheme.named(readSetting(PillTheme.key))
-        let opacity = PillTheme.opacity(from: readSetting(PillTheme.opacityKey))
+        let stored = PillTheme.opacity(from: readSetting(PillTheme.opacityKey))
         for row in themeRows {
             row.isChosen = row.theme.id == chosen.id
-            row.opacity = opacity
+            row.opacity = stored.map { .value($0) } ?? .design
         }
-        opacitySlider.doubleValue = Double(opacity * 100)
-        // An opaque theme has no glass to fill in.
-        opacitySlider.isEnabled = !chosen.isOpaque
-        let detail = chosen.isOpaque ? "\(chosen.name) is solid already." : Self.opacityHelp
-        if opacityRow?.detail.stringValue != detail {
-            opacityRow?.setDetail(detail)
-            opacitySlider.setAccessibilityHelp(detail)
-        }
+        // Unset, the slider shows where the chosen theme sits on its own.
+        let dark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        opacitySlider.doubleValue = Double((stored ?? chosen.designOpacity(dark: dark)) * 100)
+        opacityReset.isHidden = stored == nil
     }
 
     @objc private func changeToggle(_ sender: NSSwitch) {

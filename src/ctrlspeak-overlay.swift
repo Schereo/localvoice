@@ -41,9 +41,17 @@ final class RecorderHUDView: NSView {
 
     private var currentTheme: PillTheme { theme ?? PillTheme.active }
 
-    /// How far the glass is filled in, 0 to 1; nil follows `PillTheme.activeOpacity`.
-    /// Settings › Theme sets it on its previews while the slider moves.
-    var opacity: CGFloat? {
+    enum Opacity: Equatable {
+        /// `PillTheme.activeOpacity`, or the theme's own when that is unset.
+        case active
+        /// The theme as designed.
+        case design
+        /// 0 (see-through) to 1 (solid).
+        case value(CGFloat)
+    }
+
+    /// How solid the surface is. Settings › Theme sets it on its previews.
+    var opacity: Opacity = .active {
         didSet { needsDisplay = true }
     }
 
@@ -464,15 +472,33 @@ final class RecorderHUDView: NSView {
     /// The theme's fill over the material: a faint lift on the system frost, a
     /// tint or gradient on coloured glass, the whole surface on an opaque theme.
     /// The capsule clips it; the effect view's layer masks to its shape.
+    /// The theme's surface over the material, at the opacity in use. At the theme's
+    /// own opacity it is exactly the designed fill; above it the solid surface is laid
+    /// over that fill, up to a pill nothing shows through; below it the fill fades to
+    /// a trace of its colour on the glass.
     private func drawSurface() {
-        // Raising the opacity lays the frost's own colour under a glass theme's fill,
-        // up to a pill nothing shows through. An opaque theme covers it anyway.
-        let opacity = min(max(self.opacity ?? PillTheme.activeOpacity, 0), 1)
-        if !currentTheme.isOpaque, opacity > 0 {
-            PillTheme.frost(dark: isDarkAppearance).withAlphaComponent(opacity).setFill()
-            bounds.fill(using: .sourceOver)
+        let dark = isDarkAppearance
+        let design = currentTheme.designOpacity(dark: dark)
+        let opacity: CGFloat = switch self.opacity {
+        case .active: PillTheme.activeOpacity ?? design
+        case .design: design
+        case let .value(value): value
         }
-        let colors = style.fill
+        let wanted = min(max(opacity, 0), 1)
+        if wanted >= design {
+            fill(style.fill)
+            let toSolid = design < 1 ? (wanted - design) / (1 - design) : 0
+            if toSolid > 0 {
+                fill(currentTheme.solidFill(dark: dark).map { $0.withAlphaComponent(toSolid) })
+            }
+        } else {
+            let least = PillTheme.leastOpacity
+            let scale = (least + (1 - least) * wanted) / (least + (1 - least) * design)
+            fill(style.fill.map { $0.withAlphaComponent($0.alphaComponent * scale) })
+        }
+    }
+
+    private func fill(_ colors: [NSColor]) {
         guard let first = colors.first else { return }
         if colors.count == 1 {
             first.setFill()
@@ -1694,8 +1720,8 @@ final class PillStageView: NSView {
         didSet { updateBorder() }
     }
 
-    /// The opacity the pictures show, while Settings › Theme's slider moves.
-    var opacity: CGFloat = 0 {
+    /// The opacity the pictures show: each theme's own, or the slider's value.
+    var opacity: RecorderHUDView.Opacity = .design {
         didSet { for pill in pills { pill.hud.opacity = opacity } }
     }
 
@@ -1747,7 +1773,7 @@ final class PillStageView: NSView {
 
             let hud = RecorderHUDView(frame: effect.bounds)
             hud.theme = theme
-            hud.opacity = 0
+            hud.opacity = .design
             hud.showStill(mode)
             hud.autoresizingMask = [.width, .height]
             effect.addSubview(hud)

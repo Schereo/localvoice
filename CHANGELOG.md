@@ -13,9 +13,10 @@ does it in Swift.
 
 ### Added
 
-- **Settings › Theme › Opacity**: a slider from Glass to Solid that fills in
-  the glass themes (System, Ember, Tide, Dusk), up to a pill nothing shows
-  through. The previews follow it as it moves. Config key `pill-opacity`.
+- **Settings › Theme › Opacity**: a slider from Glass to Solid for every
+  theme, from a trace of its colour on the glass to a pill nothing shows
+  through. Untouched, each theme keeps its own opacity; Reset goes back to
+  that. The previews follow the slider as it moves. Config key `pill-opacity`.
 - **Settings › Theme**: seven looks for the recording pill, each with its own
   material, edge and colours, in light and dark: System (as before, with a
   slightly darker recording dot on light frost), Field, Graphite, Ember, Tide,
