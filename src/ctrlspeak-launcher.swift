@@ -2824,7 +2824,9 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private var themeRows: [SettingsThemeRow] = []
     private let opacitySlider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
     private var opacityRow: SettingsRow?
-    private let opacityReset = NSButton(title: "Reset", target: nil, action: nil)
+    private let opacityReset = NSButton(
+        image: NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: nil) ?? NSImage(),
+        target: nil, action: nil)
     private static let opacityHelp = "How much shows through, in every theme."
     private let login = NSSwitch()
     private let autoUpdate = NSSwitch()
@@ -2996,20 +2998,22 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         opacitySlider.widthAnchor.constraint(equalToConstant: 160).isActive = true
         let glass = modelLibraryLabel("Glass", size: 11, color: .secondaryLabelColor)
         let solid = modelLibraryLabel("Solid", size: 11, color: .secondaryLabelColor)
-        // Back to each theme's own opacity; shown only once the slider has set one.
-        opacityReset.bezelStyle = .push
-        opacityReset.controlSize = .small
-        opacityReset.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        // A small round arrow beside the slider: back to each theme's own opacity.
+        // Greyed out while that is what the pill uses.
+        opacityReset.isBordered = false
+        opacityReset.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        opacityReset.contentTintColor = .secondaryLabelColor
         opacityReset.target = self
         opacityReset.action = #selector(resetOpacity)
-        opacityReset.setAccessibilityLabel("Reset Opacity to Each Theme's Own")
-        opacityReset.isHidden = true
-        let opacityControl = NSStackView(views: [opacityReset, glass, opacitySlider, solid])
+        opacityReset.toolTip = "Back to each theme's own opacity"
+        opacityReset.setAccessibilityLabel("Reset Opacity")
+        opacityReset.setAccessibilityHelp("Back to each theme's own opacity.")
+        opacityReset.isEnabled = false
+        let opacityControl = NSStackView(views: [glass, opacitySlider, solid, opacityReset])
         opacityControl.spacing = 8
-        opacityControl.detachesHiddenViews = true
         let opacityRow = SettingsRow(
             symbol: "drop.halffull", fallback: "circle.lefthalf.filled", tint: .systemTeal, title: "Opacity",
-            detail: Self.opacityHelp, accessory: opacityControl, reserve: 330, separator: false)
+            detail: Self.opacityHelp, accessory: opacityControl, separator: false)
         self.opacityRow = opacityRow
         let themes = card("Theme", [opacityRow] + themeRows)
 
@@ -3536,7 +3540,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         let value = opacitySlider.doubleValue.rounded()
         // The pictures follow the slider at once; the pill takes it up when it next shows.
         for row in themeRows { row.opacity = .value(CGFloat(value / 100)) }
-        opacityReset.isHidden = false
+        opacityReset.isEnabled = true
         save(PillTheme.opacityKey, String(Int(value)))
     }
 
@@ -3555,7 +3559,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         // Unset, the slider shows where the chosen theme sits on its own.
         let dark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         opacitySlider.doubleValue = Double((stored ?? chosen.designOpacity(dark: dark)) * 100)
-        opacityReset.isHidden = stored == nil
+        opacityReset.isEnabled = stored != nil
     }
 
     @objc private func changeToggle(_ sender: NSSwitch) {
