@@ -12,7 +12,7 @@ struct PillTheme: Sendable {
     /// Stored under `PillTheme.key`; never rename one that has shipped.
     let id: String
     let name: String
-    /// One line for Settings › Theme.
+    /// A few words under the name in Settings › Theme; one line, keep it short.
     let summary: String
     /// The system material behind the fill, or nil for an opaque pill with no blur.
     /// An opaque theme needs opaque fills.
@@ -70,6 +70,65 @@ extension PillTheme {
     /// The theme the pill draws with. The app sets it from the stored setting, the
     /// standalone pill (scripts/preview-overlay.sh) from LOCALVOICE_THEME.
     @MainActor static var active: PillTheme = all[0]
+
+    /// The user defaults key of Settings › Theme › Opacity: 0 to 100. Unset, every
+    /// theme draws at its own opacity; set, the value holds for every theme.
+    static let opacityKey = "pill-opacity"
+
+    /// The stored opacity, 0 (see-through) to 1 (solid); nil for none or junk.
+    static func opacity(from stored: String?) -> CGFloat? {
+        guard let stored, let value = Double(stored.trimmingCharacters(in: .whitespaces)), value.isFinite else {
+            return nil
+        }
+        return CGFloat(min(max(value, 0), 100) / 100)
+    }
+
+    /// The opacity the pill draws every theme with, or nil for each theme's own.
+    @MainActor static var activeOpacity: CGFloat?
+
+    /// At the see-through end a theme keeps this much of its surface, so its colour
+    /// still shows on the glass.
+    static let leastOpacity: CGFloat = 0.12
+
+    /// The system frost's usual colour: what glass themes are designed over, so their
+    /// solid surface is their fill laid over it. tests/theme_tests.swift checks every
+    /// theme's colours against it.
+    static func frost(dark: Bool) -> NSColor {
+        dark ? NSColor(srgbRed: 0.19, green: 0.19, blue: 0.20, alpha: 1)
+            : NSColor(srgbRed: 0.93, green: 0.93, blue: 0.93, alpha: 1)
+    }
+
+    /// Designed without a material: at its own opacity the theme covers the pill.
+    var isOpaque: Bool { material == nil }
+
+    /// The surface this theme draws at full opacity, in `dark` or light: a glass
+    /// theme's fill laid over the frost, an opaque theme's fill as it is. Every stop
+    /// is opaque; the pill draws them with the opacity's alpha.
+    func solidFill(dark: Bool) -> [NSColor] {
+        let style = style(dark: dark)
+        guard !isOpaque else { return style.fill }
+        let frost = PillTheme.frost(dark: dark).usingColorSpace(.sRGB) ?? PillTheme.frost(dark: dark)
+        return style.fill.map { stop in
+            let color = stop.usingColorSpace(.sRGB) ?? stop
+            let a = color.alphaComponent
+            return NSColor(
+                srgbRed: color.redComponent * a + frost.redComponent * (1 - a),
+                green: color.greenComponent * a + frost.greenComponent * (1 - a),
+                blue: color.blueComponent * a + frost.blueComponent * (1 - a),
+                alpha: 1
+            )
+        }
+    }
+
+    /// The opacity this theme is designed at: 1 for an opaque one, about its fill's
+    /// alpha for a tinted glass one, 0 for the system frost's faint lift.
+    func designOpacity(dark: Bool) -> CGFloat {
+        guard !isOpaque else { return 1 }
+        let fill = style(dark: dark).fill
+        let alpha = fill.map { ($0.usingColorSpace(.sRGB) ?? $0).alphaComponent }.reduce(0, +)
+            / CGFloat(max(fill.count, 1))
+        return min(max((alpha - PillTheme.leastOpacity) / (1 - PillTheme.leastOpacity), 0), 1)
+    }
 }
 
 // MARK: - The themes
@@ -94,7 +153,7 @@ extension PillTheme {
     static let system = PillTheme(
         id: "system",
         name: "System",
-        summary: "Frosted glass that follows macOS.",
+        summary: "Pure macOS glass.",
         material: .popover,
         light: PillStyle(
             ink: NSColor(calibratedWhite: 0.16, alpha: 1),
@@ -126,7 +185,7 @@ extension PillTheme {
     static let field = PillTheme(
         id: "field",
         name: "Field",
-        summary: "Matte paper and sage, from the LocalVoice brand.",
+        summary: "Paper, sage, LocalVoice.",
         material: nil,
         light: PillStyle(
             ink: rgb(0x222721), accent: rgb(0x33594A), recording: rgb(0xB8432F),
@@ -148,7 +207,7 @@ extension PillTheme {
     static let graphite = PillTheme(
         id: "graphite",
         name: "Graphite",
-        summary: "Flat and monochrome. Only recording is red.",
+        summary: "Black, white, one red dot.",
         material: nil,
         light: PillStyle(
             ink: rgb(0x1A1A1A), accent: rgb(0x1A1A1A), recording: rgb(0xD12E2E),
@@ -170,7 +229,7 @@ extension PillTheme {
     static let ember = PillTheme(
         id: "ember",
         name: "Ember",
-        summary: "Warm tinted glass with a glowing edge.",
+        summary: "Glass on fire.",
         material: .popover,
         light: PillStyle(
             ink: rgb(0x2B211C), accent: rgb(0xC2410C), recording: rgb(0xBE123C),
@@ -192,7 +251,7 @@ extension PillTheme {
     static let tide = PillTheme(
         id: "tide",
         name: "Tide",
-        summary: "Cool deep-sea glass, teal and coral.",
+        summary: "Deep-sea glass.",
         material: .popover,
         light: PillStyle(
             ink: rgb(0x10262B), accent: rgb(0x0F766E), recording: rgb(0xE0475B),
@@ -214,7 +273,7 @@ extension PillTheme {
     static let dusk = PillTheme(
         id: "dusk",
         name: "Dusk",
-        summary: "Violet to plum, a gradient across the pill.",
+        summary: "Violet bleeding into plum.",
         material: .popover,
         light: PillStyle(
             ink: rgb(0x241B33), accent: rgb(0x6D28D9), recording: rgb(0xDB2777),
@@ -238,7 +297,7 @@ extension PillTheme {
     static let contrast = PillTheme(
         id: "contrast",
         name: "High Contrast",
-        summary: "Solid black and white with a strong edge.",
+        summary: "Nothing but legible.",
         material: nil,
         light: PillStyle(
             ink: rgb(0x000000), accent: rgb(0x0040DD), recording: rgb(0xD70015),
@@ -258,15 +317,11 @@ extension PillTheme {
 }
 
 extension PillTheme {
-    /// Puts this theme's material behind a pill. An opaque theme switches the blur off;
-    /// its fill covers the pill anyway.
+    /// Puts this theme's material behind a pill. An opaque theme gets the system
+    /// frost too: below full opacity it shows through.
     @MainActor
     func apply(to effectView: NSVisualEffectView) {
-        if let material {
-            effectView.material = material
-            effectView.state = .active
-        } else {
-            effectView.state = .inactive
-        }
+        effectView.material = material ?? .popover
+        effectView.state = .active
     }
 }

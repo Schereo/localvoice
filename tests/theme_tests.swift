@@ -18,6 +18,7 @@ struct ThemeTests {
 
     static func main() {
         lookup()
+        opacity()
         for theme in PillTheme.all {
             for dark in [false, true] {
                 check(theme, dark: dark)
@@ -25,6 +26,23 @@ struct ThemeTests {
         }
         if failures > 0 { exit(1) }
         print("Pill themes: \(PillTheme.all.count) checked")
+    }
+
+    static func opacity() {
+        expect(PillTheme.opacity(from: nil) == nil, "no opacity setting must leave every theme its own")
+        expect(PillTheme.opacity(from: "junk") == nil, "an unreadable opacity must leave every theme its own")
+        expect(PillTheme.opacity(from: "nan") == nil, "a non-number must leave every theme its own")
+        expect(PillTheme.opacity(from: " 60 ") == 0.6, "60 must be 0.6")
+        expect(PillTheme.opacity(from: "100") == 1, "100 must be solid")
+        expect(PillTheme.opacity(from: "250") == 1, "above 100 must stay solid")
+        expect(PillTheme.opacity(from: "-5") == 0, "below 0 must stay see-through")
+        for dark in [false, true] {
+            expect(rgba(PillTheme.frost(dark: dark)).a > 0.999, "the frost glass themes are designed over must be opaque")
+            expect(PillTheme.system.designOpacity(dark: dark) == 0, "the system frost is designed see-through")
+            for theme in PillTheme.all where theme.isOpaque {
+                expect(theme.designOpacity(dark: dark) == 1, "\(theme.id) is designed solid")
+            }
+        }
     }
 
     static func lookup() {
@@ -53,12 +71,16 @@ struct ThemeTests {
             }
         }
 
-        // The surface each fill stop makes. Glass sits on the system frost, whose real
-        // colour depends on the desktop behind it; these greys are its usual look.
-        let frost: RGBA = dark ? RGBA(r: 0.19, g: 0.19, b: 0.20, a: 1) : RGBA(r: 0.93, g: 0.93, b: 0.93, a: 1)
-        let surfaces = style.fill.map { stop -> RGBA in
-            theme.material == nil ? rgba(stop) : rgba(stop).over(frost)
+        // Settings › Theme › Opacity runs every theme from a trace of its colour on the
+        // glass to its solid surface, so the colours must hold at both ends. The glass
+        // is the system frost, whose real colour depends on the desktop behind it;
+        // these greys are its usual look.
+        let frost = rgba(PillTheme.frost(dark: dark))
+        let solid = theme.solidFill(dark: dark).map(rgba)
+        for stop in solid {
+            expect(stop.a > 0.999, "\(label): the solid surface must be opaque")
         }
+        let surfaces = solid + solid.map { RGBA(r: $0.r, g: $0.g, b: $0.b, a: PillTheme.leastOpacity).over(frost) }
         for surface in surfaces {
             // Text and the waveform: body text contrast.
             expect(contrast(rgba(style.ink), surface) >= 4.5,
