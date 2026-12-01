@@ -12,7 +12,7 @@ struct PillTheme: Sendable {
     /// Stored under `PillTheme.key`; never rename one that has shipped.
     let id: String
     let name: String
-    /// One line for Settings › Theme.
+    /// One line VoiceOver reads for the theme in Settings › Theme; not shown.
     let summary: String
     /// The system material behind the fill, or nil for an opaque pill with no blur.
     /// An opaque theme needs opaque fills.

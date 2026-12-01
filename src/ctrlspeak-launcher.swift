@@ -2444,8 +2444,8 @@ private final class SettingsRow: NSView {
     }
 }
 
-/// One theme in Settings › Theme: its name and one line on the left, the pill drawn in
-/// that theme on the right. Clicking anywhere on the row chooses it.
+/// One theme in Settings › Theme: its name on the left, the pill drawn in that theme on
+/// the right. Clicking anywhere on the row chooses it.
 @MainActor
 private final class SettingsThemeRow: NSView {
     let theme: PillTheme
@@ -2482,17 +2482,10 @@ private final class SettingsThemeRow: NSView {
         let title = NSStackView(views: [name, check])
         title.spacing = 5
         title.detachesHiddenViews = true
-        let summary = NSTextField(wrappingLabelWithString: theme.summary)
-        summary.font = .systemFont(ofSize: 11.5)
-        summary.textColor = .secondaryLabelColor
-        summary.maximumNumberOfLines = 3
+        // The name only: the pictures beside it say what the theme looks like.
         let textWidth = SettingsMetrics.cardWidth - SettingsMetrics.inset * 2 - SettingsMetrics.gap
             - stage.intrinsicContentSize.width
-        summary.preferredMaxLayoutWidth = textWidth
-        let labels = NSStackView(views: [title, summary])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 2
+        let labels = title
         labels.translatesAutoresizingMaskIntoConstraints = false
 
         let rule = ModelLibrarySeparator()
