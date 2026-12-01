@@ -12,7 +12,7 @@ struct PillTheme: Sendable {
     /// Stored under `PillTheme.key`; never rename one that has shipped.
     let id: String
     let name: String
-    /// One line VoiceOver reads for the theme in Settings › Theme; not shown.
+    /// A few words under the name in Settings › Theme; one line, keep it short.
     let summary: String
     /// The system material behind the fill, or nil for an opaque pill with no blur.
     /// An opaque theme needs opaque fills.
@@ -153,7 +153,7 @@ extension PillTheme {
     static let system = PillTheme(
         id: "system",
         name: "System",
-        summary: "Frosted glass that follows macOS.",
+        summary: "Pure macOS glass.",
         material: .popover,
         light: PillStyle(
             ink: NSColor(calibratedWhite: 0.16, alpha: 1),
@@ -185,7 +185,7 @@ extension PillTheme {
     static let field = PillTheme(
         id: "field",
         name: "Field",
-        summary: "Matte paper and sage, from the LocalVoice brand.",
+        summary: "Paper, sage, LocalVoice.",
         material: nil,
         light: PillStyle(
             ink: rgb(0x222721), accent: rgb(0x33594A), recording: rgb(0xB8432F),
@@ -207,7 +207,7 @@ extension PillTheme {
     static let graphite = PillTheme(
         id: "graphite",
         name: "Graphite",
-        summary: "Flat and monochrome. Only recording is red.",
+        summary: "Black, white, one red dot.",
         material: nil,
         light: PillStyle(
             ink: rgb(0x1A1A1A), accent: rgb(0x1A1A1A), recording: rgb(0xD12E2E),
@@ -229,7 +229,7 @@ extension PillTheme {
     static let ember = PillTheme(
         id: "ember",
         name: "Ember",
-        summary: "Warm tinted glass with a glowing edge.",
+        summary: "Glass on fire.",
         material: .popover,
         light: PillStyle(
             ink: rgb(0x2B211C), accent: rgb(0xC2410C), recording: rgb(0xBE123C),
@@ -251,7 +251,7 @@ extension PillTheme {
     static let tide = PillTheme(
         id: "tide",
         name: "Tide",
-        summary: "Cool deep-sea glass, teal and coral.",
+        summary: "Deep-sea glass.",
         material: .popover,
         light: PillStyle(
             ink: rgb(0x10262B), accent: rgb(0x0F766E), recording: rgb(0xE0475B),
@@ -273,7 +273,7 @@ extension PillTheme {
     static let dusk = PillTheme(
         id: "dusk",
         name: "Dusk",
-        summary: "Violet to plum, a gradient across the pill.",
+        summary: "Violet bleeding into plum.",
         material: .popover,
         light: PillStyle(
             ink: rgb(0x241B33), accent: rgb(0x6D28D9), recording: rgb(0xDB2777),
@@ -297,7 +297,7 @@ extension PillTheme {
     static let contrast = PillTheme(
         id: "contrast",
         name: "High Contrast",
-        summary: "Solid black and white with a strong edge.",
+        summary: "Nothing but legible.",
         material: nil,
         light: PillStyle(
             ink: rgb(0x000000), accent: rgb(0x0040DD), recording: rgb(0xD70015),
