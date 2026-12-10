@@ -151,6 +151,9 @@ final class DictationService: @unchecked Sendable {
     private var gateToken: SessionGate.Token?
     /// Standby: the microphone changed during a recording and is reopened after it.
     private var reopenInputAfterRecording = false
+    /// The microphone the pill last reported as not connected, so that it says so once
+    /// per absence and not at every recording. Only the command worker touches it.
+    private var announcedMissing: String?
     private let lifecycle = NSLock()
     private var retired = false
     // The watchdog's view of the command worker.
@@ -194,7 +197,7 @@ final class DictationService: @unchecked Sendable {
     /// and reports ready (or failed).
     func start() {
         sourceLanguage = environment.settings.language(for: environment.model)
-        environment.input.device = InputDevices.resolve(environment.settings.microphone, devices: environment.devices)
+        environment.input.device = InputDevices.resolve(environment.settings.microphone, devices: environment.devices).device
         dictationLog.info("Capture device: \(environment.input.device ?? "system default")")
         startThread("TranscriptionWorker") { [weak self] in self?.transcriptionWorker() }
         startThread("dictation-worker") { [weak self] in self?.commandWorker() }
@@ -426,6 +429,7 @@ final class DictationService: @unchecked Sendable {
         overlay.send("arm")
         var openedOnDemand = false
         var started = false
+        var choice: InputDevices.Choice?
         defer {
             if !started {
                 overlay.send("disarm")
@@ -466,6 +470,14 @@ final class DictationService: @unchecked Sendable {
             try input.streamLock.withLock {
                 // Stopping closes the microphone under this lock; nothing opens after it.
                 guard !isStopped else { throw CaptureError.exited }
+                // The devices connected now, not those of the launch: a microphone
+                // unplugged since gives way to another, one that is back records again.
+                let resolved = InputDevices.resolve(settings.microphone, devices: environment.devices)
+                choice = resolved
+                if resolved.device != input.device {
+                    dictationLog.info("Capture device changed to: \(resolved.device ?? "system default")")
+                    if micStandby { try input.restart(device: resolved.device) } else { input.device = resolved.device }
+                }
                 if !micStandby {
                     openedOnDemand = true
                     // Also readies a standby helper for the next recording.
@@ -500,11 +512,20 @@ final class DictationService: @unchecked Sendable {
                     }
                     if !segmenter.isCollecting { throw CaptureError.exited }
                 }
+                // A stream that ended while this start was still under way found no
+                // recording to end; one that ends from here on does.
+                guard input.isOpen else { throw CaptureError.exited }
             }
             if settings.sounds { environment.sounds.playStart() }
             // The recording pill only once capture is live: it never claims a recording
             // the microphone is not yet taking. The armed circle grows into it.
-            overlay.show()
+            // With the line about another microphone, once per absence.
+            var notice: String?
+            if let choice, choice.missing != announcedMissing {
+                announcedMissing = choice.missing
+                notice = choice.notice
+            }
+            overlay.show(notice: notice)
             if !streamingRecording { startTicker() }
             started = true
         } catch {
@@ -516,9 +537,24 @@ final class DictationService: @unchecked Sendable {
 
     /// The microphone stream ended on its own. A recording that was collecting ends as if
     /// finished, so what was said so far is still transcribed; the next one opens anew.
+    /// Standby does not wait for it and opens whatever is connected now.
     private func captureLost() {
         dictationLog.error("The microphone stopped delivering audio; its capture process ended.")
         requestEnd("capture-lost")
+        dispatch("reopen-input") { [weak self] in self?.reopenStandbyInput() }
+    }
+
+    private func reopenStandbyInput() {
+        let input = environment.input
+        input.streamLock.withLock {
+            guard !isStopped, micStandby, !segmenter.isCollecting, !input.isOpen else { return }
+            input.device = InputDevices.resolve(environment.settings.microphone, devices: environment.devices).device
+            dictationLog.info("Capture device: \(input.device ?? "system default")")
+            do { try input.open(prepareNext: false) } catch {
+                // The next recording tries again.
+                dictationLog.warning("Could not reopen the microphone for standby: \(error)")
+            }
+        }
     }
 
     private func startStreamingLocked(_ backend: SpeechBackend) {
@@ -890,7 +926,8 @@ final class DictationService: @unchecked Sendable {
         guard isLoaded, !isStopped else { return }
         let settings = environment.settings
         let input = environment.input
-        let device = InputDevices.resolve(settings.microphone, devices: environment.devices)
+        let microphone = settings.microphone
+        let device = InputDevices.resolve(microphone, devices: environment.devices).device
         let standby = settings.micStandby
         input.streamLock.withLock {
             // Stopping closes the microphone under this lock; nothing opens after it.
@@ -974,9 +1011,9 @@ final class OverlayLevels: @unchecked Sendable {
     }
 
     /// The armed circle (or the hidden pill) grows into the recording pill.
-    func show() {
+    func show(notice: String? = nil) {
         guard !isRetired else { return }
-        sink.send("show")
+        sink.send(notice.map { Self.line("show", $0) } ?? "show")
         lock.withLock {
             guard !retired else { return }
             timer?.cancel()

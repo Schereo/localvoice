@@ -85,6 +85,20 @@ struct OverlaySmoke {
         wait(0.7)
         checkRecordingPill(pill, "recording after hide")
 
+        // A notice (another microphone records) comes with "show" and takes the place of
+        // the live text; the next recording has none.
+        pill.hideNow()
+        pill.handleCommand("arm")
+        wait(0.1)
+        pill.handleCommand("show Shure MV7 not connected — using MacBook Pro Microphone")
+        wait(0.8)
+        checkRoom(pill, "notice")
+        check(pill.layout.capsule.height > 50, "notice: the pill did not grow for its line, got \(pill.layout.capsule)")
+        pill.hideNow()
+        pill.handleCommand("show")
+        wait(0.7)
+        checkRecordingPill(pill, "recording after a notice")
+
         // A two-line result is wider and taller than what the window held.
         pill.handleCommand("detail Some audio could not be transcribed")
         pill.handleCommand("state failed")

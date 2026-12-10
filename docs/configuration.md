@@ -138,9 +138,17 @@ Which device records:
   attached; the setting stores the *name*, so it keeps pointing at the same
   physical device across unplugs and replugs.
 
-A setting that matches nothing warns in the log and falls back to the system
-default, so dictation keeps working. Changes apply from the next recording
-(or immediately in standby mode).
+Every recording looks at the devices connected at that moment. If the chosen
+one is not there (unplugged, switched off, out of range), the recording runs
+on the built-in microphone instead, or on the system default on a Mac without
+one, and the pill says so once: "Shure MV7 not connected — using MacBook Pro
+Microphone". The setting stays as it is, so the next recording after the
+device is back uses it again. Settings shows such a device as **Not
+Connected**. A device that goes away in the middle of a recording ends it,
+and what was said up to then is still transcribed.
+
+Changes to the setting apply from the next recording (or immediately in
+standby mode).
 
 ### `menubar`
 

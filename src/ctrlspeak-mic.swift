@@ -139,6 +139,47 @@ private func resolveInputDevice(_ spec: String?) -> AudioDeviceID? {
     return defaultInputDevice()
 }
 
+private func isAlive(_ deviceID: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsAlive,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var alive: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive) == noErr && alive != 0
+}
+
+/// Ends the helper when its device is unplugged or switched off. The stream of a device
+/// that is gone neither fails nor delivers: without this the parent would record silence
+/// for as long as it kept the helper. Its exit is what tells the parent, which then opens
+/// whatever is connected now. `_exit`, because tearing the stream down is the HAL call
+/// this process exists to avoid.
+private func exitWhenDeviceGoes(_ deviceID: AudioDeviceID) {
+    let check: @Sendable () -> Void = {
+        guard !isAlive(deviceID) else { return }
+        writeStderr("the input device is gone")
+        _exit(0)
+    }
+    let listener: AudioObjectPropertyListenerBlock = { _, _ in check() }
+    let queue = DispatchQueue(label: "ctrlspeak-mic.device")
+    var alive = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsAlive,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    AudioObjectAddPropertyListenerBlock(deviceID, &alive, queue, listener)
+    // Also on any change to the device list: a device can leave it without a last word.
+    var devices = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devices, queue, listener)
+    // Gone between the open and the listeners.
+    queue.async(execute: check)
+}
+
 /// Bounded lock-protected FIFO of fixed-size PCM blocks so the CoreAudio IO
 /// thread never blocks on pipe writes.
 private final class BlockQueue {
@@ -501,7 +542,13 @@ private func openAndRun(
         return 1
     }
 
+    // A device that is still listed but dead opens without an error and never delivers.
+    guard isAlive(deviceID) else {
+        writeStderr("open-failed: the input device is gone")
+        return 1
+    }
     writeStderr("ready")
+    exitWhenDeviceGoes(deviceID)
 
     // Pump PCM blocks from the bounded queue to stdout until the pipe closes.
     while let block = queue.pop() {
