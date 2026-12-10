@@ -23,6 +23,17 @@ does it in Swift.
   Dusk and High Contrast. The section draws every theme with the pill itself.
   Config key `theme`.
 
+### Fixed
+
+- A chosen microphone that is not connected no longer leaves dictation
+  recording nothing. Every recording now looks at the devices connected at
+  that moment: without the chosen one it records with the built-in microphone
+  (the system default on a Mac without one) and the pill says so once, and
+  with the microphone back the next recording uses it again. Unplugging it
+  while its stream is open, in a recording or in standby, ends that stream
+  instead of leaving it silent; standby reopens on what is connected.
+  Settings shows such a microphone as **Not Connected**.
+
 ### Removed
 
 - The pill's download and permission states, which nothing has shown since

@@ -74,25 +74,47 @@ enum InputDevices {
         return names
     }
 
+    /// What records for a `microphone` setting with the devices connected now.
+    struct Choice: Equatable {
+        /// The device's full name, or nil for the system default.
+        var device: String?
+        /// The microphone the setting names when it is not connected and another one
+        /// records in its place.
+        var missing: String?
+
+        /// The pill's line for a recording that is not on the chosen microphone.
+        var notice: String? {
+            guard let missing else { return nil }
+            return "\(missing) not connected — using \(device ?? "the default microphone")"
+        }
+    }
+
+    private static func builtIn(_ inputs: [String]) -> String? {
+        inputs.first { name in builtInMarkers.contains { name.lowercased().contains($0) } }
+    }
+
     /// The device for the `microphone` setting, by its full name (re-resolved by the
     /// helper on every open, so it survives replugging), or nil for the system default.
     /// "system" is the default input (with AirPods connected, the AirPods); "built-in"
     /// the Mac's own microphone; anything else a case-insensitive part of a name. A
-    /// setting that matches nothing falls back to the default, so dictation still works.
-    static func resolve(_ setting: String, devices: () -> [String] = names) -> String? {
-        let lowered = setting.trimmingCharacters(in: .whitespaces).lowercased()
-        if lowered.isEmpty || lowered == "system" { return nil }
+    /// named microphone that is not connected gives way to the built-in one (the default
+    /// input may be AirPods, which the built-in default exists to avoid), and a Mac
+    /// without one to the default, so dictation still works. The setting stays as it is:
+    /// resolved again with the microphone back, it records again.
+    static func resolve(_ setting: String, devices: () -> [String] = names) -> Choice {
+        let trimmed = setting.trimmingCharacters(in: .whitespaces)
+        let lowered = trimmed.lowercased()
+        if lowered.isEmpty || lowered == "system" { return Choice() }
         let inputs = devices()
         if lowered == "built-in" {
-            if let name = inputs.first(where: { name in builtInMarkers.contains { name.lowercased().contains($0) } }) {
-                return name
-            }
+            if let name = builtIn(inputs) { return Choice(device: name) }
             dictationLog.warning("No built-in microphone found; using the system default input.")
-            return nil
+            return Choice()
         }
-        if let name = inputs.first(where: { $0.lowercased().contains(lowered) }) { return name }
-        dictationLog.warning("No input device matches the microphone setting; using the system default input.")
-        return nil
+        if let name = inputs.first(where: { $0.lowercased().contains(lowered) }) { return Choice(device: name) }
+        let fallback = builtIn(inputs)
+        dictationLog.warning("The chosen microphone is not connected; using \(fallback == nil ? "the system default input" : "the built-in one").")
+        return Choice(device: fallback, missing: trimmed)
     }
 }
 
@@ -343,7 +365,11 @@ final class MicCapture: @unchecked Sendable {
                         active = nil
                         return true
                     }
-                    if lost { onFailure?() }
+                    if lost {
+                        onFailure?()
+                        // Nobody else holds it any more: reap it here.
+                        process.kill(closing: false)
+                    }
                     return
                 }
                 filled += count

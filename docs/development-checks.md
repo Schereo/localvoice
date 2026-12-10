@@ -4,7 +4,7 @@ Run `./scripts/check.sh` after a change. It checks shell syntax and the build to
 
 | Suite | Covers |
 |---|---|
-| `tests/dictation_tests.swift` | The recording state machine: toggle, hold and its queued stop and cancel, finish and discard, Esc dropping queued audio and late decodes, media pause beside the microphone open, the pill only once capture is live, the pause decode and its reuse, the live preview, streaming chunks, the session gate, sounds, delivery outcomes, idle unload and reload, settings applied while running, the watchdog, ⌥Esc, a model that does not load |
+| `tests/dictation_tests.swift` | The recording state machine: toggle, hold and its queued stop and cancel, finish and discard, Esc dropping queued audio and late decodes, media pause beside the microphone open, the pill only once capture is live, the pause decode and its reuse, the live preview, streaming chunks, the session gate, sounds, delivery outcomes, idle unload and reload, settings applied while running, a microphone that is unplugged and comes back, the watchdog, ⌥Esc, a model that does not load |
 | `tests/segmenter_tests.swift` | The onset roll, the silence cut, the quiet tail and preview reuse, the RMS fallback, streaming chunks |
 | `tests/vad_tests.swift` | Silero VAD: the digest check, the ZIP reader, and the probabilities of the NumPy implementation it replaced (`tests/fixtures/silero-vad-vectors.json`, with the weights from `build/dev`) |
 | `tests/engine_client_tests.swift` | The engine clients against a stand-in helper: framing, restarts, splitting, language, vocabulary, loop and echo filters |

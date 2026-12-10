@@ -60,6 +60,8 @@ final class FakeInput: AudioInput, @unchecked Sendable {
     var openError: Error?
     var openGate: DispatchSemaphore?
     var onCloseHook: (() -> Void)?
+    /// The stream ends right after it opened, before the recording collects.
+    var endsAfterOpen = false
     /// The device of every open.
     let opened = Shared<[String?]>([])
     init(events: Events) { self.events = events }
@@ -68,7 +70,7 @@ final class FakeInput: AudioInput, @unchecked Sendable {
         if let openError { throw openError }
         events.add("open")
         opened.mutate { $0.append(device) }
-        isOpen = true
+        isOpen = !endsAfterOpen
     }
     func close() {
         guard isOpen else { return }
@@ -82,6 +84,8 @@ final class FakeInput: AudioInput, @unchecked Sendable {
     func restart(device: String?) throws {
         events.add("restart \(device ?? "-")")
         self.device = device
+        // Reopens what was capturing, as the real one does.
+        if isOpen { opened.mutate { $0.append(device) } }
     }
     /// The stream ends on its own, as when the device is unplugged.
     func fail() {
@@ -149,6 +153,8 @@ final class Harness: @unchecked Sendable {
     let changes = Shared<[Bool]>([])
     let idles = Shared(0)
     let ready = DispatchSemaphore(value: 0)
+    /// The input devices connected now.
+    let devices = Shared(["MacBook Pro-Mikrofon", "Shure MV7"])
 
     init(model: String = "whisper-turbo", streaming: Bool = false, settings initial: [String: String] = [:],
          gate: SessionGate = SessionGate(), overlay: FakeOverlay = FakeOverlay(),
@@ -167,7 +173,7 @@ final class Harness: @unchecked Sendable {
         service = DictationService(environment: DictationEnvironment(
             model: model, backend: backend, input: input, vad: LevelVAD(), overlay: overlay, sounds: sounds,
             media: media, insertion: insertion, settings: DictationSettings { values.value[$0] }, gate: gate,
-            devices: { ["MacBook Pro-Mikrofon", "Shure MV7"] }))
+            devices: { [devices] in devices.value }))
         let changes = self.changes, idles = self.idles, ready = self.ready
         service.onRecordingChanged = { value in changes.mutate { $0.append(value) } }
         service.onIdle = { idles.mutate { $0 += 1 } }
@@ -733,9 +739,79 @@ struct DictationTests {
                 h.service.waitForCommands()
                 try expect(!h.service.isRecording, "the recording ended")
                 try expectEqual(h.insertion.texts.value, ["recognized"])
+                try expect(h.input.isOpen, "standby reopened it at once: \(h.events.all)")
+                h.command(.toggle)
+                try expect(h.service.isRecording, "the next recording runs")
+            }),
+            ("a capture that ends while the recording starts leaves no recording behind", {
+                let h = try Harness().start()
+                defer { h.stop() }
+                h.input.endsAfterOpen = true
+                h.command(.toggle)
+                try expect(!h.service.isRecording, "nothing records into a stream that is gone")
+                try expectEqual(h.overlay.statuses.value.last, "empty Could not start recording")
+                h.input.endsAfterOpen = false
+                h.command(.toggle)
+                try expect(h.service.isRecording, "the next one records")
+            }),
+            ("on demand: a capture that ends on its own is reopened by the next recording", {
+                let h = try Harness().start()
+                defer { h.stop() }
+                h.command(.toggle)
+                h.speak()
+                h.input.fail()
+                h.service.waitForCommands()
+                try expect(!h.service.isRecording && !h.input.isOpen, "ended, and nothing reopened: \(h.events.all)")
                 h.events.clear()
                 h.command(.toggle)
                 try expect(h.service.isRecording && h.events.all.contains("open"), "the next recording reopens: \(h.events.all)")
+            }),
+            ("a microphone unplugged after the launch gives way at the next recording, and comes back", {
+                let h = try Harness(settings: ["microphone": "shure"]).start()
+                defer { h.stop() }
+                func notices() -> [String] { h.overlay.commands.value.filter { $0.hasPrefix("show ") } }
+                h.command(.toggle)
+                h.command(.discard)
+                try expectEqual(h.input.opened.value, ["Shure MV7"])
+                try expectEqual(notices(), [], "nothing to say while it is connected")
+
+                h.devices.value = ["MacBook Pro-Mikrofon"]
+                h.command(.toggle)
+                try expect(h.service.isRecording, "it records all the same")
+                try expectEqual(h.input.opened.value.last, "MacBook Pro-Mikrofon")
+                try expectEqual(notices(), ["show shure not connected — using MacBook Pro-Mikrofon"], "the recording pill opens with it")
+                h.command(.discard)
+                h.command(.toggle)
+                h.command(.discard)
+                try expectEqual(notices().count, 1, "said once, not at every recording")
+
+                h.devices.value = ["MacBook Pro-Mikrofon", "Shure MV7"]
+                h.command(.toggle)
+                h.command(.discard)
+                try expectEqual(h.input.opened.value.last, "Shure MV7", "the setting never changed")
+                h.devices.value = ["MacBook Pro-Mikrofon"]
+                h.command(.toggle)
+                try expectEqual(notices().count, 2, "and again when it goes again")
+            }),
+            ("standby: an unplugged microphone is replaced when its stream ends, a returned one at the next recording", {
+                let h = try Harness(settings: ["mic-standby": "on", "microphone": "shure"]).start()
+                defer { h.stop() }
+                try expectEqual(h.input.opened.value, ["Shure MV7"])
+                h.devices.value = ["MacBook Pro-Mikrofon"]
+                h.input.fail()
+                h.service.waitForCommands()
+                try expect(h.input.isOpen, "open again without a recording")
+                try expectEqual(h.input.opened.value.last, "MacBook Pro-Mikrofon")
+                h.events.clear()
+                h.command(.toggle)
+                try expect(h.service.isRecording && !h.events.all.contains("open"), "already open: \(h.events.all)")
+                h.command(.discard)
+
+                h.devices.value = ["MacBook Pro-Mikrofon", "Shure MV7"]
+                h.command(.toggle)
+                try expect(h.events.all.contains("restart Shure MV7"), "back on the chosen one: \(h.events.all)")
+                try expectEqual(h.input.opened.value.last, "Shure MV7", "and capturing from it")
+                try expect(h.service.isRecording, "and recording")
             }),
             ("standby: a microphone chosen during a recording is opened after it", {
                 let h = try Harness(settings: ["mic-standby": "on", "microphone": "built-in"]).start()

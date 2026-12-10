@@ -74,6 +74,7 @@ final class RecorderHUDView: NSView {
     // recording state draws them; the capsule grows to fit up to two lines.
     private var finalTranscript = ""
     private var partialTranscript = ""
+    private var noticeText = ""
     private var transcriptCacheKey = ""
     private var transcriptCache: (text: NSAttributedString, lines: Int)?
     private var rimCacheKey: (width: Int, height: Int, dark: Bool, theme: String)?
@@ -193,8 +194,21 @@ final class RecorderHUDView: NSView {
         needsDisplay = true
     }
 
-    private var hasTranscript: Bool {
+    /// A line about the recording itself (it runs on another microphone than the chosen
+    /// one), where the live transcript goes; the first transcribed words replace it.
+    func setNotice(_ text: String) {
+        noticeText = text
+        transcriptCache = nil
+        transcriptCacheKey = ""
+        needsDisplay = true
+    }
+
+    private var hasSpokenText: Bool {
         !finalTranscript.isEmpty || !partialTranscript.isEmpty
+    }
+
+    private var hasTranscript: Bool {
+        hasSpokenText || !noticeText.isEmpty
     }
 
     private static let transcriptFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
@@ -210,14 +224,18 @@ final class RecorderHUDView: NSView {
     private func fittedTranscript(width: CGFloat, maxLines: Int) -> (text: NSAttributedString, lines: Int)? {
         guard hasTranscript, width > 40 else { return nil }
 
-        let cacheKey = "\(width)|\(isDarkAppearance)|\(currentTheme.id)|\(finalTranscript)\u{1}\(partialTranscript)"
+        let cacheKey = "\(width)|\(isDarkAppearance)|\(currentTheme.id)|\(finalTranscript)\u{1}\(partialTranscript)\u{1}\(noticeText)"
         if cacheKey == transcriptCacheKey, let cached = transcriptCache {
             return cached
         }
 
         var words: [(text: Substring, isFinal: Bool)] = []
-        words.append(contentsOf: finalTranscript.split(separator: " ").map { ($0, true) })
-        words.append(contentsOf: partialTranscript.split(separator: " ").map { ($0, false) })
+        if hasSpokenText {
+            words.append(contentsOf: finalTranscript.split(separator: " ").map { ($0, true) })
+            words.append(contentsOf: partialTranscript.split(separator: " ").map { ($0, false) })
+        } else {
+            words.append(contentsOf: noticeText.split(separator: " ").map { ($0, false) })
+        }
         guard !words.isEmpty else { return nil }
 
         let paragraph = NSMutableParagraphStyle()
@@ -1491,6 +1509,7 @@ final class OverlayController: NSObject {
             pendingOutcome = nil
             isArmed = true
             hudView.setDetail("")
+            hudView.setNotice("")
             hudView.setTranscript(final: "", partial: "")
             hudView.setLevel(0)
             hudView.setMode(.arming)
@@ -1522,11 +1541,14 @@ final class OverlayController: NSObject {
             let wasArmed = isArmed
             isArmed = false
             hudView.setDetail("")
+            // "show <text>": a line the recording opens with, in the place of the
+            // live transcript until there is one.
+            hudView.setNotice(parts.count == 2 ? parts[1] : "")
             hudView.setTranscript(final: "", partial: "")
             hudView.setLevel(0)
             hudView.setMode(.recording)
             hudView.startAnimating()
-            capsuleTarget = OverlayController.standbySize
+            capsuleTarget = hudView.desiredSize() ?? OverlayController.standbySize
             if !wasArmed {
                 revealSeed()
             }

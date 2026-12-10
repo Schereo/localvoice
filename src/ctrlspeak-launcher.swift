@@ -3183,7 +3183,9 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
             devices.append((device, device))
         }
         if !devices.contains(where: { $0.1.caseInsensitiveCompare(current) == .orderedSame }) {
-            devices.append(("\(current) (Not Listed)", current))
+            // A part of a name still records on the device it matches.
+            let connected = devices.dropFirst(2).contains { $0.1.lowercased().contains(current.lowercased()) }
+            devices.append((connected ? current : "\(current) (Not Connected)", current))
         }
         setItems(devices, on: microphone)
         select(current, fallback: "built-in", on: microphone)

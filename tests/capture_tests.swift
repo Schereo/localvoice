@@ -171,13 +171,26 @@ struct CaptureTests {
             }),
             ("the microphone setting resolves to a device name", {
                 let devices = { ["AirPods Pro", "MacBook Pro-Mikrofon", "Shure MV7"] }
-                try expect(InputDevices.resolve("system", devices: devices) == nil, "system default")
-                try expectEqual(InputDevices.resolve("built-in", devices: devices), "MacBook Pro-Mikrofon")
+                typealias Choice = InputDevices.Choice
+                try expectEqual(InputDevices.resolve("system", devices: devices), Choice(), "system default")
+                try expectEqual(InputDevices.resolve("built-in", devices: devices), Choice(device: "MacBook Pro-Mikrofon"))
                 try expectEqual(InputDevices.resolve("Built-In", devices: { ["Studio Display", "Mac Studio Microphone"] }),
-                                "Mac Studio Microphone")
-                try expectEqual(InputDevices.resolve(" shure ", devices: devices), "Shure MV7")
-                try expect(InputDevices.resolve("Yeti", devices: devices) == nil, "unknown falls back")
-                try expect(InputDevices.resolve("built-in", devices: { ["AirPods Pro"] }) == nil, "no built-in")
+                                Choice(device: "Mac Studio Microphone"))
+                try expectEqual(InputDevices.resolve(" shure ", devices: devices), Choice(device: "Shure MV7"))
+                try expectEqual(InputDevices.resolve("built-in", devices: { ["AirPods Pro"] }), Choice(), "no built-in")
+            }),
+            ("a microphone that is not connected gives way to the built-in one, then the default", {
+                typealias Choice = InputDevices.Choice
+                let away = InputDevices.resolve(" Yeti Nano ", devices: { ["AirPods Pro", "MacBook Pro-Mikrofon"] })
+                try expectEqual(away, Choice(device: "MacBook Pro-Mikrofon", missing: "Yeti Nano"))
+                try expectEqual(away.notice, "Yeti Nano not connected — using MacBook Pro-Mikrofon")
+                let noBuiltIn = InputDevices.resolve("Yeti Nano", devices: { ["AirPods Pro"] })
+                try expectEqual(noBuiltIn, Choice(device: nil, missing: "Yeti Nano"), "never the AirPods by name")
+                try expectEqual(noBuiltIn.notice, "Yeti Nano not connected — using the default microphone")
+                // Back again: the setting never changed.
+                let back = InputDevices.resolve("Yeti Nano", devices: { ["MacBook Pro-Mikrofon", "Yeti Nano"] })
+                try expectEqual(back, Choice(device: "Yeti Nano"))
+                try expect(back.notice == nil, "nothing to say")
             }),
         ])
     }
