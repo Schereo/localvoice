@@ -31,8 +31,8 @@ breaking anything.
 
 | Key | Values | Default | Effect |
 |---|---|---|---|
-| `dictate` | tap gesture, modifiers or key combination | `hotkey` | LocalVoice.app: starts and stops dictation |
-| `dictate-mode` | `toggle` · `hold` · `hybrid` | `toggle` | LocalVoice.app: how `dictate` behaves |
+| `dictate` | tap gesture, modifiers or key combination | `fn` (new installs) | LocalVoice.app: starts and stops dictation |
+| `dictate-mode` | `toggle` · `hold` · `hybrid` | `hold` for a single key, otherwise `toggle` | LocalVoice.app: how `dictate` behaves |
 | `hotkey` | `<modifier>,<taps>` | `ctrl,3` | The recording toggle gesture (and `dictate`'s fallback) |
 | `language.<model-id>` | `auto` · `de` · `en` | `auto` | Dictation language for Whisper, Nemotron or Qwen3-ASR |
 | `mic-standby` | `on` · `off` | `off` | Keep the microphone open while idle |
@@ -41,6 +41,7 @@ breaking anything.
 | `menubar` | `on` · `off` | `on` | Show the menu bar icon |
 | `pause-media` | `on` · `off` | `off` | Pause Spotify/Music while recording |
 | `vocabulary` | comma-separated words | empty | Words the transcriber should spell correctly |
+| `live-text` | `on` · `off` | `on` on new installs | Show text directly in the field while speaking, on supported models |
 | `live-preview` | `on` · `off` | `off` | Show the transcript in the pill while you speak |
 | `sounds` | `on` · `off` | `on` | Play the start and stop sounds of a recording |
 | `idle-unload` | `off` · minutes (`5`, `15`, `30`, `60`) | `off` | Unload the model after that long without dictation |
@@ -62,10 +63,11 @@ Siri.
 
 ### `dictate`
 
-LocalVoice.app records this in **Settings › Dictation › Hotkey**: click the
-field, press the keys and hit Return. Written by hand, it is one of
+LocalVoice.app records this in **Settings › Dictation › Dictation Shortcut**: click the
+field, press the keys and click outside to save. Written by hand, it is one of
 
 - a **tap gesture** like `hotkey`: `ctrl,3`;
+- **a single key**, such as `fn` or `f5`;
 - **modifiers pressed together**: two or more joined with `+`, e.g.
   `ctrl+cmd`. All of them have to be held at once. In toggle mode it fires
   when you let go, and only if no other key or click came in between, so ⌃⌘Q
@@ -83,11 +85,7 @@ key, not the character, so a shortcut keeps working when you switch layouts.
 Settings shows it in your layout — on a German keyboard `cmd+y` appears as ⌘Z.
 Settings writes the right name for you.
 
-A key combination needs ⌘, ⌥ or ⌃ unless it is a function key: a plain or
-Shift-only key would fire while typing. It is a system-wide hotkey: macOS hands
-it to LocalVoice instead of the app in front. Return, Esc and ⌥Esc are not available:
-during a recording Return and Esc insert and discard, and ⌥Esc stops
-dictation (Restart in the menu brings it back). A value Settings would refuse is
+A plain typing key is reserved system-wide when used as the shortcut. Shift-only typing combinations, Return, Esc and ⌥Esc are unavailable. A value Settings would refuse is
 ignored, as if it were missing. Without `dictate`, LocalVoice uses `hotkey`;
 choosing a tap gesture in Settings writes both.
 
@@ -100,8 +98,7 @@ choosing a tap gesture in Settings writes both.
 
 A tap gesture always toggles. With modifiers as the hotkey (`ctrl+cmd`),
 hold and hybrid start recording the moment both are down; if you then press
-another key (⌃⌘Q), that recording is discarded. Return inserts and Esc
-discards in every mode.
+another key (⌃⌘Q), that recording is discarded. With live text off, Return inserts and Esc discards. With it on, those keys belong to the text field.
 
 ### `language`
 

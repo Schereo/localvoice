@@ -4,20 +4,22 @@
 
 | Key | Action |
 |---|---|
-| Your hotkey (default: triple-tap **Ctrl**) | Start recording / stop and insert |
-| **Enter** (while recording) | Stop and insert |
-| **Esc** (while recording) | Discard the recording |
+| **Fn** (new installs) | Hold to dictate, release to finish |
+| **Enter** (classic recording) | Stop and insert |
+| **Esc** (classic recording) | Discard the recording |
 | **Cmd+,** (when LocalVoice is active) | Open LocalVoice Settings |
 
-Enter and Esc belong to LocalVoice only while a recording runs: then they stop the recording and do not reach the app you are typing in, so Enter will not send a message in Slack. The rest of the time they are untouched. With a modifier (Shift-Enter) they end the recording too, but also reach the app. If another app already holds plain Enter or Esc, the keys end the recording and reach the app as before. Right at the start and end of a recording, a key pressed within a few milliseconds may still fall on the other side of that line.
+Enter and Esc belong to LocalVoice only while a classic recording runs: then they stop the recording and do not reach the app you are typing in, so Enter will not send a message in Slack. The rest of the time they are untouched. With a modifier (Shift-Enter) they end the recording too, but also reach the app. If another app already holds plain Enter or Esc, the keys end the recording and reach the app as before. Right at the start and end of a recording, a key pressed within a few milliseconds may still fall on the other side of that line.
 
 ## Insertion
 
-The transcript is pasted wherever the cursor is. Before pasting, the focused UI element is checked through the Accessibility API; if it clearly cannot take text, nothing is typed — the transcript stays on the clipboard and the pill says `Copied`. Apps with incomplete accessibility trees (many Electron apps) keep the normal paste behaviour.
+With **Show Text as I Speak** on, text replaces the selection you made before starting dictation, or appears at the cursor if nothing was selected. Later recognition updates revise that same passage when the editor exposes its text range. Where an input does not show back what was typed, such as a terminal prompt, new words are added at the cursor as you speak; LocalVoice does not backspace over earlier words or submit the prompt. Changing fields ends live output.
+
+With live text off, the transcript is pasted wherever the cursor is when dictation ends. If the focused element clearly cannot take text, the transcript stays on the clipboard and the pill says `Copied`.
 
 ## Shortcuts
 
-**Settings › Dictation › Hotkey**: click the field, press the new hotkey and hit Return; Esc closes without changing anything. It can be a key combination such as ⌥Space, modifiers pressed together such as ⌃⌘ (in Toggle it fires when you let go, unless another key or a click came in between; in Hold to Talk and Hybrid recording starts as you press them, and a key or click before you let go discards it), or a modifier tapped two to four times such as ⌃⌃⌃. The popover shows the keys as you press them and says when a combination cannot be used (no modifier, or Return/Esc). The menu beside the field picks the mode: **Toggle** (press to start, again to insert), **Hold to Talk** (hold while you speak, let go to insert) or **Hybrid** (a short press toggles, a long one is hold-to-talk); a tap gesture always toggles. The hotkey is paused while the popover is open, the arrow beside the field restores the default, and changes apply at once. Full reference: [configuration.md](configuration.md#dictate).
+In **Settings › Dictation**, click **Dictation Shortcut**, press the key or combination you want, then click outside to save. Esc cancels. **How to Dictate** offers **Press to Start / Stop**, **Hold to Talk**, and **Hybrid** (tap to start or stop; hold to dictate until release). A modifier tap sequence always toggles. On a streaming model, **Show Text as I Speak** controls the output for all three modes. There is no separate streaming shortcut.
 
 Any other key pressed between taps voids the sequence, so `Cmd+C` quickly followed by `Cmd+V` never triggers a double-tap. If your gesture collides with a system shortcut (macOS binds *press Cmd twice* to Siri, for example), change either side — Siri's binding lives in System Settings → Apple Intelligence & Siri.
 

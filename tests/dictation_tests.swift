@@ -139,6 +139,19 @@ final class RecordingInsertion: InsertionSystem, @unchecked Sendable {
     func restoreClipboard(_ snapshot: ClipboardSnapshot, after delay: TimeInterval) {}
 }
 
+final class FakeStreamingTarget: StreamingTextTarget {
+    let current = Shared(true)
+    let updates = Shared<[String]>([])
+
+    func isCurrent() -> Bool { current.value }
+
+    func update(_ text: String, while wanted: () -> Bool) -> Bool {
+        guard wanted(), isCurrent() else { return false }
+        updates.mutate { $0.append(text) }
+        return true
+    }
+}
+
 final class Harness: @unchecked Sendable {
     let events = Events()
     let settings = Shared<[String: String]>([:])
@@ -157,8 +170,10 @@ final class Harness: @unchecked Sendable {
     let devices = Shared(["MacBook Pro-Mikrofon", "Shure MV7"])
 
     init(model: String = "whisper-turbo", streaming: Bool = false, settings initial: [String: String] = [:],
-         gate: SessionGate = SessionGate(), overlay: FakeOverlay = FakeOverlay(),
-         configure: (FakeBackend) -> Void = { _ in }) {
+          gate: SessionGate = SessionGate(), overlay: FakeOverlay = FakeOverlay(),
+         streamingTarget: FakeStreamingTarget? = nil,
+         pasteFocus: Shared<Bool> = Shared(true),
+          configure: (FakeBackend) -> Void = { _ in }) {
         self.gate = gate
         self.overlay = overlay
         backend = FakeBackend(events: events)
@@ -173,7 +188,8 @@ final class Harness: @unchecked Sendable {
         service = DictationService(environment: DictationEnvironment(
             model: model, backend: backend, input: input, vad: LevelVAD(), overlay: overlay, sounds: sounds,
             media: media, insertion: insertion, settings: DictationSettings { values.value[$0] }, gate: gate,
-            devices: { [devices] in devices.value }))
+            devices: { [devices] in devices.value }, streamingTarget: { streamingTarget },
+            capturePasteTarget: { { pasteFocus.value } }))
         let changes = self.changes, idles = self.idles, ready = self.ready
         service.onRecordingChanged = { value in changes.mutate { $0.append(value) } }
         service.onIdle = { idles.mutate { $0 += 1 } }
@@ -376,7 +392,7 @@ struct DictationTests {
                 try expectEqual(h.insertion.texts.value, ["new result"])
                 try expectEqual(h.backend.decodes.count, 2)
             }),
-            ("a streaming cancel in standby never finalizes or closes", {
+             ("a streaming cancel in standby never finalizes or closes", {
                 let h = try Harness(model: "streaming-fixture", streaming: true, settings: ["mic-standby": "on"]).start()
                 defer { h.stop() }
                 h.command(.toggle)
@@ -386,6 +402,136 @@ struct DictationTests {
                 try expect(!h.events.all.contains("final") && !h.events.all.contains("chunk"), "\(h.events.all)")
                 try expect(!h.events.all.contains("close") && !h.events.all.contains("open"), "standby stays open")
                 try expectEqual(h.service.segmenter.streamingBufferedSamples, 0)
+             }),
+            ("a paste-only prompt receives live words before release, with no duplicate final paste", {
+                let focused = Shared(true)
+                let h = try Harness(streaming: true, settings: ["live-text": "on"],
+                                    pasteFocus: focused) { backend in
+                    backend.streamingChunkMilliseconds = 64
+                    backend.chunk = { _, _ in "Hallo" }
+                    backend.finish = { "Hallo Welt" }
+                }.start()
+                defer { h.stop() }
+                for keepsFocus in [true, false] {
+                    focused.value = true
+                    h.events.clear()
+                    h.insertion.texts.value = []
+                    h.command(.start)
+                    try expect(h.service.isRecording, "missing live target must not prevent capture")
+                    h.input.onChunk?([Float](repeating: 0.1, count: 1024))
+                    h.service.jobs.join()
+                    try expectEqual(h.insertion.texts.value, ["Hallo"])
+                    try expect(h.events.all.contains("paste"), "first word reached prompt during capture")
+                    focused.value = keepsFocus
+                    h.command(.stop)
+                    try expectEqual(h.insertion.texts.value, keepsFocus ? ["Hallo", " Welt"] : ["Hallo"])
+                    try expectEqual(h.events.all.filter { $0 == "paste" }.count, keepsFocus ? 2 : 1)
+                }
+            }),
+            ("one shortcut streams or inserts at finish according to the preference at start", {
+                let target = FakeStreamingTarget()
+                let h = try Harness(streaming: true, streamingTarget: target) { backend in
+                    backend.streamingChunkMilliseconds = 64
+                }.start()
+                defer { h.stop() }
+                let chunk = [Float](repeating: 0.1, count: 1024)
+                h.command(.start)
+                h.settings.mutate { $0["live-text"] = "on" }
+                h.input.onChunk?(chunk)
+                h.service.jobs.join()
+                try expectEqual(target.updates.value, [])
+                h.command(.stop)
+                try expectEqual(h.insertion.texts.value, ["final"])
+                h.command(.toggle)
+                h.input.onChunk?(chunk)
+                h.service.jobs.join()
+                try expectEqual(target.updates.value, ["partial"])
+                h.command(.toggle)
+                try expectEqual(target.updates.value, ["partial", "final"])
+                try expectEqual(h.insertion.texts.value, ["final"], "live text is not pasted twice")
+            }),
+            ("spoken corrections replace the original selection, including final revisions", {
+                var field = "📅 Bis Freitag um zehn."
+                let selected = (field as NSString).range(of: "Freitag")
+                var stream = StreamingTranscript(selection: selected, in: field)
+                func update(_ text: String) {
+                    if let (range, replacement) = stream.edit(text, in: field) {
+                        field = (field as NSString).replacingCharacters(in: range, with: replacement)
+                    }
+                }
+                update("")
+                try expectEqual(field, "📅 Bis Freitag um zehn.")
+                update("Mont")
+                try expectEqual(field, "📅 Bis Mont um zehn.")
+                let edited = "📅 Dann bis Mont um zehn."
+                try expect(stream.userEdited(from: field, to: edited), "unrelated edit moves the range")
+                field = edited
+                update("Montag")
+                try expectEqual(field, "📅 Dann bis Montag um zehn.")
+                try expect(!stream.userEdited(from: field, to: "📅 Dann bis Dienstag um zehn."), "manual replacement is protected")
+                update("")
+                try expectEqual(field, "📅 Dann bis Freitag um zehn.", "empty final restores the original")
+                var caret = StreamingTranscript(selection: NSRange(location: 1, length: 0), in: "ac")
+                let edit = caret.edit("b", in: "ac")
+                try expectEqual(edit?.0, NSRange(location: 1, length: 0))
+                try expectEqual(edit?.1, "b")
+            }),
+             ("live output appends at the end and preserves edits inside the field", {
+                 var field = "Draft:"
+                 var stream = StreamingTranscript(selection: NSRange(location: field.utf16.count, length: 0), in: field)
+                 func update(_ text: String) {
+                     if let (range, replacement) = stream.edit(text, in: field) {
+                         field = (field as NSString).replacingCharacters(in: range, with: replacement)
+                     }
+                 }
+                 update("Ich war bei Cairo")
+                 try expectEqual(field, "Draft: Ich war bei Cairo")
+                 var before = field
+                 field = "Mein Entwurf: Ich war bei Cairo"
+                 stream.userEdited(from: before, to: field)
+                 update("Ich war bei Kyrok")
+                 try expectEqual(field, "Mein Entwurf: Ich war bei Kyrok")
+                 before = field
+                 field = "Mein Entwurf: Ich war bei KYROK"
+                 stream.userEdited(from: before, to: field)
+                 update("Ich war gestern bei Kyrok und Orca")
+                 try expectEqual(field, "Mein Entwurf: Ich war bei KYROK und Orca")
+                 update("Ich war gestern bei Kyrok und Orca")
+                 update("Ich war gestern")
+                 update("Ich war gestern bei Kyrok und Orca. Danach war ich zu Hause.")
+                 try expectEqual(field, "Mein Entwurf: Ich war bei KYROK und Orca. Danach war ich zu Hause.")
+
+                 let selection = NSRange(location: 1, length: 4)
+                 let append = NSRange(location: field.utf16.count, length: 0)
+                 let caret = NSRange(location: append.location + 3, length: 0)
+                 try expectEqual(StreamingTranscript.selectionAfterEdit(selection, replacing: append,
+                                                                       with: caret), selection)
+                 try expectEqual(StreamingTranscript.selectionAfterEdit(append, replacing: append,
+                                                                       with: caret), caret)
+             }),
+            ("live output drops an in-flight decode when the field changes", {
+                let target = FakeStreamingTarget()
+                let entered = DispatchSemaphore(value: 0)
+                let resume = DispatchSemaphore(value: 0)
+                let h = try Harness(streaming: true, settings: ["live-text": "on"], streamingTarget: target) { backend in
+                    backend.streamingChunkMilliseconds = 64
+                    backend.chunk = { _, _ in
+                        entered.signal()
+                        _ = resume.wait(timeout: .now() + 2)
+                        return "late text"
+                    }
+                }.start()
+                defer { resume.signal(); h.stop() }
+                h.command(.start)
+                h.input.onChunk?([Float](repeating: 0.1, count: 1024))
+                try expect(entered.wait(timeout: .now() + 2) == .success, "decoder has started")
+                target.current.value = false
+                try expect(eventually { !h.service.isRecording }, "focus loss closes the recording")
+                resume.signal()
+                h.service.jobs.join()
+                h.service.waitForCommands()
+                try expectEqual(target.updates.value, [])
+                try expectEqual(h.insertion.texts.value, [])
             }),
             ("streaming: the tail is decoded after close and resume; partials reach the pill", {
                 let h = try Harness(model: "streaming-fixture", streaming: true, settings: ["live-preview": "on"]).start()

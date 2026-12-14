@@ -24,10 +24,11 @@ enum Worker {
             // Whisper also takes the model file's name and size in the directory, as the
             // caller's manifest pins them; without them it takes the one ggml-*.bin there.
             // Nemotron Unified takes its language, which it loads with the encoder.
-            let usage = "Usage: localvoice-engine <ultra|redux|nemotron-unified|qwen|whisper> <absolute model directory>"
+            let nemotronVariants = ["nemotron-unified", "nemotron-unified-streaming"]
+            let usage = "Usage: localvoice-engine <ultra|redux|nemotron-unified|nemotron-unified-streaming|qwen|whisper> <absolute model directory>"
                 + " [<Whisper model file> <its size in bytes> | <Nemotron Unified language: de|en|auto>]"
             guard arguments.count == 3 || (arguments.count == 5 && arguments[1] == "whisper")
-                    || (arguments.count == 4 && arguments[1] == "nemotron-unified"),
+                    || (arguments.count == 4 && nemotronVariants.contains(arguments[1])),
                   arguments[2].hasPrefix("/") else {
                 throw WorkerError.message(usage)
             }
@@ -37,6 +38,10 @@ enum Worker {
             case "nemotron-unified":
                 let language = try DictationLanguage(argument: arguments.count == 4 ? arguments[3] : "auto")
                 let session = try await NemotronUnifiedSession.load(from: directory, language: language)
+                handle = { try await .result(session.handle($0)) }
+            case "nemotron-unified-streaming":
+                let language = try DictationLanguage(argument: arguments.count == 4 ? arguments[3] : "auto")
+                let session = try await NemotronStreamingSession.load(from: directory, language: language)
                 handle = { try await .result(session.handle($0)) }
             case "qwen":
                 let session = try await QwenSession.load(from: directory)
@@ -65,7 +70,7 @@ enum Worker {
             }
         } catch {
             let backend = switch CommandLine.arguments.dropFirst().first {
-            case "nemotron-unified": "Nemotron"
+            case "nemotron-unified", "nemotron-unified-streaming": "Nemotron"
             case "qwen": "Qwen3-ASR"
             case "whisper": "Whisper"
             default: "Parakeet"

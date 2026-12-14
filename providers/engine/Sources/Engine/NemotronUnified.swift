@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreML
 import FluidAudio
 import Foundation
@@ -36,6 +37,53 @@ actor NemotronUnifiedSession {
 
     func handle(_ data: Data) async throws -> String {
         try await manager.transcribe(PCMRequest.decode(data))
+    }
+}
+
+actor NemotronStreamingSession {
+    private let manager: StreamingUnifiedAsrManager
+    private let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+
+    private init(manager: StreamingUnifiedAsrManager) {
+        self.manager = manager
+    }
+
+    static func load(from root: URL, language: DictationLanguage) async throws -> NemotronStreamingSession {
+        let config = UnifiedConfig(chunkFrames: 2, rightFrames: 5,
+                                   family: .nemotronMultilingual(language.unifiedLanguage))
+        let manager = StreamingUnifiedAsrManager(config: config, encoderPrecision: .int8)
+        try await manager.loadModels(from: root.appendingPathComponent("coreml", isDirectory: true))
+        return NemotronStreamingSession(manager: manager)
+    }
+
+    func handle(_ data: Data) async throws -> String {
+        if data.first != PCMRequest.binaryPCMTag {
+            struct Control: Decodable { let stream: String }
+            switch try JSONDecoder().decode(Control.self, from: data).stream {
+            case "start":
+                try await manager.reset()
+                return ""
+            case "finish":
+                return try await manager.finish()
+            default:
+                throw WorkerError.message("Unknown stream command")
+            }
+        }
+
+        let samples = try PCMRequest.decode(data)
+        let frames = AVAudioFrameCount(samples.count)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+              let channel = buffer.floatChannelData?.pointee else {
+            throw WorkerError.message("Could not allocate streaming audio")
+        }
+        buffer.frameLength = frames
+        samples.withUnsafeBufferPointer { source in
+            channel.update(from: source.baseAddress!, count: source.count)
+        }
+        try await manager.appendAudio(buffer)
+        try await manager.processBufferedAudio()
+        _ = await manager.consumeTokenTimings()
+        return await manager.getPartialTranscript()
     }
 }
 

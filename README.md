@@ -37,8 +37,8 @@ To build it yourself: build the [engine helper](docs/development-checks.md#engin
 
 | Key | Action |
 |---|---|
-| Your hotkey (default: triple-tap **Ctrl**, or e.g. ⌥Space or ⌃⌘) | Start recording / stop and insert |
-| **Enter** / **Esc** while recording | Insert / discard |
+| **Fn** (new installs) | Hold to dictate, release to finish |
+| **Enter** / **Esc** when live text is off | Insert / discard |
 
 Everything is set in **Settings…** under the menu bar icon: hotkey, microphone, vocabulary, sounds, appearance, the pill's theme and more, applied at once. The values live in the app's macOS user defaults, so `defaults write com.localvoice.app …` works too: **[docs/configuration.md](docs/configuration.md)**. Recording uses the built-in mic by default, so connected AirPods keep their audio quality. The mic opens only while you record (the indicator stays honest); if nothing can take the text, it stays on the clipboard. More: **[docs/usage.md](docs/usage.md)**.
 

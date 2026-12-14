@@ -88,6 +88,8 @@ struct DictationEnvironment {
     var gate: SessionGate
     /// The input devices CoreAudio lists (for the microphone setting).
     var devices: () -> [String] = InputDevices.names
+    var streamingTarget: () -> (any StreamingTextTarget)? = { AXStreamingTextTarget() }
+    var capturePasteTarget: () -> (() -> Bool) = AXStreamingTextTarget.capturePasteTarget
 }
 
 final class DictationService: @unchecked Sendable {
@@ -123,6 +125,7 @@ final class DictationService: @unchecked Sendable {
     // service calls none of them.
     /// A recording started (true) or stopped (false) collecting audio.
     var onRecordingChanged: (@Sendable (Bool) -> Void)?
+    var onStreamingOutputChanged: (@Sendable (Bool) -> Void)?
     /// A start came to nothing (the microphone failed to open).
     var onIdle: (@Sendable () -> Void)?
     /// The model loaded and the microphone is prepared: commands are accepted.
@@ -142,6 +145,9 @@ final class DictationService: @unchecked Sendable {
     private var livePreviewActive = false
     private(set) var sourceLanguage = "auto"
     private var streamingRecording = false
+    private var streamingTarget: (any StreamingTextTarget)?
+    private var fallbackPasteTarget: (() -> Bool)?
+    private var streamInterruption: String?
     private var recordingStartedAt: Date?
     private(set) var micStandby = false
     private var modelLoaded = false
@@ -283,15 +289,15 @@ final class DictationService: @unchecked Sendable {
 
     func handle(_ command: DictationCommand) {
         switch command {
-        case .toggle:
-            if isRecording { requestEnd("finish") } else { dispatch("activate") { [weak self] in self?.startRecording() } }
-        case .start:
-            dispatch("start") { [weak self] in
+        case .toggle, .start:
+            dispatch(command.rawValue) { [weak self] in
                 guard let self else { return }
-                self.startRecording()
-                // Nothing collects (the microphone failed, the model is loading): the
-                // app must not wait for a release that has nothing to end.
-                if !self.isRecording { self.report(self.onIdle) }
+                if command == .toggle && self.isRecording {
+                    self.endRecording(self.segmenter.recordingID)
+                } else {
+                    self.startRecording()
+                    if !self.isRecording { self.report(self.onIdle) }
+                }
             }
         case .stop:
             queuedEnd("stop", discard: false)
@@ -325,7 +331,10 @@ final class DictationService: @unchecked Sendable {
     private func queuedEnd(_ name: String, discard: Bool) {
         dispatch(name) { [weak self] in
             guard let self else { return }
-            let id: Int? = self.segmenter.lock.withLock { self.segmenter.isCollecting ? self.segmenter.recordingID : nil }
+            let id: Int? = self.segmenter.lock.withLock {
+                guard self.segmenter.isCollecting else { return nil }
+                return self.segmenter.recordingID
+            }
             if let id { self.endRecording(id, discard: discard) }
         }
     }
@@ -448,6 +457,18 @@ final class DictationService: @unchecked Sendable {
                 }
             }
         }
+        let live = settings.flag("live-text") && environment.backend.supportsStreaming
+        var target = live ? environment.streamingTarget() : nil
+        var pasteTarget: (() -> Bool)?
+        if live && target == nil {
+            let focused = environment.capturePasteTarget()
+            if focused() {
+                target = PasteStreamingTextTarget(insertion: environment.insertion, focused: focused)
+            } else {
+                // There was no identifiable destination; never redirect this session.
+                pasteTarget = { false }
+            }
+        }
         do {
             // A language chosen in Settings applies from the next recording on, never
             // in the middle of one.
@@ -500,7 +521,10 @@ final class DictationService: @unchecked Sendable {
                     recordingStartedAt = Date()
                     clearTranscriptLocked()
                     streamingRecording = streaming
-                    livePreviewActive = streaming && settings.livePreview
+                    streamingTarget = target
+                    fallbackPasteTarget = pasteTarget
+                    streamInterruption = nil
+                    livePreviewActive = streaming && (settings.livePreview || pasteTarget != nil)
                     if modelUnloaded && !streaming {
                         // Reload the idle-unloaded model while the user speaks.
                         jobs.put(TranscriptionJob(recordingID: segmenter.recordingID, kind: .preload))
@@ -526,8 +550,12 @@ final class DictationService: @unchecked Sendable {
                 notice = choice.notice
             }
             overlay.show(notice: notice)
+            if pasteTarget != nil {
+                overlay.send(OverlayLevels.line("partial", "No text field — copy on finish"))
+            }
             if !streamingRecording { startTicker() }
             started = true
+            if let target { watchStreamingFocus(target, id: segmenter.recordingID) }
         } catch {
             guard !isStopped else { return }
             dictationLog.error("Could not start recording (\(type(of: error))).")
@@ -558,15 +586,49 @@ final class DictationService: @unchecked Sendable {
     }
 
     private func startStreamingLocked(_ backend: SpeechBackend) {
-        let jobs = self.jobs
-        let segmenter = self.segmenter
-        segmenter.startStreaming(chunkMilliseconds: backend.streamingChunkMilliseconds) { audio, isFinal in
-            // A bounded backlog, but the tail is never dropped.
-            if isFinal || jobs.count < 50 {
-                jobs.put(TranscriptionJob(recordingID: segmenter.recordingID, kind: .stream, audio: audio, isFinal: isFinal))
+        segmenter.startStreaming(chunkMilliseconds: backend.streamingChunkMilliseconds) { [weak self] audio, isFinal in
+            guard let self else { return }
+            let id = self.segmenter.recordingID
+            guard self.streamInterruption == nil else { return }
+            guard isFinal || self.jobs.count < 50 else {
+                self.interruptStream(id, reason: "Speech recognition fell behind")
+                return
             }
+            self.jobs.put(TranscriptionJob(recordingID: id, kind: .stream, audio: audio, isFinal: isFinal))
         }
         jobs.put(TranscriptionJob(recordingID: segmenter.recordingID, kind: .streamStart))
+    }
+
+    private func watchStreamingFocus(_ field: any StreamingTextTarget, id: Int) {
+        dictationLog.info("Streaming text output activated.")
+        if !isRetired { onStreamingOutputChanged?(true) }
+        startThread("dictation-stream-focus") { [weak self] in
+            while let self, self.mayWriteStream(id, collecting: true) {
+                guard field.isCurrent() else {
+                    self.interruptStream(id, reason: "Text field changed")
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.125)
+            }
+        }
+    }
+
+    private func mayWriteStream(_ id: Int, collecting: Bool) -> Bool {
+        segmenter.lock.withLock {
+            !stopped && id == segmenter.recordingID && streamingTarget != nil && streamInterruption == nil
+                && (!collecting || segmenter.isCollecting)
+        }
+    }
+
+    private func interruptStream(_ id: Int, reason: String) {
+        let interrupted = segmenter.lock.withLock {
+            guard !stopped, id == segmenter.recordingID, streamInterruption == nil else { return false }
+            streamInterruption = reason
+            return true
+        }
+        guard interrupted else { return }
+        dictationLog.info("Streaming interrupted: \(reason).")
+        dispatch("interrupt-stream") { [weak self] in self?.endRecording(id, discard: true) }
     }
 
     func endRecording(_ id: Int, discard: Bool = false) {
@@ -579,6 +641,8 @@ final class DictationService: @unchecked Sendable {
             segmenter.lock.withLock {
                 recordingStartedAt = nil
                 streamingRecording = false
+                streamingTarget = nil
+                fallbackPasteTarget = nil
             }
             releaseGate()
         }
@@ -602,7 +666,15 @@ final class DictationService: @unchecked Sendable {
             discardPendingJobs()
             segmenter.lock.withLock { clearTranscriptLocked() }
             segmenter.discardRecording()
-            overlay.discard()
+            if let reason = segmenter.lock.withLock({ streamInterruption }) {
+                overlay.send(OverlayLevels.line("detail", reason))
+                overlay.send("state failed")
+            } else {
+                if segmenter.lock.withLock({ streamingTarget != nil }) {
+                    dictationLog.info("Streaming cancelled by the recording shortcut.")
+                }
+                overlay.discard()
+            }
             return
         }
         overlay.send("state processing")
@@ -626,11 +698,16 @@ final class DictationService: @unchecked Sendable {
         // and its text must not land in whatever has the focus now.
         guard !isStopped else { return }
 
-        let (text, failed) = segmenter.lock.withLock {
+        let (text, failed, live, interruption) = segmenter.lock.withLock {
             (transcribedChunks.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines),
-             failedRecordingID == id)
+             failedRecordingID == id, streamingTarget != nil, streamInterruption)
         }
-        if !text.isEmpty {
+        if let interruption {
+            overlay.send(OverlayLevels.line("detail", interruption))
+            overlay.send("state failed")
+        } else if live {
+            overlay.send(failed ? "state failed" : text.isEmpty ? "state empty" : "state success")
+        } else if !text.isEmpty {
             deliver(text)
             if failed { overlay.send(OverlayLevels.line("detail", "Some audio could not be transcribed")) }
         } else if failed {
@@ -641,7 +718,8 @@ final class DictationService: @unchecked Sendable {
     }
 
     private func deliver(_ text: String) {
-        switch Insertion.deliver(text, using: environment.insertion, while: { [weak self] in self?.isStopped == false }) {
+        switch Insertion.deliver(text, using: environment.insertion, pasteTarget: fallbackPasteTarget,
+                                 while: { [weak self] in self?.isStopped == false }) {
         case .pasted:
             overlay.send("state success")
         case .copied:
@@ -724,7 +802,7 @@ final class DictationService: @unchecked Sendable {
     // MARK: The transcription worker
 
     private func isCurrentLocked(_ job: TranscriptionJob) -> Bool {
-        guard job.recordingID == segmenter.recordingID else { return false }
+        guard !stopped, job.recordingID == segmenter.recordingID, streamInterruption == nil else { return false }
         if job.kind == .preview {
             return segmenter.isCollecting && job.previewSegment == segmenter.segmentsQueued
         }
@@ -820,6 +898,9 @@ final class DictationService: @unchecked Sendable {
                         if isCurrentLocked(job) { failedRecordingID = job.recordingID }
                     }
                 }
+                if job.kind == .streamStart || job.kind == .stream || job.kind == .streamFinish {
+                    interruptStream(job.recordingID, reason: "Streaming recognition stopped")
+                }
             }
         }
     }
@@ -867,7 +948,7 @@ final class DictationService: @unchecked Sendable {
         }
         // Checking and publishing together: Esc or the next recording cannot land in
         // between.
-        segmenter.lock.withLock {
+        let output: (any StreamingTextTarget)? = segmenter.lock.withLock {
             if job.kind == .preview, job.previewChunks >= 0, job.recordingID == segmenter.recordingID,
                job.previewSegment == segmenter.segmentsQueued, language == sourceLanguage {
                 // Kept even if stop froze capture mid-decode: this may be the finished
@@ -875,15 +956,16 @@ final class DictationService: @unchecked Sendable {
                 segmenter.lastPreview = SegmentPreview(recordingID: job.recordingID, segment: job.previewSegment,
                                                        chunks: job.previewChunks, text: text ?? "")
             }
-            guard isCurrentLocked(job) else { return }
+            guard isCurrentLocked(job) else { return nil }
             let text = text ?? ""
+            let newPartial = job.kind == .stream && !text.isEmpty && transcribedChunks.first != text
             switch job.kind {
             case .preview:
                 if !text.isEmpty && livePreviewActive { overlay.send(OverlayLevels.line("partial", text)) }
             case .streamFinish:
                 transcribedChunks = text.isEmpty ? [] : [text]
             case .stream:
-                if !text.isEmpty {
+                if newPartial {
                     transcribedChunks = [text]
                     if segmenter.isCollecting && livePreviewActive { overlay.send(OverlayLevels.line("partial", text)) }
                 }
@@ -895,6 +977,18 @@ final class DictationService: @unchecked Sendable {
                         overlay.send("partial")
                     }
                 }
+            }
+            if job.kind == .streamFinish || (segmenter.isCollecting && newPartial) {
+                return streamingTarget
+            }
+            return nil
+        }
+        if let output, let text, !text.isEmpty || job.kind == .streamFinish {
+            let collecting = job.kind != .streamFinish
+            guard mayWriteStream(job.recordingID, collecting: collecting) else { return }
+            let updated = output.update(text) { self.mayWriteStream(job.recordingID, collecting: false) }
+            if !updated, mayWriteStream(job.recordingID, collecting: false) {
+                interruptStream(job.recordingID, reason: "Text field changed")
             }
         }
     }

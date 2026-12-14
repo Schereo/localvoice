@@ -35,8 +35,7 @@ enum EngineError: Error, CustomStringConvertible, Equatable {
 
 /// What the dictation pipeline needs from a speech model.
 protocol SpeechBackend: AnyObject {
-    /// A streaming model gets audio in fixed chunks while recording; the rest are decoded
-    /// per segment. No model the app offers streams any more.
+    /// A streaming model gets audio in fixed chunks while recording; the rest are decoded per segment.
     var supportsStreaming: Bool { get }
     var streamingChunkMilliseconds: Int { get }
     /// Whether the model takes a language (Parakeet always detects).
@@ -518,13 +517,15 @@ final class NemotronUnifiedBackend: SpeechBackend {
     private var current: (language: String, connection: EngineConnection)?
     private var closed = false
     var supportsForcedLanguage: Bool { true }
-    var supportsStreaming: Bool { false }
-    var streamingChunkMilliseconds: Int { 0 }
+    let supportsStreaming: Bool
+    var streamingChunkMilliseconds: Int { supportsStreaming ? 160 : 0 }
     var languageBoundToHelper: Bool { true }
 
     /// `connect` makes the connection whose helper is started with the language it is given.
-    init(language: @escaping () -> String = { "auto" }, connect: @escaping (String) -> EngineConnection) {
+    init(language: @escaping () -> String = { "auto" }, streaming: Bool = false,
+         connect: @escaping (String) -> EngineConnection) {
         self.configuredLanguage = language
+        self.supportsStreaming = streaming
         self.connect = connect
     }
 
@@ -565,13 +566,39 @@ final class NemotronUnifiedBackend: SpeechBackend {
     }
 
     func transcribe(_ samples: [Float], language: String) throws -> String {
+        if supportsStreaming {
+            try startStream(language: language)
+            for part in AudioSplitting.evenly(samples) where !part.isEmpty {
+                _ = try streamChunk(Array(part), isFinal: false)
+            }
+            return try finishStream()
+        }
         let connection = try connection(for: Self.checked(language))
         return try ParakeetBackend(connection: connection).transcribe(samples, language: language)
     }
 
-    func startStream(language: String) throws { throw EngineError.requestFailed }
-    func streamChunk(_ samples: [Float], isFinal: Bool) throws -> String { throw EngineError.requestFailed }
-    func finishStream() throws -> String { throw EngineError.requestFailed }
+    func startStream(language: String) throws {
+        guard supportsStreaming else { throw EngineError.requestFailed }
+        let connection = try connection(for: Self.checked(language))
+        _ = try connection.exchange(EngineConnection.jsonLine(["stream": "start"]))
+    }
+
+    func streamChunk(_ samples: [Float], isFinal: Bool) throws -> String {
+        guard supportsStreaming, let connection else { throw EngineError.requestFailed }
+        let payload = try EngineConnection.frame(tag: 0x01, EngineConnection.rawPCM(samples[...]))
+        return try streamText(connection, payload: payload)
+    }
+
+    func finishStream() throws -> String {
+        guard supportsStreaming, let connection else { throw EngineError.requestFailed }
+        return try streamText(connection, payload: EngineConnection.jsonLine(["stream": "finish"]))
+    }
+
+    private func streamText(_ connection: EngineConnection, payload: Data) throws -> String {
+        let reply = try connection.exchange(payload)
+        guard let text = reply["text"] as? String else { throw EngineError.invalidReply }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 /// Qwen3-ASR and Whisper: a language and the vocabulary with every request, prompt
@@ -657,6 +684,7 @@ enum SpeechBackends {
         case "parakeet-ultra": "ultra"
         case "parakeet-redux": "redux"
         case "nemotron-unified-0.6b": "nemotron-unified"
+        case "nemotron-unified-streaming": "nemotron-unified-streaming"
         case "qwen3-asr-1.7b": "qwen"
         case "whisper-turbo", "whisper-turbo-q5": "whisper"
         default: nil
@@ -670,8 +698,8 @@ enum SpeechBackends {
                      language: @escaping () -> String = { "auto" },
                      vocabulary: @escaping () -> [String]) -> SpeechBackend? {
         guard let variant = variant(for: model) else { return nil }
-        if variant == "nemotron-unified" {
-            return NemotronUnifiedBackend(language: language) {
+        if variant == "nemotron-unified" || variant == "nemotron-unified-streaming" {
+            return NemotronUnifiedBackend(language: language, streaming: variant == "nemotron-unified-streaming") {
                 EngineConnection(helper: helper, variant: variant, modelDirectory: directory,
                                  arguments: [$0], verify: verify)
             }

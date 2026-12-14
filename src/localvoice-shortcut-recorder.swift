@@ -4,7 +4,7 @@ import AppKit
 // dictation shortcut as keys and, when clicked, a popover that shows the keys you
 // press as you press them. Whatever was pressed last is the candidate: a key
 // combination (⌥Space), modifiers pressed together and released (⌃⌘), or a modifier
-// tapped two to four times (⌃⌃⌃). Return saves it, Esc closes. Global shortcuts
+// tapped two to four times (⌃⌃⌃). Clicking outside saves it; Esc cancels. Global shortcuts
 // pause while the popover is open, so pressing the current shortcut records it
 // instead of starting dictation.
 
@@ -146,13 +146,14 @@ extension DictationShortcut {
 @MainActor
 final class ShortcutRecorderViewController: NSViewController {
     var onCommit: ((Shortcut) -> Void)?
+    var shortcutProblem: (Shortcut) -> String? = DictationShortcut.problem(with:)
     var onClose: (() -> Void)?
     private let current: Shortcut
     private let keys = KeycapRowView(capHeight: 44)
     private let message = NSTextField(labelWithString: "")
     private var monitor: Any?
 
-    /// What Return would save; nil until something valid was pressed.
+    /// What closing the popover saves; nil until something valid was pressed.
     private var candidate: Shortcut?
     // Modifiers held now, which of them are the right-hand key, and every modifier
     // held since they were last all up.
@@ -173,7 +174,7 @@ final class ShortcutRecorderViewController: NSViewController {
     private var lastTap: TimeInterval = 0
 
     private static let tapWindow: TimeInterval = 0.5
-    private static let hint = "Press any key combination and hit Return."
+    private static let hint = "Press a shortcut, then click outside to save."
 
     init(current: Shortcut) {
         self.current = current
@@ -193,18 +194,14 @@ final class ShortcutRecorderViewController: NSViewController {
         let icon = NSImageView(image: NSImage(systemSymbolName: "waveform", accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
         icon.contentTintColor = .secondaryLabelColor
-        let name = Self.footerLabel("Start/Stop Dictation", weight: .medium)
-        let save = Self.footerLabel("Save")
-        let returnKey = KeycapRowView(capHeight: 18)
-        returnKey.keycaps = [Keycap(text: "↩", symbol: "return")]
-        let close = Self.footerLabel("Close")
+        let name = Self.footerLabel("Dictation Shortcut", weight: .medium)
+        let close = Self.footerLabel("Cancel")
         let escape = KeycapRowView(capHeight: 18)
         escape.keycaps = [Keycap(text: "esc")]
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        let footer = NSStackView(views: [icon, name, spacer, save, returnKey, close, escape])
+        let footer = NSStackView(views: [icon, name, spacer, close, escape])
         footer.spacing = 6
-        footer.setCustomSpacing(12, after: returnKey)
 
         let rule = NSBox()
         rule.boxType = .separator
@@ -246,10 +243,20 @@ final class ShortcutRecorderViewController: NSViewController {
     override func viewDidAppear() {
         super.viewDidAppear()
         NotificationCenter.default.post(name: .localVoiceShortcutRecording, object: true)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+        let events: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
             guard let self else { return event }
-            if event.type == .keyDown { self.recordKey(event) } else { self.recordModifiers(event) }
-            return nil
+            switch event.type {
+            case .keyDown:
+                self.recordKey(event)
+                return nil
+            case .flagsChanged:
+                self.recordModifiers(event)
+                return nil
+            default:
+                if event.window !== self.view.window { self.dismiss(nil) }
+                return event
+            }
         }
     }
 
@@ -257,15 +264,19 @@ final class ShortcutRecorderViewController: NSViewController {
         super.viewWillDisappear()
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        if let candidate {
+            self.candidate = nil
+            onCommit?(candidate)
+        }
         NotificationCenter.default.post(name: .localVoiceShortcutRecording, object: false)
     }
 
     // MARK: Display
 
     /// Keys always in the normal key colour; only a refusal turns the line red.
-    private func show(_ caps: [Keycap], problem: String? = nil) {
+    private func show(_ caps: [Keycap], problem: String? = nil, hint: String? = nil) {
         keys.keycaps = caps
-        message.stringValue = problem ?? Self.hint
+        message.stringValue = problem ?? hint ?? Self.hint
         message.textColor = problem == nil ? .secondaryLabelColor : .systemRed
         NSAccessibility.post(element: message, notification: .valueChanged)
     }
@@ -276,14 +287,22 @@ final class ShortcutRecorderViewController: NSViewController {
         }
     }
 
-    /// Makes `shortcut` what Return saves, or says why it cannot be used.
+    /// Makes `shortcut` what closing saves, or says why it cannot be used.
     private func propose(_ shortcut: Shortcut) {
-        if let problem = DictationShortcut.problem(with: shortcut) {
+        if let problem = shortcutProblem(shortcut) {
             candidate = nil
             show(shortcut.keycaps, problem: problem)
         } else {
             candidate = shortcut
-            show(shortcut.keycaps)
+            let reservesKey: Bool
+            if case let .doubleTap(keyCode) = shortcut {
+                reservesKey = !KeyNames.functionKeys.contains(keyCode)
+            } else if let combo = shortcut.combo {
+                reservesKey = combo.isTypingKey
+            } else {
+                reservesKey = false
+            }
+            show(shortcut.keycaps, hint: reservesKey ? "Reserves this key in other apps. Click outside to save." : nil)
         }
     }
 
@@ -298,7 +317,8 @@ final class ShortcutRecorderViewController: NSViewController {
 
     private func recordModifiers(_ event: NSEvent) {
         guard let (modifier, right) = Self.modifier(for: event.keyCode) else { return }
-        let now = KeyModifiers(eventFlags: event.modifierFlags)
+        var now = KeyModifiers(eventFlags: event.modifierFlags)
+        if modifier != .fn && !held.contains(.fn) { now.remove(.fn) }
         let flag = modifier.modifiers
         if now.contains(flag) && !held.contains(flag) {
             if held.isEmpty {
@@ -307,6 +327,7 @@ final class ShortcutRecorderViewController: NSViewController {
                 peakRight = []
                 keyPressed = false
                 pressTime = ProcessInfo.processInfo.systemUptime
+                candidate = nil
             }
             if right { heldRight.insert(flag) } else { heldRight.remove(flag) }
             peakRight.formUnion(heldRight.intersection(flag))
@@ -353,9 +374,7 @@ final class ShortcutRecorderViewController: NSViewController {
         switch tapCount {
         case 2...4: propose(.taps(ModifierTapHotkey(modifier: modifier, taps: tapCount)))
         case 1:
-            candidate = nil
-            show(caps(modifier.modifiers, right: peakRight),
-                 problem: "Tap it 2–4 times, or press it with another key.")
+            propose(.chord(modifier.modifiers))
         default:
             candidate = nil
             show(Shortcut.taps(ModifierTapHotkey(modifier: modifier, taps: 4)).keycaps,
@@ -370,14 +389,15 @@ final class ShortcutRecorderViewController: NSViewController {
 
     private func recordKey(_ event: NSEvent) {
         guard !event.isARepeat else { return }
-        let modifiers = KeyModifiers(eventFlags: event.modifierFlags)
+        var modifiers = KeyModifiers(eventFlags: event.modifierFlags)
+        if !held.contains(.fn) { modifiers.remove(.fn) }
         if modifiers.isEmpty && event.keyCode == UInt16(KeyCombo.escape.keyCode) {
+            candidate = nil
             dismiss(nil)
             return
         }
         if modifiers.isEmpty && event.keyCode == UInt16(KeyCombo.returnKey.keyCode) {
-            if let candidate {
-                onCommit?(candidate)
+            if candidate != nil {
                 dismiss(nil)
             } else {
                 NSSound.beep()
@@ -386,7 +406,8 @@ final class ShortcutRecorderViewController: NSViewController {
         }
         resetTaps()
         keyPressed = true
-        propose(.combo(KeyCombo(keyCode: Int64(event.keyCode), modifiers: modifiers)))
+        let key = Int64(event.keyCode)
+        propose(.combo(KeyCombo(keyCode: key, modifiers: modifiers)))
     }
 
     #if SETTINGS_PREVIEW
@@ -398,8 +419,7 @@ final class ShortcutRecorderViewController: NSViewController {
     #endif
 
     override func dismiss(_ sender: Any?) {
-        if presentingViewController != nil { super.dismiss(sender) }
-        onClose?()
+        if let onClose { onClose() } else { super.dismiss(sender) }
     }
 }
 
@@ -411,6 +431,7 @@ final class ShortcutRecorderViewController: NSViewController {
 @MainActor
 final class ShortcutRecorderField: NSView, NSPopoverDelegate {
     var onChange: ((Shortcut) -> Void)?
+    var shortcutProblem: (Shortcut) -> String? = DictationShortcut.problem(with:)
     var shortcut = DictationShortcut.standard {
         didSet { update() }
     }
@@ -433,7 +454,6 @@ final class ShortcutRecorderField: NSView, NSPopoverDelegate {
         reset.action = #selector(resetToDefault)
         reset.toolTip = "Reset to \(DictationShortcut.standard.displayName)"
         keys.alignment = .left
-        keys.placeholder = "Record Shortcut"
         for view in [keys, reset] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
@@ -496,6 +516,7 @@ final class ShortcutRecorderField: NSView, NSPopoverDelegate {
     private func record() {
         guard popover == nil else { return }
         let recorder = ShortcutRecorderViewController(current: shortcut)
+        recorder.shortcutProblem = shortcutProblem
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = recorder

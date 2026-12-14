@@ -265,7 +265,8 @@ private func testPublicCatalog(_ fixture: Fixture) throws {
     let expected: [(String, Int64)] = [
         ("whisper-turbo", 874_188_075), ("whisper-turbo-q5", 574_041_195),
         ("parakeet-ultra", 632_162_964), ("parakeet-redux", 220_304_193),
-        ("nemotron-unified-0.6b", 626_478_903), ("qwen3-asr-1.7b", 2_467_775_902),
+        ("nemotron-unified-0.6b", 626_478_903), ("nemotron-unified-streaming", 620_878_103),
+        ("qwen3-asr-1.7b", 2_467_775_902),
     ]
     try expect(rows.map(\.id) == expected.map(\.0), "catalog order: \(rows.map(\.id))")
     try expect(rows.map(\.bytes) == expected.map(\.1), "catalog sizes: \(rows.map(\.bytes))")
