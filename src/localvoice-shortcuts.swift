@@ -30,7 +30,7 @@ private let shortcutLog = Logger(subsystem: "com.localvoice.app", category: "sho
 /// `<modifier>,<taps>`: a repeated tap on one modifier key (`hotkey = ctrl,3`).
 struct ModifierTapHotkey: Hashable, Sendable {
     enum Modifier: String, CaseIterable, Sendable {
-        case ctrl, cmd, alt, shift
+        case ctrl, cmd, alt, shift, fn
 
         /// Left and right key codes (kVK_Control, kVK_RightControl, …).
         var keyCodes: [Int64] {
@@ -39,6 +39,7 @@ struct ModifierTapHotkey: Hashable, Sendable {
             case .cmd: [55, 54]
             case .alt: [58, 61]
             case .shift: [56, 60]
+            case .fn: [63]
             }
         }
 
@@ -48,6 +49,7 @@ struct ModifierTapHotkey: Hashable, Sendable {
             case .cmd: .command
             case .alt: .option
             case .shift: .shift
+            case .fn: .fn
             }
         }
     }
@@ -76,16 +78,18 @@ struct ModifierTapHotkey: Hashable, Sendable {
     var configValue: String { "\(modifier.rawValue),\(taps)" }
 }
 
-/// The four modifiers a key combination can hold, in macOS display order.
+/// Modifiers a key combination can hold, in display order.
 struct KeyModifiers: OptionSet, Hashable, Sendable {
     let rawValue: Int
     static let control = KeyModifiers(rawValue: 1)
     static let option = KeyModifiers(rawValue: 2)
     static let shift = KeyModifiers(rawValue: 4)
     static let command = KeyModifiers(rawValue: 8)
+    static let fn = KeyModifiers(rawValue: 16)
 
     /// (modifier, config name, glyph, spoken name, SF Symbol), in display order.
-    static let all: [(KeyModifiers, String, String, String, String)] = [
+    static let all: [(KeyModifiers, String, String, String, String?)] = [
+        (.fn, "fn", "Fn", "Fn", nil),
         (.control, "ctrl", "⌃", "Control", "control"),
         (.option, "alt", "⌥", "Option", "option"),
         (.shift, "shift", "⇧", "Shift", "shift"),
@@ -94,7 +98,7 @@ struct KeyModifiers: OptionSet, Hashable, Sendable {
     /// Accepted spellings in the config file.
     static let configNames: [String: KeyModifiers] = [
         "ctrl": .control, "control": .control, "alt": .option, "opt": .option, "option": .option,
-        "shift": .shift, "cmd": .command, "command": .command,
+        "shift": .shift, "cmd": .command, "command": .command, "fn": .fn, "globe": .fn,
     ]
 
     init(rawValue: Int) { self.rawValue = rawValue }
@@ -105,6 +109,7 @@ struct KeyModifiers: OptionSet, Hashable, Sendable {
         if flags.contains(.maskAlternate) { value.insert(.option) }
         if flags.contains(.maskShift) { value.insert(.shift) }
         if flags.contains(.maskCommand) { value.insert(.command) }
+        if flags.contains(.maskSecondaryFn) { value.insert(.fn) }
         self = value
     }
 
@@ -114,6 +119,7 @@ struct KeyModifiers: OptionSet, Hashable, Sendable {
         if flags.contains(.option) { value.insert(.option) }
         if flags.contains(.shift) { value.insert(.shift) }
         if flags.contains(.command) { value.insert(.command) }
+        if flags.contains(.function) { value.insert(.fn) }
         self = value
     }
 
@@ -193,6 +199,8 @@ struct KeyCombo: Hashable, Sendable {
 
     static let returnKey = KeyCombo(keyCode: 36, modifiers: [])
     static let escape = KeyCombo(keyCode: 53, modifiers: [])
+
+    var isTypingKey: Bool { modifiers.isEmpty && !KeyNames.functionKeys.contains(keyCode) }
 }
 
 /// What starts dictation: a key combination, two or more modifiers pressed together
@@ -201,6 +209,7 @@ enum Shortcut: Hashable, Sendable {
     case combo(KeyCombo)
     case chord(KeyModifiers)
     case taps(ModifierTapHotkey)
+    case doubleTap(Int64)
 
     /// `ctrl,3` (tap gesture), `ctrl+cmd` (modifiers alone) or `alt+space`,
     /// `shift+cmd+d` (key combination).
@@ -210,15 +219,19 @@ enum Shortcut: Hashable, Sendable {
             self = .taps(taps)
             return
         }
+        if raw.hasSuffix(",2"), let keyCode = KeyNames.keyCode(String(raw.dropLast(2))) {
+            self = .doubleTap(keyCode)
+            return
+        }
         // A comma only appears as the key itself ("cmd+,"); otherwise it is a malformed gesture.
         guard !raw.contains(",") || raw.hasSuffix("+,") || raw == "," else { return nil }
         var parts = raw.lowercased().split(separator: "+", omittingEmptySubsequences: false).map {
             $0.trimmingCharacters(in: .whitespaces)
         }
         guard let last = parts.last, !last.isEmpty else { return nil }
-        if parts.count >= 2, parts.allSatisfy({ KeyModifiers.configNames[$0] != nil }) {
+        if parts.allSatisfy({ KeyModifiers.configNames[$0] != nil }) {
             let modifiers = parts.reduce(into: KeyModifiers()) { $0.insert(KeyModifiers.configNames[$1]!) }
-            guard modifiers.count >= 2 else { return nil }
+            guard modifiers.count == parts.count else { return nil }
             self = .chord(modifiers)
             return
         }
@@ -235,6 +248,7 @@ enum Shortcut: Hashable, Sendable {
     var configValue: String {
         switch self {
         case let .taps(taps): taps.configValue
+        case let .doubleTap(keyCode): "\(KeyNames.name(keyCode)),2"
         case let .combo(combo):
             (KeyModifiers.all.filter { combo.modifiers.contains($0.0) }.map(\.1) + [KeyNames.name(combo.keyCode)])
                 .joined(separator: "+")
@@ -246,6 +260,25 @@ enum Shortcut: Hashable, Sendable {
     var combo: KeyCombo? {
         if case let .combo(combo) = self { return combo }
         return nil
+    }
+
+    var repeated: Bool {
+        switch self {
+        case .taps, .doubleTap: true
+        default: false
+        }
+    }
+
+    var derivedStreaming: Shortcut? {
+        switch self {
+        case let .chord(modifiers):
+            return ModifierTapHotkey.Modifier.allCases.first { $0.modifiers == modifiers }
+                .map { .taps(ModifierTapHotkey(modifier: $0, taps: 2)) }
+        case let .combo(combo) where combo.modifiers.isEmpty:
+            return .doubleTap(combo.keyCode)
+        default:
+            return nil
+        }
     }
 }
 
@@ -287,6 +320,8 @@ extension Shortcut {
         case let .taps(taps):
             let modifier = KeyModifiers.all.first { $0.0 == taps.modifier.modifiers }!
             return Array(repeating: Keycap(text: modifier.2, symbol: modifier.4), count: taps.taps)
+        case let .doubleTap(keyCode):
+            return Array(repeating: Keycap(text: KeyboardLayout.label(for: keyCode).label), count: 2)
         case let .combo(combo):
             let key = KeyboardLayout.label(for: combo.keyCode)
             return KeyModifiers.all.filter { combo.modifiers.contains($0.0) }.map { Keycap(text: $0.2, symbol: $0.4) }
@@ -302,6 +337,8 @@ extension Shortcut {
         switch self {
         case let .taps(taps):
             "\(KeyModifiers.all.first { $0.0 == taps.modifier.modifiers }!.2) ×\(taps.taps)"
+        case let .doubleTap(keyCode):
+            "\(KeyboardLayout.label(for: keyCode).label) ×2"
         case let .combo(combo):
             combo.modifiers.glyphs + KeyboardLayout.label(for: combo.keyCode).label
         case let .chord(modifiers):
@@ -316,6 +353,8 @@ extension Shortcut {
         case let .taps(taps):
             let counts = [2: "twice", 3: "three times", 4: "four times"]
             return "\(KeyModifiers.all.first { $0.0 == taps.modifier.modifiers }!.3) \(counts[taps.taps] ?? "")"
+        case let .doubleTap(keyCode):
+            return "\(KeyboardLayout.label(for: keyCode).label) twice"
         case let .combo(combo):
             return (KeyModifiers.all.filter { combo.modifiers.contains($0.0) }.map(\.3)
                 + [KeyboardLayout.label(for: combo.keyCode).label]).joined(separator: "-")
@@ -328,7 +367,7 @@ extension Shortcut {
     @MainActor
     var instruction: String {
         switch self {
-        case .taps: "tap \(spokenName)"
+        case .taps, .doubleTap: "tap \(spokenName)"
         case .combo, .chord: "press \(spokenName)"
         }
     }
@@ -347,24 +386,26 @@ enum DictationMode: String, CaseIterable, Sendable {
 
     var title: String {
         switch self {
-        case .toggle: "Toggle"
+        case .toggle: "Press to Start / Stop"
         case .hold: "Hold to Talk"
         case .hybrid: "Hybrid"
         }
     }
 }
 
-/// The one configurable shortcut: start and stop dictation (`dictate = …`).
-/// Return and Esc during a recording are fixed.
+/// The dictation shortcut. Return and Esc during classic dictation are fixed.
 enum DictationShortcut {
     static let configKey = "dictate"
     static let modeKey = "dictate-mode"
-    static let standard = Shortcut.taps(.standard)
+    static let standard = Shortcut.chord(.fn)
+    static let noticeKey = "onboarding.retiredStreamingShortcut"
 
     /// The configured mode. A tap gesture has nothing to hold, so it always toggles.
     static func mode(for shortcut: Shortcut? = nil, _ read: (String) -> String? = readSetting) -> DictationMode {
-        if case .taps = shortcut ?? current(read) { return .toggle }
-        return DictationMode(rawValue: read(modeKey)?.lowercased() ?? "") ?? .toggle
+        let shortcut = shortcut ?? current(read)
+        if shortcut.repeated { return .toggle }
+        let recommended: DictationMode = shortcut.derivedStreaming != nil ? .hold : .toggle
+        return DictationMode(rawValue: read(modeKey)?.lowercased() ?? "") ?? recommended
     }
 
     /// The configured shortcut, or the default. Falls back to the pre-1.5
@@ -377,12 +418,45 @@ enum DictationShortcut {
         return standard
     }
 
+    /// Capture the old binding for the update notice before retiring it. Preserve the
+    /// former implicit Ctrl triple-tap on existing installations.
+    static func migrateLiveText(in store: UserDefaults) {
+        let marker = "onboarding.singleDictationShortcut"
+        guard !store.bool(forKey: marker) else { return }
+        let read = store.string(forKey:)
+        let existing = ["model", "dictate", "hotkey", "dictate-mode", "streaming-hotkey",
+                        "dictate-stream-on-hold", "hybrid-streaming", "onboarding.readyShown"]
+            .contains { store.object(forKey: $0) != nil }
+        if existing && read(configKey) == nil && read("hotkey") == nil {
+            store.set(Shortcut.taps(.standard).configValue, forKey: configKey)
+        }
+        let shortcut = current(read)
+        let legacy = read("hybrid-streaming")
+        let hold = read("dictate-stream-on-hold")
+        let enabled = ["on", "true", "1", "yes"].contains((hold ?? legacy ?? "").lowercased())
+        if hold == nil && enabled && !shortcut.repeated { store.set("hybrid", forKey: modeKey) }
+        let binding = read("streaming-hotkey")
+        if existing, binding != "off", let old = Shortcut(config: binding) ?? shortcut.derivedStreaming {
+            store.set(old.configValue, forKey: noticeKey)
+        }
+        if read("live-text") == nil {
+            let live = !existing || (enabled && mode(for: shortcut, read) == .hybrid) || Shortcut(config: binding) != nil
+            store.set(live ? "on" : "off", forKey: "live-text")
+        }
+        for key in ["hybrid-streaming", "dictate-stream-on-hold", "streaming-hotkey", "streaming-mode"] {
+            store.removeObject(forKey: key)
+        }
+        store.set(true, forKey: marker)
+    }
+
     /// Why `shortcut` cannot start dictation, or nil.
     static func problem(with shortcut: Shortcut) -> String? {
+        if case .doubleTap = shortcut {
+            return "Choose a single key or a modifier tap sequence."
+        }
         if let combo = shortcut.combo, !KeyNames.functionKeys.contains(combo.keyCode),
-           combo.modifiers.isDisjoint(with: [.control, .option, .command]) {
-            // A plain or Shift-only key would fire while typing.
-            return "Add a modifier, like ⌘, ⌥ or ⌃."
+           combo.modifiers == .shift {
+            return "Choose the key by itself or add ⌘, ⌥, ⌃ or Fn."
         }
         if let combo = shortcut.combo, combo.modifiers.isEmpty,
            [KeyCombo.returnKey.keyCode, KeyCombo.escape.keyCode].contains(combo.keyCode) {
@@ -422,6 +496,8 @@ enum ShortcutKey {
 enum TapEvent: Sendable {
     case gesture
     case chord(ChordEvent)
+    case chordInterrupted
+    case tapInterrupted
     case key(keyCode: Int64, flags: UInt64, down: Bool)
 }
 
@@ -475,6 +551,7 @@ enum ChordEvent: Equatable, Sendable {
 
 struct ModifierChordDetector {
     var chord: KeyModifiers
+    var allowAdditionalModifiersWhileDown = false
     private var down = false
     // Since the modifiers were last all up: the chord was pressed, and
     // something other than the chord's own modifiers came in between.
@@ -489,7 +566,8 @@ struct ModifierChordDetector {
         var events: [ChordEvent] = []
         holding = held
         if !held.isSubset(of: chord) { voided = true }
-        if down && held != chord {
+        let stillHeld = allowAdditionalModifiersWhileDown ? chord.isSubset(of: held) : held == chord
+        if down && !stillHeld {
             down = false
             events.append(.released(clean: !voided))
         }
@@ -505,8 +583,11 @@ struct ModifierChordDetector {
     }
 
     /// A key, a click, caps lock or fn while modifiers are held.
-    mutating func otherInput() {
+    @discardableResult
+    mutating func otherInput() -> Bool {
+        let interrupted = down && !voided
         if !holding.isEmpty { voided = true }
+        return interrupted
     }
 
     mutating func reset() {
@@ -540,29 +621,44 @@ final class KeyboardTap: @unchecked Sendable {
         var gesture: ModifierTapHotkey?
         var chord: KeyModifiers?
         var keys: Set<Int64>
+        var catchChordInterruption = false
+        var allowAdditionalModifiersWhileDown = false
+        var capture: Set<KeyCombo> = []
+        var consumeFn = false
     }
 
     // Written on the main thread, read on the queue.
     private let lock = NSLock()
     private var pendingWatch: Watch?
+    // The tap callback uses these before events can reach the frontmost app.
+    private var capturedCombos: Set<KeyCombo>
+    private var consumeFn: Bool
+    private var swallowedKeys: Set<Int64> = []
+    private var physicalFnDown = false
+    private var swallowedFn = false
     // Queue only.
     private var counter = ModifierTapCounter(hotkey: .standard)
     private var gestureEnabled = false
     private var chord: ModifierChordDetector?
     private var keys: Set<Int64> = []
+    private var catchChordInterruption = false
+    private var fnDown = false
     // Set once in start(), before the tap thread exists.
     private var port: CFMachPort?
     private let queue = DispatchQueue(label: "com.localvoice.keyboard-tap", qos: .userInteractive)
     private let deliver: @Sendable (TapEvent) -> Void
-
     init(watch: Watch, deliver: @escaping @Sendable (TapEvent) -> Void) {
         self.deliver = deliver
         pendingWatch = watch
+        capturedCombos = watch.capture
+        consumeFn = watch.consumeFn
     }
 
     func setWatch(_ watch: Watch) {
         lock.lock()
         pendingWatch = watch
+        capturedCombos = watch.capture
+        consumeFn = watch.consumeFn
         lock.unlock()
     }
 
@@ -570,8 +666,7 @@ final class KeyboardTap: @unchecked Sendable {
     ///
     /// The tap is an active one (`.defaultTap`), which macOS allows with Accessibility,
     /// the permission pasting needs anyway; a listen-only tap is what Input Monitoring
-    /// is for. It never changes or drops an event: the callback returns each one as it
-    /// came.
+    /// is for. The callback intercepts only the keys needed for configured shortcuts.
     func start() -> Bool {
         if port != nil { return true }
         guard AXIsProcessTrusted() else {
@@ -588,10 +683,11 @@ final class KeyboardTap: @unchecked Sendable {
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask,
             callback: { _, type, event, info in
-                if let info {
-                    Unmanaged<KeyboardTap>.fromOpaque(info).takeUnretainedValue().received(type, event)
-                }
-                return Unmanaged.passUnretained(event)
+                guard let info else { return Unmanaged.passUnretained(event) }
+                let tap = Unmanaged<KeyboardTap>.fromOpaque(info).takeUnretainedValue()
+                let swallowed = tap.captureShortcut(type, event)
+                tap.received(type, event)
+                return swallowed ? nil : Unmanaged.passUnretained(event)
             },
             userInfo: context.toOpaque()
         ) else {
@@ -628,8 +724,48 @@ final class KeyboardTap: @unchecked Sendable {
         return true
     }
 
+    private func captureShortcut(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        guard event.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()),
+              event.getIntegerValueField(.eventSourceUserData) != Int64(getpid()) else { return false }
+        return lock.withLock {
+            let key = event.getIntegerValueField(.keyboardEventKeycode)
+            switch type {
+            case .tapDisabledByTimeout, .tapDisabledByUserInput:
+                physicalFnDown = false
+                swallowedFn = false
+                swallowedKeys.removeAll()
+                return false
+            case .flagsChanged where key == 63:
+                physicalFnDown = event.flags.contains(.maskSecondaryFn)
+                if physicalFnDown { swallowedFn = consumeFn }
+                let swallowed = swallowedFn
+                if !physicalFnDown { swallowedFn = false }
+                return swallowed
+            case .keyUp:
+                return swallowedKeys.remove(key) != nil
+            case .keyDown:
+                if swallowedKeys.contains(key) { return true }
+                guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return false }
+                var modifiers = KeyModifiers(cgFlags: event.flags)
+                if !physicalFnDown { modifiers.remove(.fn) }
+                if capturedCombos.contains(KeyCombo(keyCode: key, modifiers: modifiers)) {
+                    swallowedKeys.insert(key)
+                    return true
+                }
+                return false
+            default:
+                return false
+            }
+        }
+    }
+
     /// The tap's callback, on the tap thread: copy what the queue needs, nothing more.
     private func received(_ type: CGEventType, _ event: CGEvent) {
+        // Insertion can post keystrokes while a modifier chord is still held.
+        // They are our output, not a second user shortcut.
+        if type == .keyDown || type == .keyUp,
+           event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid())
+            || event.getIntegerValueField(.eventSourceUserData) == Int64(getpid()) { return }
         var input: TapInput
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
@@ -657,10 +793,12 @@ final class KeyboardTap: @unchecked Sendable {
     func process(_ input: TapInput) {
         if input.kind == .tapDisabled {
             counter.reset()
+            fnDown = false
             // Events were lost meanwhile, the chord's release among them perhaps:
             // a hold must not be left running.
             if chord?.isDown == true { deliver(.chord(.released(clean: false))) }
             chord?.reset()
+            deliver(.tapInterrupted)
             return
         }
         lock.lock()
@@ -670,42 +808,57 @@ final class KeyboardTap: @unchecked Sendable {
             if let gesture = watch.gesture { counter.hotkey = gesture }
             counter.reset()
             chord = watch.chord.map(ModifierChordDetector.init(chord:))
+            chord?.allowAdditionalModifiersWhileDown = watch.allowAdditionalModifiersWhileDown
             keys = watch.keys
+            catchChordInterruption = watch.catchChordInterruption
         }
         lock.unlock()
 
         let keyCode = input.keyCode
-        let flags = CGEventFlags(rawValue: input.flags)
+        var flags = CGEventFlags(rawValue: input.flags)
+        if input.kind == .flagsChanged && keyCode == 63 { fnDown = flags.contains(.maskSecondaryFn) }
+        if !fnDown { flags.remove(.maskSecondaryFn) }
+        let modifiers = KeyModifiers(cgFlags: flags)
+        let modifierDown: Bool? = if input.kind != .flagsChanged { nil }
+            else if keyCode == 63 { fnDown }
+            else if let mask = modifierKeyMasks[keyCode] { input.flags & mask != 0 }
+            else { nil }
         switch input.kind {
         case .tapDisabled:
             break
         case .mouseDown:
-            chord?.otherInput()
+            interruptChord()
         case .flagsChanged:
-            if modifierKeyMasks[keyCode] != nil {
-                for change in chord?.modifiersChanged(to: KeyModifiers(cgFlags: flags)) ?? [] {
+            if let modifierDown {
+                if let chord, chord.allowAdditionalModifiersWhileDown, chord.isDown,
+                   !modifiers.isSubset(of: chord.chord),
+                   self.chord?.otherInput() == true, catchChordInterruption { deliver(.chordInterrupted) }
+                for change in chord?.modifiersChanged(to: modifiers) ?? [] {
                     deliver(.chord(change))
                 }
+                if !modifierDown { return }
             } else {
-                chord?.otherInput()
+                interruptChord()
             }
-            // A modifier going up is not a press; caps lock, fn and unknown keys always count as one.
-            if let mask = modifierKeyMasks[keyCode], input.flags & mask == 0 { return }
-            if keyCode == 63, !flags.contains(.maskSecondaryFn) { return }
             if counter.press(isTapKey: counter.hotkey.modifier.keyCodes.contains(keyCode), at: input.time),
                gestureEnabled {
                 deliver(.gesture)
             }
         case .keyDown:
             _ = counter.press(isTapKey: false, at: input.time)
-            chord?.otherInput()
+            interruptChord()
             if keys.contains(keyCode), !input.autorepeat {
-                deliver(.key(keyCode: keyCode, flags: input.flags, down: true))
+                deliver(.key(keyCode: keyCode, flags: flags.rawValue, down: true))
             }
         case .keyUp:
-            if keys.contains(keyCode) { deliver(.key(keyCode: keyCode, flags: input.flags, down: false)) }
+            if keys.contains(keyCode) { deliver(.key(keyCode: keyCode, flags: flags.rawValue, down: false)) }
         }
     }
+
+    private func interruptChord() {
+        if chord?.otherInput() == true, catchChordInterruption { deliver(.chordInterrupted) }
+    }
+
 }
 
 private struct RunLoopSourceBox: @unchecked Sendable {
@@ -802,6 +955,15 @@ struct DictationPress {
 
     var mode: DictationMode { didSet { if mode != oldValue { state = .idle } } }
     private var state = State.idle
+    var isHolding: Bool {
+        if case .holding = state { return true }
+        return false
+    }
+
+    func hasHeld(at time: TimeInterval) -> Bool {
+        guard case let .holding(since, _) = state else { return false }
+        return time - since >= Self.holdThreshold
+    }
 
     init(mode: DictationMode) { self.mode = mode }
 
@@ -812,9 +974,11 @@ struct DictationPress {
         case .toggle:
             return .toggle
         case .hold:
+            guard !isHolding else { return nil }
             state = .holding(since: time, confirmed: false)
             return .start
         case .hybrid:
+            guard !isHolding else { return nil }
             if case let .latched(confirmed) = state {
                 if deferStop {
                     state = .closing(confirmed: confirmed)
@@ -887,16 +1051,17 @@ struct DictationPress {
         }
     }
 
-    /// The press is cut off from its release (the shortcut changes, a recorder
-    /// opens): what ends it now. A latched recording keeps running.
-    mutating func settle() -> DictationCommand? {
+    /// The press is cut off from its release. A latched recording normally keeps
+    /// running, unless the setting changes the way it would be stopped.
+    mutating func settle(includingLatched: Bool = false) -> DictationCommand? {
         switch state {
         case .holding, .closing:
             state = .idle
             return .stop
-        case let .latched(confirmed):
-            state = .latched(confirmed: confirmed)
-            return nil
+        case .latched:
+            guard includingLatched else { return nil }
+            state = .idle
+            return .stop
         case .idle, .ending:
             state = .idle
             return nil
@@ -936,6 +1101,7 @@ final class ShortcutController {
     var perform: ((DictationCommand) -> Void)?
     private var serviceReady = false
     private var recording = false
+    private var streamingOutput = false
     // A shortcut recorder is open: its keys must reach it, not start dictation.
     private var paused = false
     // Combinations that could not be registered (another app holds them); the tap
@@ -969,14 +1135,15 @@ final class ShortcutController {
         let current = DictationShortcut.current()
         let currentMode = DictationShortcut.mode(for: current)
         guard current != dictate || currentMode != mode else { return }
-        // A key held now would be let go under the new shortcut and not be seen.
-        if let command = press.settle() { send(command) }
+        if let command = press.settle(includingLatched: true) { send(command) }
         press.mode = currentMode
-        if current != dictate {
-            dictate = current
-            registerDictate()
-            tap.setWatch(watch)
-        }
+        dictate = current
+        registerDictate()
+    }
+
+    private var capturedDictate: KeyCombo? {
+        guard let combo = dictate.combo, combo.isTypingKey || combo.modifiers.contains(.fn) else { return nil }
+        return combo
     }
 
     /// The tap's view: the gesture or modifier chord dictation uses, and the keys it
@@ -985,14 +1152,23 @@ final class ShortcutController {
         // While a recorder is open nothing is tracked, so taps made in it do not
         // count toward a gesture after it closes.
         if paused { return .init(gesture: nil, chord: nil, keys: []) }
-        var keys: Set<Int64> = [ShortcutKey.escape, insert.keyCode, discard.keyCode]  // Esc also for Option+Esc
+        var watch = KeyboardTap.Watch(gesture: nil, chord: nil, keys: [insert.keyCode, discard.keyCode])
         switch dictate {
-        case let .taps(taps): return .init(gesture: taps, chord: nil, keys: keys)
-        case let .chord(modifiers): return .init(gesture: nil, chord: modifiers, keys: keys)
+        case let .taps(taps):
+            watch.gesture = taps
+            if serviceReady && taps.modifier == .fn { watch.consumeFn = true }
+        case let .chord(modifiers):
+            watch.chord = modifiers
+            watch.catchChordInterruption = mode != .toggle
+            watch.allowAdditionalModifiersWhileDown = mode != .toggle
+            if serviceReady && modifiers.contains(.fn) { watch.consumeFn = true }
         case let .combo(combo):
-            keys.insert(combo.keyCode)
-            return .init(gesture: nil, chord: nil, keys: keys)
+            watch.keys.insert(combo.keyCode)
+            if serviceReady, let capturedDictate { watch.capture.insert(capturedDictate) }
+        case .doubleTap:
+            break
         }
+        return watch
     }
 
     /// What dictation reports; delivered on the main thread.
@@ -1003,6 +1179,7 @@ final class ShortcutController {
             registerDictate()
         case .stopped:
             serviceReady = false
+            press = DictationPress(mode: mode)
             setRecording(false)
             registerDictate()
         case .recording(true):
@@ -1013,6 +1190,11 @@ final class ShortcutController {
             setRecording(false)
         case .idle:
             press.startFailed()
+        case let .streamingOutput(active):
+            guard recording else { return }
+            streamingOutput = active
+            if active { unregisterRecordingKeys() }
+            else if !paused { registerRecordingKeys() }
         }
     }
 
@@ -1036,17 +1218,16 @@ final class ShortcutController {
         paused = value
         // Unregister so the recorder can capture the combination itself.
         registerDictate()
-        tap.setWatch(watch)
         if recording {
             unregisterRecordingKeys()
             if !paused { registerRecordingKeys() }
         }
     }
 
-    private func register(_ id: HotkeyID, _ combo: KeyCombo) {
+    private func register(_ id: HotkeyID, _ combo: KeyCombo, fallback: Bool = true) {
         unswallowed = unswallowed.filter { $0.value != id }
         if !CarbonHotkeys.shared.register(id.rawValue, keyCode: combo.keyCode, modifiers: combo.modifiers.carbon,
-                                          action: { [weak self] pressed in self?.fired(id, pressed: pressed) }) {
+                                          action: { [weak self] pressed in self?.fired(id, pressed: pressed) }), fallback {
             unswallowed[combo] = id
         }
     }
@@ -1064,16 +1245,12 @@ final class ShortcutController {
     private func dictatePressed() {
         guard serviceReady, !paused else { return }
         let deferStop = if case .chord = dictate { true } else { false }
-        if let command = press.pressed(at: ProcessInfo.processInfo.systemUptime, deferStop: deferStop) {
-            send(command)
-        }
+        if let command = press.pressed(at: ProcessInfo.processInfo.systemUptime, deferStop: deferStop) { send(command) }
     }
 
-    /// `clean`: false when another key or click came while it was held (⌃⌘Q).
     private func dictateReleased(clean: Bool) {
-        if let command = press.released(at: ProcessInfo.processInfo.systemUptime, clean: clean) {
-            send(command)
-        }
+        let time = ProcessInfo.processInfo.systemUptime
+        if let command = press.released(at: time, clean: clean || press.hasHeld(at: time)) { send(command) }
     }
 
     private func unregister(_ id: HotkeyID) {
@@ -1084,14 +1261,16 @@ final class ShortcutController {
     /// A combination is taken from other apps only while a service is ready to
     /// act on it: not while the model loads, and not after dictation stopped.
     private func registerDictate() {
-        if let combo = dictate.combo, !paused, serviceReady {
+        if let combo = dictate.combo, capturedDictate == nil, !paused, serviceReady {
             register(.dictate, combo)
         } else {
             unregister(.dictate)
         }
+        tap.setWatch(watch)
     }
 
     private func registerRecordingKeys() {
+        guard !streamingOutput else { return }
         register(.discard, discard)
         register(.finish, insert)
     }
@@ -1103,22 +1282,25 @@ final class ShortcutController {
     private func setRecording(_ active: Bool) {
         guard active != recording else { return }
         recording = active
+        if !active { streamingOutput = false }
         unregisterRecordingKeys()
         if active && !paused { registerRecordingKeys() }
     }
 
-    private func handle(_ event: TapEvent) {
+    func handle(_ event: TapEvent) {
         guard !paused else { return }
         switch event {
+        case .tapInterrupted:
+            if let command = press.settle() { send(command) }
         case .gesture:
-            send(.toggle)
+            dictatePressed()
+        case .chordInterrupted:
+            if !press.hasHeld(at: ProcessInfo.processInfo.systemUptime) { dictateReleased(clean: false) }
         case .chord(.pressed):
             if mode != .toggle { dictatePressed() }
         case let .chord(.released(clean)):
             if mode != .toggle { dictateReleased(clean: clean) }
         case let .chord(.ended(clean)):
-            // Toggle waits for every modifier to be up, with nothing else in
-            // the whole sequence: ⌃⌘ then ⌘Space is Spotlight, not dictation.
             if mode == .toggle && clean { dictatePressed() }
         case let .key(keyCode, rawFlags, down):
             let modifiers = KeyModifiers(cgFlags: CGEventFlags(rawValue: rawFlags))
@@ -1132,9 +1314,14 @@ final class ShortcutController {
                 if let combo = dictate.combo, combo.keyCode == keyCode, unswallowed[combo] == .dictate {
                     dictateReleased(clean: true)
                 }
+                if capturedDictate?.keyCode == keyCode { dictateReleased(clean: true) }
                 return
             }
             let combo = KeyCombo(keyCode: keyCode, modifiers: modifiers)
+            if combo == capturedDictate {
+                dictatePressed()
+                return
+            }
             if let id = unswallowed[combo] {
                 if id == .dictate {
                     dictatePressed()
@@ -1146,7 +1333,7 @@ final class ShortcutController {
             // The plain keys are Carbon hotkeys and arrive there, swallowed.
             // With a modifier (Shift+Return) they still end the recording, as
             // as they always did, but reach the app as well.
-            guard recording, !modifiers.isEmpty, combo != dictate.combo else { return }
+            guard recording, !streamingOutput, !modifiers.isEmpty, combo != dictate.combo else { return }
             if keyCode == discard.keyCode {
                 send(.discard)
             } else if keyCode == insert.keyCode {

@@ -13,6 +13,22 @@ does it in Swift.
 
 ### Added
 
+- **Show Text as I Speak**: with the streaming Nemotron Unified 0.6B, the
+  text appears in the field while you speak and later recognition revises
+  the same passage, replacing the selection made before dictation. Where an
+  editor does not show back what was typed (a terminal prompt, for example),
+  new words go on at the cursor and earlier ones stay as they are; nothing
+  is ever deleted that LocalVoice cannot verify. On by default for new
+  installs. Config key `live-text`.
+- A single key, such as Fn or F5, can be the dictation shortcut. New
+  installs hold **Fn** to dictate and let go to finish; a single key holds
+  to talk by default.
+
+### Changed
+
+- Return and Esc end a recording only while live text is off. With it on,
+  they belong to the text field.
+
 - **Settings › Theme › Opacity**: a slider from Glass to Solid for every
   theme, from a trace of its colour on the glass to a pill nothing shows
   through. Untouched, each theme keeps its own opacity; Reset goes back to

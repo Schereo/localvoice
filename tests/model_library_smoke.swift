@@ -8,7 +8,7 @@ private struct ModelLibrarySmoke {
     private static let full = "whisper-turbo"
     private static let q5 = "whisper-turbo-q5"
     private static let parakeet = "parakeet-ultra"
-    private static let nemotron = "nemotron-unified-0.6b"
+    private static let nemotron = "nemotron-unified-streaming"
     private static let qwen = "qwen3-asr-1.7b"
 
     static func main() {
@@ -51,6 +51,8 @@ private struct ModelLibrarySmoke {
         backend.refresh()
         try waitFor("initial status") { backend.allows(.download, modelID: q5) }
         try expect(isActive(full), "Q8 should start active")
+        try expect(backend.models.filter { $0.name == "Nemotron Unified 0.6B" }.map(\.id) == [nemotron],
+                   "The library offers a single Nemotron row for both dictation modes")
         try expect(backend.models.first(where: { $0.id == "unremovable" })?.removable == false,
                    "A model the store cannot remove must not expose Remove")
         try expect(!backend.allows(.remove, modelID: full), "The selected Q8 model must not be removable")
@@ -231,6 +233,7 @@ private final class FakeStore: ModelLibraryStore, @unchecked Sendable {
             row("unremovable", "Unremovable", 463665005, removable: false),
             row("parakeet-ultra", "Parakeet Ultra", 632162964),
             row("nemotron-unified-0.6b", "Nemotron Unified 0.6B", 626478903),
+            row("nemotron-unified-streaming", "Nemotron Unified 0.6B", 620878103),
             row("qwen3-asr-1.7b", "Qwen3-ASR 1.7B", 2467775902),
             row("parakeet-redux", "Parakeet Redux", 220000000, state: .missing, reason: "Requires macOS 15+"),
         ]

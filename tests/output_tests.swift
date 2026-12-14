@@ -166,6 +166,16 @@ struct OutputTests {
                 try expect(!none.isLoaded, "nothing to load")
                 none.playStart()
             }),
+            ("an unconfirmed streaming edit is logged by kind of character, never by its text", {
+                try expectEqual(AXStreamingTextTarget.difference("Hallo\n", "Hallo"),
+                                "first difference at unit 5: field has U+000A, expected end of text")
+                try expectEqual(AXStreamingTextTarget.difference("ab\u{00a0}", "abc"),
+                                "first difference at unit 2: field has U+00A0, expected letter")
+                try expectEqual(AXStreamingTextTarget.difference("x\"\"", "x\"y"),
+                                "first difference at unit 2: field has U+0022, expected letter")
+                try expectEqual(AXStreamingTextTarget.difference("7", "4"),
+                                "first difference at unit 0: field has digit, expected digit")
+            }),
         ])
     }
 }

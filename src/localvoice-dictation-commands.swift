@@ -24,6 +24,8 @@ enum DictationEvent: Equatable, Sendable {
     case stopped
     /// A recording started (true) or stopped (false) collecting audio.
     case recording(Bool)
+    /// Live text has taken ownership of the recording's output.
+    case streamingOutput(Bool)
     /// A start came to nothing (the microphone failed to open).
     case idle
 }

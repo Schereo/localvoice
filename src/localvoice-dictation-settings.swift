@@ -19,7 +19,7 @@ struct DictationSettings {
     static let languages: Set<String> = ["de", "en", "auto"]
     /// The models that take a language hint; Parakeet always detects.
     static let languageModels: Set<String> = ["whisper-turbo", "whisper-turbo-q5",
-                                              "nemotron-unified-0.6b", "qwen3-asr-1.7b"]
+                                              "nemotron-unified-0.6b", "nemotron-unified-streaming", "qwen3-asr-1.7b"]
     private static let truthy: Set<String> = ["on", "true", "1", "yes"]
     private static let falsy: Set<String> = ["off", "false", "0", "no"]
 
@@ -60,7 +60,8 @@ struct DictationSettings {
     /// A model's language: its own choice where it takes one, else automatic.
     func language(for model: String) -> String {
         guard Self.languageModels.contains(model) else { return "auto" }
-        let value = (effective("language.\(model)") ?? "").lowercased()
+        let legacyLanguage = SelectedModel.supportsStreaming(model) ? effective("language.nemotron-unified-0.6b") : nil
+        let value = (effective("language.\(model)") ?? legacyLanguage ?? "").lowercased()
         return Self.languages.contains(value) ? value : "auto"
     }
 
@@ -93,7 +94,9 @@ struct DictationSettings {
 enum SelectedModel {
     static let key = "model"
     static let allowed = ["whisper-turbo", "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux",
-                          "nemotron-unified-0.6b", "qwen3-asr-1.7b"]
+                          "nemotron-unified-0.6b", "nemotron-unified-streaming", "qwen3-asr-1.7b"]
+
+    static func supportsStreaming(_ model: String?) -> Bool { model == "nemotron-unified-streaming" }
 
     /// The stored choice, if it names a model this build knows.
     static func current(in store: UserDefaults) -> String? {

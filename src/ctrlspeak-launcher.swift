@@ -155,9 +155,9 @@ func hotkeyVerb() -> String {
 func dictationHowTo() -> String {
     let hotkey = hotkeyDescription()
     switch DictationShortcut.mode() {
-    case .toggle: return "\(hotkeyVerb()) \(hotkey) in any app to start, and again to insert the text."
-    case .hold: return "Hold \(hotkey) in any app while you speak; let go to insert the text."
-    case .hybrid: return "Press \(hotkey) in any app to start and again to insert, or hold it while you speak."
+    case .toggle: return "\(hotkeyVerb()) \(hotkey) in any app to start, and again to finish."
+    case .hold: return "Hold \(hotkey) in any app while you speak; release to finish."
+    case .hybrid: return "Press \(hotkey) in any app to start and again to finish, or hold it while you speak."
     }
 }
 
@@ -812,12 +812,13 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     private var timer: Timer?
     private var fastPolling: Bool?
     private var activity: NSObjectProtocol?
-    private var previousActivationPolicy: NSApplication.ActivationPolicy?
     private var lastLogged: String?
     private let log = Logger(subsystem: "com.localvoice", category: "permissions")
     private var wasReady = false
+    private(set) var isPresented = false
     var onReady: (() -> Void)?
     var onClose: ((Bool) -> Void)?
+    var onChooseModel: (() -> Void)?
     var serviceState: (() -> SetupServiceState)?
 
     init(probe: (any PermissionProbe)? = nil, identity: BuildIdentity = .current,
@@ -959,22 +960,13 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
             }
             ledger.stampResume()
         }
-        if previousActivationPolicy == nil {
-            previousActivationPolicy = NSApp.activationPolicy()
-            // A menu-bar app is absent from Cmd-Tab. Setup sends the user to
-            // another app, so stay in the Dock and app switcher until closed.
-            if !NSApp.setActivationPolicy(.regular) {
-                log.error("Could not make the permission checklist a regular app window")
-            }
-        }
+        isPresented = true
         NSApp.unhide(nil)
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
         refresh()
     }
-
-    var isPresented: Bool { previousActivationPolicy != nil }
 
     /// The service started, became ready, stopped or failed.
     func serviceDidChange() { refresh() }
@@ -1019,14 +1011,16 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         ledger.clearResume()
         resumed = false
         lastGranted = nil
-        if let previousActivationPolicy {
-            self.previousActivationPolicy = nil
-            NSApp.setActivationPolicy(previousActivationPolicy)
-        }
+        isPresented = false
         onClose?(probe.read().allGranted)
     }
 
     @objc private func dismiss() { close() }
+
+    @objc private func chooseModel() {
+        guard probe.read().allGranted else { refresh(); return }
+        onChooseModel?()
+    }
 
     // MARK: State
 
@@ -1096,7 +1090,7 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     private func updateText(states: [PermissionRowState], ready: Bool, highlight: PermissionKind?) {
         let service = serviceState?()
         if ready {
-            heading.stringValue = service == .stopped ? "Permissions Are On" : "You’re All Set"
+            heading.stringValue = service == .ready ? "You’re All Set" : "Permissions Are On"
         } else {
             heading.stringValue = states.contains(.oldEntry) ? "Set Up LocalVoice Again" : "Set Up LocalVoice"
         }
@@ -1119,10 +1113,12 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
             }
         }
 
+        footerButton.action = #selector(dismiss)
         if ready {
             switch service {
             case .needsModel:
                 footer("One more step", "Choose a speech model. It runs on this Mac.", "Choose Model…")
+                footerButton.action = #selector(chooseModel)
             case let .starting(model):
                 footer("Starting dictation", "Loading \(model)…", "Done")
             case .ready:
@@ -1130,7 +1126,8 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
                 footer("Ready to dictate", dictationHowTo()
                        + (menuBar ? " Settings are under the LocalVoice icon in the menu bar." : ""), "Done")
             case .stopped:
-                footer("Dictation didn’t start", "Open Models to try again or choose another model.", "Done")
+                footer("Dictation didn’t start", "Try again or choose another model.", "Choose Model…")
+                footerButton.action = #selector(chooseModel)
             case nil:
                 footer("Permissions are on", "You can close this window.", "Done")
             }
@@ -1398,8 +1395,8 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
         let done = "\(kind.title) is on."
         let open = PermissionKind.allCases.filter { $0 != kind && states[$0.rawValue].isOpen }
         guard let next = open.first else {
-            guide.show(.success(text: "All set. \(appName) is ready.", detail: nil, button: "Back to \(appName)",
-                                enabled: true))
+            let detail = serviceState?() == .needsModel ? "Choose a speech model in \(appName) to finish setup." : nil
+            guide.show(.success(text: "Both permissions are on.", detail: detail, button: "Back to \(appName)", enabled: true))
             guide.onSuccess = { [weak self] in self?.backToApp() }
             return
         }
@@ -1466,6 +1463,11 @@ private final class PermissionChecklist: NSWindowController, NSWindowDelegate {
     }
 
 #if PERMISSIONS_PREVIEW
+    func previewPressChooseModel() {
+        precondition(footerButton.action == #selector(chooseModel))
+        footerButton.performClick(nil)
+    }
+
     /// Puts the window into one of the states the preview renders.
     func previewConfigure(_ scenario: String) {
         switch scenario {
@@ -1505,7 +1507,7 @@ func openPrivacyPane(_ anchor: String) {
 @MainActor
 private func runManagedSetup() -> Never {
     let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(.regular)
     let checklist = PermissionChecklist()
     checklist.onClose = { granted in
         exit(granted ? 0 : 1)
@@ -1613,6 +1615,7 @@ func hotkeyKeycap() -> (symbol: String, name: String, taps: Int) {
     case let .taps(taps):
         let keys: [ModifierTapHotkey.Modifier: (String, String)] = [
             .ctrl: ("⌃", "control"), .cmd: ("⌘", "command"), .alt: ("⌥", "option"), .shift: ("⇧", "shift"),
+            .fn: ("Fn", "fn"),
         ]
         let key = keys[taps.modifier] ?? ("⌃", "control")
         return (key.0, key.1, taps.taps)
@@ -1622,6 +1625,9 @@ func hotkeyKeycap() -> (symbol: String, name: String, taps: Int) {
         return (combo.modifiers.glyphs + (short[combo.keyCode] ?? label), label.lowercased(), 1)
     case let .chord(modifiers):
         return (modifiers.glyphs, "", 1)
+    case let .doubleTap(key):
+        let label = KeyboardLayout.label(for: key).label
+        return (label, label.lowercased(), 2)
     }
 }
 
@@ -1726,6 +1732,9 @@ private final class ReadyIllustrationView: NSView {
     private static let fieldFont = NSFont.systemFont(ofSize: 12)
 
     init(still: Bool) {
+        let live = SelectedModel.supportsStreaming(SelectedModel.current(in: settingsStore))
+            && DictationSettings(read: readSetting).flag("live-text")
+        let still = still || live || DictationShortcut.mode() == .hold
         self.still = still
         modifier = KeycapLayers(symbol: keycap.symbol, name: keycap.name, symbolSize: 30)
         super.init(frame: NSRect(origin: .zero, size: Self.size))
@@ -1733,8 +1742,7 @@ private final class ReadyIllustrationView: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
-        setAccessibilityLabel("Animation: \(verb.lowercased()) \(hotkey) to start, speak, \(verb.lowercased()) \(hotkey) "
-                              + "again to insert the text. \(discardKey) discards the recording.")
+        setAccessibilityLabel(dictationHowTo())
         guard let root = layer else { return }
 
         badge.cornerRadius = 11
@@ -1779,7 +1787,7 @@ private final class ReadyIllustrationView: NSView {
         field.addSublayer(caret)
 
         let captionTexts = still
-            ? ["\(verb) \(hotkey) to start, again to insert. \(discardKey) discards."]
+            ? [dictationHowTo()]
             : ["\(verb) \(hotkey) to start", "Speak…", "\(verb) \(hotkey) again to insert",
                "The text appears where you type", "\(discardKey) discards the recording"]
         for text in captionTexts {
@@ -1792,6 +1800,8 @@ private final class ReadyIllustrationView: NSView {
             captions.append(caption)
         }
 
+        escape.base.isHidden = live
+        escape.ripple.isHidden = live
         for sublayer in [modifier.ripple, escape.ripple, modifier.base, escape.base, badge, arrow, field, pill]
             + captions { root.addSublayer(sublayer) }
         if still {
@@ -2090,14 +2100,13 @@ private final class ReadyWindowController: NSWindowController, NSWindowDelegate 
         subtitle.alignment = .center
 
         let hotkey = hotkeyDescription()
+        let gesture: String = switch DictationShortcut.mode() {
+        case .toggle: "\(hotkeyVerb()) **\(hotkey)** to start. Repeat to finish."
+        case .hold: "Hold **\(hotkey)** while you speak. Release to finish."
+        case .hybrid: "Tap **\(hotkey)** to start or stop, or hold it while you speak."
+        }
         let steps = NSStackView(views: [
-            Self.step("keyboard", DictationShortcut.mode() == .hold
-                      ? "Hold **\(hotkey)** in any app while you speak."
-                      : "\(hotkeyVerb()) **\(hotkey)** in any app to start."),
-            Self.step("return", (DictationShortcut.mode() == .hold
-                                 ? "Let go or press **Return** to insert the text. "
-                                 : "\(hotkeyVerb()) again or press **Return** to insert the text. ")
-                      + "**Esc** discards."),
+            Self.step("keyboard", gesture),
             Self.step(menuBar ? localVoiceTemplateIcon() : Self.stepSymbol("gearshape"),
                       menuBar ? "Models and **Settings** are under this icon in the menu bar."
                               : "Open LocalVoice again to change models or **Settings**."),
@@ -2183,10 +2192,16 @@ private final class ReadyWindowController: NSWindowController, NSWindowDelegate 
         return row
     }
 
-    func present() {
-        NSApp.activate(ignoringOtherApps: true)
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+    func present(activate: Bool) {
+        if activate {
+            NSApp.unhide(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if activate || NSApp.isActive {
+            window?.makeKeyAndOrderFront(nil)
+        } else {
+            window?.orderFront(nil)
+        }
     }
 
     @objc private func openSettings() {
@@ -2195,6 +2210,18 @@ private final class ReadyWindowController: NSWindowController, NSWindowDelegate 
     }
 
     @objc private func finish() { close() }
+
+#if PERMISSIONS_PREVIEW
+    func previewPressStartDictating() {
+        loginToggle.state = .off
+        finish()
+    }
+
+    func previewPressOpenSettings() {
+        loginToggle.state = .off
+        openSettings()
+    }
+#endif
 
     func windowWillClose(_ notification: Notification) {
         if !loginToggle.isHidden, loginToggle.state == .on {
@@ -2804,6 +2831,8 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private(set) var page: SettingsPage = .dictation
 
     private let shortcutField = ShortcutRecorderField()
+    private let liveText = NSSwitch()
+    private var liveTextRow: SettingsRow?
     private let dictationMode = NSPopUpButton()
     private var hotkeyRow: SettingsRow?
     private let microphone = NSPopUpButton()
@@ -2864,6 +2893,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
 
         let toggles: [(NSSwitch, String, String)] = [
             (preview, "live-preview", "Live Preview"), (standby, "mic-standby", "Microphone Standby"),
+            (liveText, "live-text", "Show Text as I Speak"),
             (pauseMedia, "pause-media", "Pause Media"), (sounds, "sounds", "Sounds"),
             (menuBar, "menubar", "Show in Menu Bar"),
             (login, "", "Launch at Login"),
@@ -2877,12 +2907,10 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         }
 
         shortcutField.onChange = { [weak self] shortcut in self?.saveShortcut(shortcut) }
-        configure(dictationMode, label: "Hotkey Mode", action: #selector(changeDictationMode))
+        shortcutField.shortcutProblem = DictationShortcut.problem(with:)
+        configure(dictationMode, label: "How to Dictate", action: #selector(changeDictationMode))
         setItems(DictationMode.allCases.map { ($0.title, $0.rawValue) }, on: dictationMode)
         dictationMode.widthAnchor.constraint(equalToConstant: dictationMode.fittingSize.width).isActive = true
-        let hotkey = NSStackView(views: [shortcutField, dictationMode])
-        hotkey.spacing = 8
-
         vocabulary.delegate = self
         vocabulary.tokenStyle = .rounded
         vocabulary.tokenizingCharacterSet = CharacterSet(charactersIn: ",\n")
@@ -2931,10 +2959,18 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
             reserve: 40)
         loginRow = loginItem
 
-        hotkeyRow = SettingsRow(symbol: "keyboard.fill", fallback: "keyboard", tint: .systemGray, title: "Hotkey",
-                                detail: Self.modeHelp(.hybrid), accessory: hotkey, separator: false)
+        let shortcutRow = SettingsRow(symbol: "keyboard.fill", tint: .systemGray, title: "Dictation Shortcut",
+                                      detail: "Use this shortcut in any app.", accessory: shortcutField, separator: false)
+        hotkeyRow = SettingsRow(symbol: "mic", tint: .systemBlue, title: "How to Dictate",
+                                detail: Self.modeHelp(.hybrid), accessory: dictationMode)
+        let liveRow = SettingsRow(symbol: "text.cursor", tint: .systemBlue, title: "Show Text as I Speak",
+                                  detail: "Type into the text field while you speak instead of inserting at the end.",
+                                  accessory: liveText, reserve: 40)
+        liveTextRow = liveRow
         let dictation = card("Dictation", [
+            shortcutRow,
             hotkeyRow!,
+            liveRow,
             microphoneRow,
             vocabularyRow,
         ])
@@ -3208,6 +3244,8 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     private func refreshLive() {
         guard isViewLoaded else { return }
         onStatus?(status?() ?? SettingsStatus(text: "Dictation is off", level: .off))
+        let showsStreamingSettings = liveTextRow?.isHidden == false
+        if showsStreamingSettings != SelectedModel.supportsStreaming(selectedModel?()) { showDictationMode() }
         updateVocabularyAvailability()
         refreshUpdates()
         let service = SMAppService.mainApp.status
@@ -3481,23 +3519,23 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     /// The mode menu follows the shortcut: a tap gesture has nothing to hold.
     private func showDictationMode() {
         let shortcut = shortcutField.shortcut
+        let supported = SelectedModel.supportsStreaming(selectedModel?())
         let mode = DictationShortcut.mode(for: shortcut)
         select(mode.rawValue, fallback: DictationMode.toggle.rawValue, on: dictationMode)
-        if case .taps = shortcut {
-            dictationMode.isEnabled = false
-            dictationMode.toolTip = "Tap gestures always toggle. Pick a key combination or modifiers to hold."
-        } else {
-            dictationMode.isEnabled = true
-            dictationMode.toolTip = nil
-        }
-        hotkeyRow?.setDetail(Self.modeHelp(mode))
+        dictationMode.isEnabled = !shortcut.repeated
+        dictationMode.toolTip = shortcut.repeated ? "Tap gestures always toggle." : nil
+        hotkeyRow?.setDetail(shortcut.repeated ? "Tap sequences can only start and stop dictation." : Self.modeHelp(mode))
+        liveText.state = Self.isOn("live-text", default: false) ? .on : .off
+        let changed = liveTextRow?.isHidden != !supported
+        liveTextRow?.isHidden = !supported
+        if changed { onContentChange?() }
     }
 
     private static func modeHelp(_ mode: DictationMode) -> String {
         switch mode {
         case .toggle: "Starts and stops dictation in any app."
-        case .hold: "Hold while you speak; let go to insert."
-        case .hybrid: "Press to toggle, or hold while you speak."
+        case .hold: "Hold while you speak; release to finish."
+        case .hybrid: "Tap to start or stop. Hold to dictate until release."
         }
     }
 
@@ -3509,9 +3547,16 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
     }
 
     private func saveShortcut(_ shortcut: Shortcut) {
-        showDictationMode()
+        if let problem = shortcutField.shortcutProblem(shortcut) {
+            refresh()
+            message.stringValue = problem
+            message.isHidden = false
+            onContentChange?()
+            return
+        }
         let written = DictationShortcut.save(shortcut)
         if !written { refresh() }
+        showDictationMode()
         message.stringValue = written ? "" : "Could not save the shortcut."
         message.isHidden = written
         onContentChange?()
@@ -3735,7 +3780,7 @@ final class AppOverlay: OverlaySink, @unchecked Sendable {
 // MARK: - Managed service
 
 @MainActor
-private final class ManagedService: NSObject, NSApplicationDelegate {
+private final class ManagedService: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private struct Switch {
         let model: String
         let fallback: String?
@@ -3752,6 +3797,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     // One store for the library and service starts, so a model the library verified is
     // not hashed again when dictation starts with it.
     private let modelStore: ModelStore
+    private let permissionProbe: any PermissionProbe
     // The start whose model is being verified; a newer start or a stop supersedes it.
     private var resolving: UUID?
     private var updater: AppUpdater?
@@ -3772,6 +3818,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private var libraryStopped = false
     private var permissionChecklist: PermissionChecklist?
     private var readyWindow: ReadyWindowController?
+    // A minimized or hidden Settings window still belongs in the app switcher.
+    private var settingsOpen = false
     // Set when the permissions were completed in this run; the first ready model then
     // gets the ready screen (as does the very first ready model of an install).
     private var setupCompletedThisRun = false
@@ -3786,9 +3834,10 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     // Global shortcuts; they hand their commands to `service`.
     private let shortcuts = ShortcutController()
 
-    init(config: [String: String], arguments: [String]) throws {
+    init(config: [String: String], arguments: [String], permissionProbe: (any PermissionProbe)? = nil) throws {
         self.config = config
         self.arguments = arguments
+        self.permissionProbe = permissionProbe ?? LivePermissionProbe()
         modelStore = ModelStore(engine: config["engine"].map { URL(fileURLWithPath: $0) })
         let files = FileManager.default
         var data = files.homeDirectoryForCurrentUser
@@ -3810,6 +3859,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         instanceLock = descriptor
         // With the lock held: no other copy reads or writes the choice meanwhile.
         SelectedModel.migrate(from: data.appendingPathComponent("selected-model"), into: settingsStore)
+        DictationShortcut.migrateLiveText(in: settingsStore)
+        shortcuts.reloadConfig()
         // Dictation's log (never transcripts), where the Python service kept its own.
         DictationLog.shared = DictationLog(file: data.appendingPathComponent("service.log"))
         super.init()
@@ -3846,9 +3897,13 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         shortcuts.perform = { [weak self] command in self?.service?.handle(command) }
         if permissionsGranted {
             startUpdater()
-            start(savedModel ?? Self.defaultModel)
-            // Opened again mid-setup: finish on the setup window, which
-            // opens Models on Done if no model is chosen yet.
+#if LOCALVOICE_DEV_BUILD
+            let initialModel = savedModel ?? (DevPipelineTest.recording != nil ? Self.defaultModel : nil)
+#else
+            let initialModel = savedModel
+#endif
+            if let initialModel { start(initialModel) }
+            // Opened again mid-setup: show the checklist and let its user continue to Models.
             if PermissionLedger.standard.resumeIsFresh {
                 setupPermissions()
             } else if savedModel == nil {
@@ -3896,7 +3951,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         // was read and checked gets here; an unusable one has ended the app.
         if DevPipelineTest.recording != nil { return true }
 #endif
-        return microphoneState() == .granted && accessibilityState() == .granted
+        return permissionProbe.read().allGranted
     }
 
     /// Settings written in this app apply at once (dictation reads most of them per
@@ -3938,9 +3993,11 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if permissionChecklist?.isPresented == true || !permissionsGranted {
             setupPermissions()
+        } else if let readyWindow, !settingsOpen || readyWindow.window?.isMainWindow == true {
+            readyWindow.present(activate: true)
         } else {
             // The section last shown, or Models while no model is chosen.
-            showSettings(savedModel == nil ? .models : nil)
+            showSettings(!settingsOpen && savedModel == nil ? .models : nil)
         }
         return true
     }
@@ -3954,7 +4011,9 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private func showModels() { showSettings(.models) }
 
     /// Opens Settings at `page`, or at the section it showed last.
-    private func showSettings(_ page: SettingsPage? = nil) {
+    private func showSettings(_ page: SettingsPage? = nil, continuingSetup: Bool = false) {
+        settingsOpen = true
+        setWindowActivationPolicy(.regular)
         library?.refresh()
         if settingsWindow == nil {
             let controller = SettingsViewController()
@@ -3966,7 +4025,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                     backend: library,
                     notice: "Models run locally. Language changes apply to the next dictation.",
                     readLanguage: { id in
-                        DictationLanguage(rawValue: readSetting("language.\(id)")?.lowercased() ?? "") ?? .auto
+                        DictationLanguage(rawValue: DictationSettings(read: readSetting).language(for: id)) ?? .auto
                     },
                     saveLanguage: { id, language in
                         DictationLanguage.canSelect(for: id) && writeSetting("language.\(id)", language.rawValue)
@@ -3975,7 +4034,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
                         // The ready screen says all this when it is up.
                         if self?.presentingReady == true { return nil }
                         let menuBar = ["on", "true", "1", "yes"].contains(readSetting("menubar")?.lowercased() ?? "on")
-                        return dictationHowTo() + " Esc discards."
+                        return dictationHowTo()
                             + (menuBar ? " Settings stay under the LocalVoice icon in the menu bar." : "")
                     },
                     embedded: true, top: SettingsMetrics.top
@@ -3996,6 +4055,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             let split = SettingsSplitViewController(settings: controller)
             let window = NSWindow(contentViewController: split)
             window.isReleasedWhenClosed = false
+            window.delegate = self
             split.configure(window)
             window.center()
             // Buttons come and go; keep Tab order in step with them.
@@ -4006,30 +4066,63 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         if let page { split?.show(page) }
         split?.settings.refresh()
         split?.fitWindow()
+        NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if settingsWindow?.isMiniaturized == true { settingsWindow?.deminiaturize(nil) }
         settingsWindow?.makeKeyAndOrderFront(nil)
+        if continuingSetup { settingsWindow?.orderFrontRegardless() }
+        if let window = settingsWindow, let previous = settingsStore.string(forKey: DictationShortcut.noticeKey) {
+            let notice = NSAlert()
+            notice.messageText = "One shortcut for dictation"
+            notice.informativeText = "Your separate streaming shortcut (\(previous)) is no longer active. Use your dictation shortcut for both kinds of output. You can change Show Text as I Speak in Dictation settings."
+            notice.beginSheetModal(for: window)
+            settingsStore.removeObject(forKey: DictationShortcut.noticeKey)
+        }
     }
 
     private func setupPermissions() {
         if permissionChecklist == nil {
-            let checklist = PermissionChecklist()
+            let checklist = PermissionChecklist(probe: permissionProbe, ledger: PermissionLedger(store: settingsStore))
             checklist.onReady = { [weak self] in self?.permissionsBecameReady() }
-            checklist.onClose = { [weak self] granted in
-                guard let self else { return }
-                if granted && self.savedModel == nil { self.showModels() }
-            }
+            checklist.onClose = { [weak self] _ in self?.updateWindowActivationPolicy() }
+            checklist.onChooseModel = { [weak self] in self?.continueToModels() }
             checklist.serviceState = { [weak self] in self?.setupServiceState ?? .stopped }
             permissionChecklist = checklist
         }
         waitingForPermissions = !permissionsGranted
+        setWindowActivationPolicy(.regular)
         permissionChecklist?.present()
+    }
+
+    private func continueToModels() {
+        showSettings(.models, continuingSetup: true)
+        // Keep the checklist available until the next window is actually on screen.
+        guard settingsWindow?.isVisible == true else { return }
+        permissionChecklist?.close()
+    }
+
+    private func updateWindowActivationPolicy() {
+        let hasOpenWindow = settingsOpen || readyWindow != nil || permissionChecklist?.isPresented == true
+        setWindowActivationPolicy(hasOpenWindow ? .regular : .accessory)
+    }
+
+    private func setWindowActivationPolicy(_ policy: NSApplication.ActivationPolicy) {
+        if NSApp.activationPolicy() != policy, !NSApp.setActivationPolicy(policy) {
+            dictationLog.error("Could not update LocalVoice’s Dock visibility.")
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === settingsWindow else { return }
+        settingsOpen = false
+        updateWindowActivationPolicy()
     }
 
     private func permissionsBecameReady() {
         waitingForPermissions = false
         setupCompletedThisRun = true
         startUpdater()
-        if service == nil, let savedModel {
+        if service == nil, resolving == nil, let savedModel {
             start(savedModel)
         }
     }
@@ -4102,8 +4195,8 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
     private func start(_ model: String) {
         guard !stopping else { return }
         guard permissionsGranted else {
-            failedStart(model)
             setupPermissions()
+            failedStart(model)
             return
         }
         library?.setLoadingModel(model)
@@ -4181,6 +4274,12 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
             onMain {
                 guard self.isLive(token) else { return }
                 shortcuts.dictation(.recording(value))
+            }
+        }
+        dictation.onStreamingOutputChanged = { [self] active in
+            onMain {
+                guard self.isLive(token) else { return }
+                shortcuts.dictation(.streamingOutput(active))
             }
         }
 #if LOCALVOICE_DEV_BUILD
@@ -4263,7 +4362,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         overlay.prepare()
         startUpdater()
         // Decide before the library updates, so its own "ready" note stays quiet.
-        let showReady = setupCompletedThisRun || !UserDefaults.standard.bool(forKey: Self.readyShownKey)
+        let showReady = setupCompletedThisRun || !settingsStore.bool(forKey: Self.readyShownKey)
         if showReady { presentingReady = true }
         library?.setActiveModel(model)
         library?.setLoadingModel(nil)
@@ -4278,20 +4377,25 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
 
     private func presentReady(_ model: String) {
         setupCompletedThisRun = false
-        UserDefaults.standard.set(true, forKey: Self.readyShownKey)
-        // The setup window has done its job; the ready screen takes over.
-        if permissionChecklist?.isPresented == true { permissionChecklist?.close() }
+        settingsStore.set(true, forKey: Self.readyShownKey)
         let menuBar = ["on", "true", "1", "yes"].contains(readSetting("menubar")?.lowercased() ?? "on")
         let name = library?.models.first { $0.id == model }?.name
         let ready = ReadyWindowController(modelName: name, menuBar: menuBar)
         ready.onSettings = { [weak self] in self?.showSettings() }
-        ready.onClose = { [weak self] in
-            self?.presentingReady = false
-            self?.readyWindow = nil
+        ready.onClose = { [weak self, weak ready] in
+            guard let self, self.readyWindow === ready else { return }
+            presentingReady = false
+            readyWindow = nil
+            updateWindowActivationPolicy()
         }
-        readyWindow?.close()
+        let previous = readyWindow
         readyWindow = ready
-        ready.present()
+        setWindowActivationPolicy(.regular)
+        ready.present(activate: false)
+        previous?.close()
+        if ready.window?.isVisible == true, permissionChecklist?.isPresented == true {
+            permissionChecklist?.close()
+        }
     }
 
     /// Dictation for `model` has stopped: a switch continues, a wedge gets one fresh
@@ -4341,7 +4445,7 @@ private final class ManagedService: NSObject, NSApplicationDelegate {
         releaseGate()
         library?.setLoadingModel(nil)
         library?.refresh(error: "LocalVoice could not start \(modelName(model)). Click Use to try again.")
-        showModels()
+        if permissionChecklist?.isPresented != true { showModels() }
         permissionChecklist?.serviceDidChange()
     }
 
@@ -4429,14 +4533,83 @@ enum LocalVoiceLauncher {
 #if PERMISSIONS_PREVIEW
 // Renders the permission window offscreen. Nothing here reads or changes real permissions:
 //   PERMISSIONS_PREVIEW_SCENARIO = fresh | resumed | waiting | attention | oldentry | restricted |
-//                                  complete | complete-model | panel | panel-success
+//                                  complete | complete-model | panel | panel-success | handoff
 //   PERMISSIONS_PREVIEW_SNAPSHOT = <path without .png>   (omit to keep the window open)
 //   PERMISSIONS_PREVIEW_APPEARANCE = light | dark
 @MainActor
 private final class PreviewPermissionProbe: PermissionProbe {
-    let snapshot: PermissionSnapshot
+    var snapshot: PermissionSnapshot
     init(_ snapshot: PermissionSnapshot) { self.snapshot = snapshot }
     func read() -> PermissionSnapshot { snapshot }
+}
+
+@MainActor
+private extension ManagedService {
+    func checkPermissionHandoff(using probe: PreviewPermissionProbe) {
+        let app = NSApplication.shared
+        begin()
+        guard let checklist = permissionChecklist, let permissionWindow = checklist.window else {
+            preconditionFailure("Expected the Permissions window")
+        }
+        probe.snapshot.accessibility = true
+        checklist.serviceDidChange()
+        precondition(permissionWindow.isVisible && settingsWindow == nil,
+                     "Granting permissions should leave the checklist open until the user continues")
+        failedStart(Self.defaultModel)
+        precondition(permissionWindow.isVisible && settingsWindow == nil,
+                     "A model failure must not take over the Permissions window")
+        permissionWindow.close()
+        precondition(settingsWindow == nil && app.activationPolicy() == .accessory,
+                     "Closing the checklist is not the same as continuing setup")
+
+        setupPermissions()
+        checklist.previewPressChooseModel()
+        guard let models = settingsWindow, let split = models.contentViewController as? SettingsSplitViewController else {
+            preconditionFailure("Choose Model should open Settings")
+        }
+        precondition(!permissionWindow.isVisible && models.isVisible && split.settings.page == .models,
+                     "Choose Model should take the user from Permissions to Models")
+        precondition(app.activationPolicy() == .regular,
+                     "LocalVoice should stay in the Dock and app switcher during the handoff")
+        setupPermissions()
+        models.close()
+        precondition(permissionWindow.isVisible && app.activationPolicy() == .regular,
+                     "Closing Models must not hide an open Permissions window")
+        permissionWindow.close()
+        precondition(app.activationPolicy() == .accessory,
+                     "LocalVoice should go back to the menu bar when setup windows are closed")
+
+        SelectedModel.save(Self.defaultModel, in: settingsStore)
+        showSettings(.general)
+        precondition(app.activationPolicy() == .regular && models.isVisible,
+                     "Opening ordinary Settings should put LocalVoice in the Dock")
+
+        presentReady(Self.defaultModel)
+        guard let ready = readyWindow else { preconditionFailure("Expected the Ready window") }
+        ready.previewPressStartDictating()
+        precondition(readyWindow == nil && models.isVisible && app.activationPolicy() == .regular,
+                     "Start Dictating should leave the Settings window and Dock entry available")
+
+        // A hidden window still counts as open. Reopening from the Dock restores its page.
+        models.orderOut(nil)
+        precondition(app.activationPolicy() == .regular, "Hiding Settings should not remove the Dock entry")
+        _ = applicationShouldHandleReopen(app, hasVisibleWindows: false)
+        precondition(models.isVisible && split.settings.page == .general,
+                     "Reopening should return to the same Settings page")
+        models.close()
+        precondition(app.activationPolicy() == .accessory,
+                     "Closing the last window should return LocalVoice to the menu bar")
+
+        presentReady(Self.defaultModel)
+        guard let ready = readyWindow else { preconditionFailure("Expected the Ready window") }
+        precondition(ready.window?.isVisible == true && app.activationPolicy() == .regular,
+                     "The Ready window should be reachable even without Settings")
+        ready.previewPressOpenSettings()
+        precondition(readyWindow == nil && models.isVisible && app.activationPolicy() == .regular,
+                     "Open Settings should preserve the Dock entry across the handoff")
+        models.close()
+        precondition(app.activationPolicy() == .accessory)
+    }
 }
 
 @MainActor
@@ -4445,6 +4618,21 @@ private enum PermissionPreview {
         let environment = ProcessInfo.processInfo.environment
         let scenario = environment["PERMISSIONS_PREVIEW_SCENARIO"] ?? "fresh"
         let app = NSApplication.shared
+        if scenario == "handoff" {
+            precondition(environment["LOCALVOICE_DATA_DIR"]?.isEmpty == false &&
+                         environment["LOCALVOICE_MODELS_DIR"]?.isEmpty == false, "Use scratch data and model directories")
+            let suite = "localvoice.permissions.handoff.\(UUID().uuidString)"
+            guard let store = UserDefaults(suiteName: suite) else { exit(1) }
+            settingsStore = store
+            app.setActivationPolicy(.accessory)
+            let probe = PreviewPermissionProbe(PermissionSnapshot(microphone: .granted, accessibility: false))
+            guard let service = try? ManagedService(config: [:], arguments: [], permissionProbe: probe) else { exit(1) }
+            app.delegate = service
+            service.checkPermissionHandoff(using: probe)
+            store.removePersistentDomain(forName: suite)
+            print("Permissions handoff smoke: ok")
+            return
+        }
         app.setActivationPolicy(.regular)
         if let appearance = environment["PERMISSIONS_PREVIEW_APPEARANCE"] {
             app.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
@@ -4469,7 +4657,7 @@ private enum PermissionPreview {
         if scenario.hasPrefix("ready") {
             let ready = ReadyWindowController(modelName: "Whisper Large V3 Turbo", menuBar: true,
                                               still: scenario == "ready-still")
-            ready.present()
+            ready.present(activate: true)
             if let path = environment["PERMISSIONS_PREVIEW_SNAPSHOT"] {
                 let delay = Double(environment["PERMISSIONS_PREVIEW_DELAY"] ?? "") ?? 1.0
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) {

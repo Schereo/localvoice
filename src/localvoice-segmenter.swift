@@ -16,7 +16,7 @@ import Foundation
 //   tail. The ticker (DictationService) decodes the open segment once that tail reaches
 //   four chunks; if nothing but quiet audio followed, the segment reuses that decode
 //   instead of being decoded again.
-// - Streaming models get fixed-size chunks instead of segments (none is offered now).
+// - Streaming models get fixed-size chunks instead of segments.
 
 
 struct TranscriptionJob {
@@ -405,11 +405,13 @@ final class AudioSegmenter: @unchecked Sendable {
 
     func startStreaming(chunkMilliseconds: Int, onChunk: @escaping @Sendable ([Float], Bool) -> Void) {
         lock.withLock {
-            guard !collecting else { return }
+            guard !collecting, chunkMilliseconds > 0 else { return }
             streaming = true
             onStreamingChunk = onChunk
             streamingChunkSamples = dictationSampleRate * chunkMilliseconds / 1000
-            streamingBuffer = []
+            streamingBuffer = onset.flatMap { $0 }
+            onset.removeAll()
+            onsetSamples = 0
             resetCollected()
             currentRecording += 1
             setCollecting(true)
@@ -441,7 +443,7 @@ final class AudioSegmenter: @unchecked Sendable {
     private func collectStreaming(_ chunk: [Float]) {
         streamingBuffer.append(contentsOf: chunk)
         level = rootMeanSquare(chunk)
-        if streamingBuffer.count >= streamingChunkSamples {
+        while streamingBuffer.count >= streamingChunkSamples {
             let samples = Array(streamingBuffer[0..<streamingChunkSamples])
             streamingBuffer.removeFirst(streamingChunkSamples)
             onStreamingChunk?(samples, false)

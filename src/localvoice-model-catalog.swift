@@ -74,11 +74,10 @@ private let parakeetCommon = compiled("Preprocessor", [
 // One file each, kept under its Hugging Face name.
 private let whisperCppRepo = "ggerganov/whisper.cpp"
 private let whisperCppRevision = "5359861c739e955e79d9a303bcbc70fb988958b1"
-
 enum ModelCatalog {
     // The Qwen revision, sizes, and LFS hashes are from the Hugging Face model API.
     // The small-file SHA256s were computed from the pinned raw files.
-    static let all: [ModelSpec] = [
+    private static let standard: [ModelSpec] = [
         // localvoice-engine (whisper.cpp v1.9.6, on Metal) loads the directory's one
         // ggml-*.bin file and needs nothing else: the tokenizer and mel filters are inside.
         // 8-bit decodes faster than F16 with the same text on the benchmark set and half
@@ -145,8 +144,7 @@ enum ModelCatalog {
             minimumMacOS: 15
         ),
         // FluidAudio v0.18.4's UnifiedAsrManager computes log-mel in Swift and decodes
-        // offline with the int8 encoder (15 s windows, merged on overlap). The streaming
-        // encoders and fp16 variants in the repository are unused.
+        // offline with the int8 encoder (15 s windows, merged on overlap).
         ModelSpec(
             id: "nemotron-unified-0.6b", name: "Nemotron Unified 0.6B",
             repo: "FluidInference/nemotron-labs-unified-asr-0.6b-coreml",
@@ -201,4 +199,20 @@ enum ModelCatalog {
             minimumMacOS: 15
         ),
     ]
+
+    static let all: [ModelSpec] = standard.flatMap { model -> [ModelSpec] in
+        guard model.id == "nemotron-unified-0.6b" else { return [model] }
+        let shared = model.assets.filter { !$0.name.hasPrefix("coreml/nemotron_unified_encoder_") }
+        let encoder = compiled("coreml/nemotron_unified_encoder_streaming_70_2_5_int8", [
+            ("analytics/coremldata.bin", 243, "ecc06eb0199c59802b50d02868a41392a629f5f6b4004a238ce4d4fd9e81f29f"),
+            ("coremldata.bin", 559, "5767297bf220f4c57039421631b6dffb9749fbebcfc4990de04a5a6233a730e3"),
+            ("metadata.json", 3394, "09a2349f81e8c22829a034df25350c4d969771ed4faf2198836e5d72affc3e96"),
+            ("model.mil", 906091, "cb2893ce47c09f7742d28dbe4d5199d97a572c8698b5d5d0864e9047e002b38a"),
+            ("weights/weight.bin", 594120320, "6956eda121ca947bbe094df7eb8ca79fcc14a673aa3412b3ac437377291a9ae9"),
+        ])
+        return [model, ModelSpec(
+            id: "nemotron-unified-streaming", name: "Nemotron Unified 0.6B",
+            repo: model.repo, revision: model.revision, assets: encoder + shared, minimumMacOS: model.minimumMacOS
+        )]
+    }
 }

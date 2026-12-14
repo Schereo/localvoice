@@ -75,6 +75,8 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D PERMISSIONS_PREVIEW -D LOCALVOICE_DEV_BUILD \
     "${app_sources[@]}" -o "$BUILD/permissions-preview"
+  LOCALVOICE_DATA_DIR="$BUILD/permissions-handoff" LOCALVOICE_MODELS_DIR="$BUILD/permissions-models" \
+    PERMISSIONS_PREVIEW_SCENARIO=handoff "$BUILD/permissions-preview"
   xcrun swiftc -swift-version 6 -parse-as-library -D OVERLAY_EMBEDDED -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" -D SETTINGS_PREVIEW \
     "${app_sources[@]}" -o "$BUILD/settings-preview"
@@ -102,7 +104,8 @@ if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   [[ ! -e "$BUILD/no-models" ]]
   xcrun swiftc -swift-version 6 -parse-as-library -target arm64-apple-macosx15.0 \
     -module-cache-path "$BUILD/module-cache" \
-    src/localvoice-shortcuts.swift src/localvoice-dictation-commands.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
+    src/localvoice-shortcuts.swift src/localvoice-dictation-commands.swift \
+    src/localvoice-dictation-settings.swift tests/shortcuts_smoke.swift -o "$BUILD/shortcuts-smoke"
   "$BUILD/shortcuts-smoke"
   # The recording pill through whole dictations: its window must always hold the capsule.
   # It shows at the bottom of the screen for a few seconds.

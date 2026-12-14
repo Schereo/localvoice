@@ -14,6 +14,7 @@ struct ModelLibraryEntry {
     var removable = true
     // Total download size, for "71 of 886 MB" while downloading.
     var bytes: Int64? = nil
+    var replacesActiveOfflineModel = false
 }
 
 enum DictationLanguage: String, CaseIterable {
@@ -28,7 +29,8 @@ enum DictationLanguage: String, CaseIterable {
     }
 
     static func canSelect(for model: String) -> Bool {
-        ["whisper-turbo", "whisper-turbo-q5", "nemotron-unified-0.6b", "qwen3-asr-1.7b"].contains(model)
+        ["whisper-turbo", "whisper-turbo-q5", "nemotron-unified-0.6b", "nemotron-unified-streaming",
+         "qwen3-asr-1.7b"].contains(model)
     }
 }
 
@@ -87,6 +89,13 @@ private struct ModelLibraryDetails {
             ModelLibraryDetails(maker: "NVIDIA", released: "Oct 2026", summary: "Runs on the Neural Engine. Fast.",
                                 german: .init(errorRate: 4.06, estimate: "NVIDIA's comparison with Parakeet V3"),
                                 english: .init(errorRate: 6.68, estimate: "NVIDIA's comparison with Parakeet V3"))
+        case "nemotron-unified-streaming":
+            // The same model as nemotron-unified-0.6b with its streaming encoder; NVIDIA
+            // publishes one set of error rates for it.
+            ModelLibraryDetails(maker: "NVIDIA", released: "Oct 2026",
+                                summary: "Native streaming on the Neural Engine. Supports live text in editable fields.",
+                                german: .init(errorRate: 4.06, estimate: "NVIDIA's comparison with Parakeet V3"),
+                                english: .init(errorRate: 6.68, estimate: "NVIDIA's comparison with Parakeet V3"))
         case "qwen3-asr-1.7b":
             ModelLibraryDetails(maker: "Alibaba", released: "Jan 2026", summary: "Runs on the GPU.",
                                 german: .init(errorRate: 3.88, estimate: nil),
@@ -98,7 +107,7 @@ private struct ModelLibraryDetails {
 
     static let ratedIDs = [
         "whisper-turbo", "whisper-turbo-q5", "parakeet-ultra", "parakeet-redux",
-        "nemotron-unified-0.6b", "qwen3-asr-1.7b",
+        "nemotron-unified-0.6b", "nemotron-unified-streaming", "qwen3-asr-1.7b",
     ]
 
     /// One to five dots against the most accurate model the library offers for that
@@ -624,6 +633,7 @@ final class ModelLibraryViewController: NSViewController {
 @MainActor
 private final class ModelLibraryRow: ModelLibraryLayerView {
     private let name = modelLibraryLabel(size: 13, weight: .medium)
+    private let streamingBadge = ModelLibraryLayerView()
     // Maker and release month; download progress or why the model is unavailable in their place.
     private let byline = modelLibraryLabel(size: 12, color: .secondaryLabelColor)
     private let german = ModelLibraryRating()
@@ -705,7 +715,23 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         loading.isHidden = true
         loading.translatesAutoresizingMaskIntoConstraints = false
 
-        let text = NSStackView(views: [name, byline])
+        // A quiet grey tag: a capability, not a call to action.
+        let badgeText = modelLibraryLabel("Streaming", size: 10, weight: .medium, color: .secondaryLabelColor)
+        streamingBadge.fill = .quaternaryLabelColor
+        streamingBadge.radius = 5
+        streamingBadge.setAccessibilityElement(false)
+        streamingBadge.addSubview(badgeText)
+        NSLayoutConstraint.activate([
+            badgeText.leadingAnchor.constraint(equalTo: streamingBadge.leadingAnchor, constant: 5),
+            badgeText.trailingAnchor.constraint(equalTo: streamingBadge.trailingAnchor, constant: -5),
+            badgeText.topAnchor.constraint(equalTo: streamingBadge.topAnchor, constant: 2),
+            badgeText.bottomAnchor.constraint(equalTo: streamingBadge.bottomAnchor, constant: -2),
+        ])
+        let title = NSStackView(views: [name, streamingBadge])
+        title.spacing = 6
+        title.alignment = .centerY
+        title.detachesHiddenViews = true
+        let text = NSStackView(views: [title, byline])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 2
@@ -767,6 +793,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
         let details = ModelLibraryDetails.of(model.id)
         modelName = model.name
         name.stringValue = model.name
+        streamingBadge.isHidden = model.id != "nemotron-unified-streaming"
         name.toolTip = [details.summary, model.source].filter { !$0.isEmpty }.joined(separator: "\n")
         byline.stringValue = details.byline.isEmpty ? model.source : details.byline
         byline.toolTip = model.source
@@ -783,7 +810,7 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
 
         switch model.state {
         case .notInstalled:
-            show(.download, title: "Download")
+            show(.download, title: model.replacesActiveOfflineModel ? "Upgrade" : "Download")
             state = "Not downloaded"
         case let .downloading(fraction):
             let progress = fraction.isFinite ? min(max(fraction, 0), 1) : 0
@@ -810,11 +837,18 @@ private final class ModelLibraryRow: ModelLibraryLayerView {
             alphaValue = 0.45
             state = "Unavailable: \(reason)"
         }
+        if model.replacesActiveOfflineModel {
+            switch model.state {
+            case .notInstalled, .installed: byline.stringValue = "Previous version in use"
+            default: break
+            }
+        }
         primary.isEnabled = primaryAction.map(allows) ?? false
         remove.isHidden = primaryAction != .use || !model.removable
         remove.isEnabled = allows(.remove)
         remove.setAccessibilityLabel("Remove \(model.name)")
         var parts = [model.name, state]
+        if !streamingBadge.isHidden { parts.append("Supports streaming") }
         if !details.byline.isEmpty { parts.append("\(details.maker), released \(details.released)") }
         if !details.summary.isEmpty { parts.append(details.summary) }
         for (language, dots) in [("German", details.germanDots), ("English", details.englishDots)] {
@@ -905,7 +939,9 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
     }
 
     var models: [ModelLibraryEntry] {
-        catalog.map { record in
+        // Keep resolving installations from the previous release, but offer
+        // only the variant that can do both normal dictation and live output.
+        catalog.filter { $0.id != "nemotron-unified-0.6b" }.map { record in
             let state: ModelLibraryEntry.State
             if let reason = record.availabilityReason {
                 state = .unavailable(reason)
@@ -921,7 +957,9 @@ final class StoreModelLibraryBackend: ModelLibraryBackend {
             let capability = record.id.hasPrefix("parakeet-") ? " · Auto language" : ""
             return ModelLibraryEntry(id: record.id, name: record.name, size: Self.displaySize(record.bytes),
                                      source: "\(record.source)\(capability)", state: state,
-                                     removable: record.removable, bytes: record.bytes)
+                                     removable: record.removable, bytes: record.bytes,
+                                     replacesActiveOfflineModel: record.id == "nemotron-unified-streaming"
+                                        && selectedModel == "nemotron-unified-0.6b")
         }
     }
 
@@ -1159,9 +1197,9 @@ final class DemoModelLibraryBackend: NSObject, ModelLibraryBackend {
         ModelLibraryEntry(id: "parakeet-redux", name: "Parakeet Redux", size: "220 MB",
                           source: "FluidInference · parakeet-redux-coreml", state: .unavailable("Parakeet Redux requires macOS 15 or later."),
                           bytes: 220_000_000),
-        ModelLibraryEntry(id: "nemotron-unified-0.6b", name: "Nemotron Unified 0.6B", size: "626 MB",
+        ModelLibraryEntry(id: "nemotron-unified-streaming", name: "Nemotron Unified 0.6B", size: "621 MB",
                           source: "FluidInference · nemotron-labs-unified-asr-0.6b-coreml", state: .downloading(0.08),
-                          bytes: 626_000_000),
+                           bytes: 620_878_103),
         ModelLibraryEntry(id: "qwen3-asr-1.7b", name: "Qwen3-ASR 1.7B", size: "2.46 GB",
                           source: "Hugging Face · mlx-community/Qwen3-ASR-1.7B-8bit", state: .notInstalled,
                           bytes: 2_463_000_000),

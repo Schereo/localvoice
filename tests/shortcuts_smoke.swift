@@ -26,6 +26,8 @@ final class Delivered: @unchecked Sendable {
         case .chord(.pressed): text = "chord down"
         case let .chord(.released(clean)): text = clean ? "chord up" : "chord up, unclean"
         case let .chord(.ended(clean)): text = clean ? "chord ended" : "chord ended, unclean"
+        case .chordInterrupted: text = "chord interrupted"
+        case .tapInterrupted: text = "tap interrupted"
         case let .key(keyCode, _, down): text = "key \(keyCode) \(down ? "down" : "up")"
         }
         lock.lock()
@@ -97,15 +99,18 @@ func checkKeyboardTap() {
     tap.process(modifier(59, control, at: 22.0))
     tap.process(modifier(55, control | command, at: 22.1))
     tap.process(TapInput(kind: .tapDisabled, time: 22.2))
-    check(delivered.take() == ["chord down", "chord up, unclean"], "a disabled tap ends a held chord")
-}
+    check(delivered.take() == ["chord down", "chord up, unclean", "tap interrupted"], "a disabled tap ends a held chord")
 
-@MainActor
-func spin(until done: () -> Bool) {
-    let deadline = Date().addingTimeInterval(2)
-    while !done() && Date() < deadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-    }
+    tap.setWatch(.init(gesture: nil, chord: .fn, keys: [], catchChordInterruption: true,
+                       allowAdditionalModifiersWhileDown: true))
+    let fn: UInt64 = 0x800000
+    tap.process(modifier(63, fn, at: 25))
+    tap.process(modifier(55, fn | command, at: 25.5))
+    check(delivered.take() == ["chord down", "chord interrupted"], "an extra modifier does not release Fn")
+    tap.process(modifier(55, fn, at: 25.6))
+    tap.process(modifier(63, 0, at: 25.7))
+    check(delivered.take() == ["chord up, unclean", "chord ended, unclean"], "only releasing Fn ends its hold")
+
 }
 
 @main
@@ -115,7 +120,7 @@ struct ShortcutsSmoke {
         // Same acceptance as utils/localvoice_config.parse_hotkey.
         check(ModifierTapHotkey(config: "ctrl,3") == ModifierTapHotkey(modifier: .ctrl, taps: 3), "ctrl,3")
         check(ModifierTapHotkey(config: " CMD, 2 ") == ModifierTapHotkey(modifier: .cmd, taps: 2), "CMD, 2")
-        for invalid in ["cmd ,2", "alt,5", "shift,1", "ctrl", "fn,3", "", "ctrl,x"] {
+        for invalid in ["cmd ,2", "alt,5", "shift,1", "ctrl", "", "ctrl,x"] {
             check(ModifierTapHotkey(config: invalid) == nil, "accepted '\(invalid)'")
         }
         // Key combinations: modifiers in any order and spelling, written back canonically.
@@ -128,7 +133,8 @@ struct ShortcutsSmoke {
         for invalid in ["hyper+a", "cmd+", "cmd+nokey", "ctrl,9", "", "+a", "ctrl,3+a"] {
             check(Shortcut(config: invalid) == nil, "accepted shortcut '\(invalid)'")
         }
-        for value in ["return", "escape", "alt+space", "ctrl+alt+shift+cmd+f12", "cmd,2"] {
+        for value in ["return", "escape", "alt+space", "ctrl+alt+shift+cmd+f12", "cmd,2", "fn", "fn,2", "fn+space",
+                      "f5,2", "a,2", "space,2", "comma,2", "tab,2"] {
             check(Shortcut(config: value)?.configValue == value, "round trip '\(value)'")
         }
 
@@ -138,7 +144,7 @@ struct ShortcutsSmoke {
         check(Shortcut(config: "cmd+command") == nil, "one modifier twice is not a chord")
 
         // dictate, then the pre-1.5 hotkey key, then Control three times.
-        check(DictationShortcut.current() == .taps(.standard), "default gesture")
+        check(DictationShortcut.current() == .chord(.fn), "default Fn shortcut")
         config["hotkey"] = "alt,2"
         check(DictationShortcut.current() == .taps(ModifierTapHotkey(modifier: .alt, taps: 2)), "hotkey is read")
         config["dictate"] = "alt+space"
@@ -149,13 +155,29 @@ struct ShortcutsSmoke {
         check(DictationShortcut.current() == .taps(ModifierTapHotkey(modifier: .alt, taps: 2)),
               "a refused dictate from the file falls back too")
 
-        check(DictationShortcut.problem(with: Shortcut(config: "d")!) != nil, "plain key refused")
+        check(DictationShortcut.problem(with: Shortcut(config: "d")!) == nil, "plain letter accepted")
         check(DictationShortcut.problem(with: Shortcut(config: "shift+d")!) != nil, "Shift alone refused")
         check(DictationShortcut.problem(with: Shortcut(config: "return")!) != nil, "Return refused")
         check(DictationShortcut.problem(with: Shortcut(config: "f5")!) == nil, "F5 alone is fine")
         check(DictationShortcut.problem(with: Shortcut(config: "alt+space")!) == nil, "alt+space is fine")
+        check(DictationShortcut.problem(with: Shortcut(config: "space")!) == nil, "bare space can start dictation")
         check(DictationShortcut.problem(with: Shortcut(config: "ctrl+cmd")!) == nil, "ctrl+cmd is fine")
         check(DictationShortcut.problem(with: Shortcut(config: "alt+escape")!) != nil, "Option+Esc quits, refused")
+        let suite = "localvoice.shortcuts.\(UUID().uuidString)"
+        let saved = UserDefaults(suiteName: suite)!
+        defer { saved.removePersistentDomain(forName: suite) }
+        saved.set("fn", forKey: DictationShortcut.configKey)
+        saved.set("hold", forKey: DictationShortcut.modeKey)
+        saved.set("on", forKey: "hybrid-streaming")
+        DictationShortcut.migrateLiveText(in: saved)
+        check(saved.string(forKey: "live-text") == "on" && saved.string(forKey: "dictate-mode") == "hybrid",
+              "legacy hybrid streaming is preserved")
+        check(saved.string(forKey: DictationShortcut.noticeKey) == "fn,2", "notice for retired automatic shortcut")
+        saved.removeObject(forKey: DictationShortcut.noticeKey)
+        saved.set("off", forKey: "live-text")
+        DictationShortcut.migrateLiveText(in: saved)
+        check(saved.string(forKey: "live-text") == "off" && saved.object(forKey: DictationShortcut.noticeKey) == nil,
+              "migration runs once")
 
         // ⌃⌘: pressed when exactly both are held, released as soon as that ends,
         // ended once all are up; not clean if a key, click or another modifier came.
@@ -296,6 +318,32 @@ struct ShortcutsSmoke {
         controller.dictation(.stopped)
         controller.dictationShortcut(pressed: true)
         check(performed.count == 5, "nothing reaches dictation once it stopped")
+
+        config["dictate-mode"] = "hybrid"
+        controller.reloadConfig()
+        controller.dictation(.ready)
+        performed.removeAll()
+        controller.dictationShortcut(pressed: true)
+        controller.dictationShortcut(pressed: false)
+        controller.dictationShortcut(pressed: true)
+        controller.dictationShortcut(pressed: false)
+        check(performed == [.start, .stop], "normal hybrid press stays classic")
+
+        config["dictate"] = "fn"
+        config["streaming-hotkey"] = "space"
+        controller.reloadConfig()
+        performed.removeAll()
+        controller.handle(.chord(.pressed))
+        check(performed == [.start], "Fn starts immediately with no double-tap delay")
+        controller.dictation(.recording(true))
+        controller.dictation(.streamingOutput(true))
+        controller.handle(.chord(.released(clean: true)))
+        controller.handle(.key(keyCode: 49, flags: 0, down: true))
+        check(performed == [.start], "retired Space binding is ignored")
+        controller.handle(.chord(.pressed))
+        controller.handle(.chord(.released(clean: true)))
+        check(performed == [.start, .stop], "a second tap ends live hybrid dictation")
+        controller.dictation(.stopped)
         print("shortcuts smoke: ok")
     }
 }
