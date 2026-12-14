@@ -11,6 +11,8 @@ does it in Swift.
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-14
+
 ### Added
 
 - **Show Text as I Speak**: with the streaming Nemotron Unified 0.6B, the
@@ -23,12 +25,6 @@ does it in Swift.
 - A single key, such as Fn or F5, can be the dictation shortcut. New
   installs hold **Fn** to dictate and let go to finish; a single key holds
   to talk by default.
-
-### Changed
-
-- Return and Esc end a recording only while live text is off. With it on,
-  they belong to the text field.
-
 - **Settings › Theme › Opacity**: a slider from Glass to Solid for every
   theme, from a trace of its colour on the glass to a pill nothing shows
   through. Untouched, each theme keeps its own opacity; Reset goes back to
@@ -38,6 +34,11 @@ does it in Swift.
   slightly darker recording dot on light frost), Field, Graphite, Ember, Tide,
   Dusk and High Contrast. The section draws every theme with the pill itself.
   Config key `theme`.
+
+### Changed
+
+- Return and Esc end a recording only while live text is off. With it on,
+  they belong to the text field.
 
 ### Fixed
 
@@ -645,7 +646,8 @@ core and grows its error log by gigabytes a day.
 - Pre-speech onset buffer, so a soft word onset is no longer clipped.
 - Clipboard fallback when no focused field can take the text.
 
-[Unreleased]: https://github.com/Schereo/localvoice/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/Schereo/localvoice/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/Schereo/localvoice/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Schereo/localvoice/compare/v1.4.0...v2.0.0
 [1.4.0]: https://github.com/Schereo/localvoice/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/Schereo/localvoice/compare/v1.2.0...v1.3.0
