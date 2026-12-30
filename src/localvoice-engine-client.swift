@@ -468,6 +468,119 @@ enum TranscriptFilters {
     }
 }
 
+// MARK: - Vocabulary by sound
+
+/// Puts the vocabulary's spelling where the model wrote a word that sounds the same:
+/// "Kairock" becomes "Kyrok", "Kona Pharma" becomes "Konapharma". The sounds are German.
+enum SoundAlikes {
+    private static let vowels = Set("aeiouäöüAO")
+    // Longest spellings first. Capitals are single sounds: S (sch), A (ei), O (eu).
+    private static let sounds: [(String, [String])] = [
+        ("sch", ["S"]), ("ph", ["f"]), ("ck", ["k"]), ("ch", ["x", "k"]), ("th", ["t"]), ("dt", ["t"]),
+        ("qu", ["kw"]), ("ei", ["A"]), ("ai", ["A"]), ("ey", ["A"]), ("ay", ["A"]), ("ie", ["i"]),
+        ("eu", ["O"]), ("äu", ["O"]), ("ß", ["s"]), ("x", ["ks"]), ("y", ["i", "A"]), ("c", ["k"]),
+        ("z", ["ts"]), ("v", ["f", "w"]),
+    ]
+    /// From this many sounds on, a small difference still means the same word.
+    private static let longKey = 8
+    private static let letters = Set("abcdefghijklmnopqrstuvwxyzäöüß")
+
+    /// The ways `word` may sound; empty if it has anything but German letters.
+    static func keys(_ word: String) -> [[Character]] {
+        let word = Array(word.lowercased().precomposedStringWithCanonicalMapping)
+        guard !word.isEmpty, word.allSatisfy(letters.contains) else { return [] }
+        // `loose`: read with an r that is barely heard ("Pharma" as "Fama", "Farmer" as "Farma").
+        var variants: [(sounds: [Character], loose: Bool)] = [([], false)]
+        var index = 0
+        while index < word.count {
+            var length = 1
+            var options = [String(word[index])]
+            if let sound = sounds.first(where: { word[index...].starts(with: $0.0) }) {
+                length = sound.0.count
+                options = sound.1
+            } else if word[index] == "h", index > 0, vowels.contains(word[index - 1]) {
+                options = [""]
+            }
+            if variants.count >= 32 { options = [options[0]] }
+            var next = variants.flatMap { variant in options.map { (variant.sounds + Array($0), variant.loose) } }
+            if variants.count < 32 {
+                if index > 0, word[index...].elementsEqual("er") {
+                    next = variants.flatMap { [($0.sounds + ["e", "r"], $0.loose), ($0.sounds + ["a"], true)] }
+                    length = 2
+                } else if word[index] == "r", index > 0, index + 1 < word.count,
+                          vowels.contains(word[index - 1]), !vowels.contains(word[index + 1]) {
+                    next += variants.map { ($0.sounds, true) }
+                }
+            }
+            variants = next
+            index += length
+        }
+        let hardened: [Character: Character] = ["b": "p", "d": "t", "g": "k"]
+        return variants.compactMap { variant in
+            var key: [Character] = []
+            for sound in variant.sounds where key.last != sound { key.append(sound) }
+            if let last = key.last, let hard = hardened[last] { key[key.count - 1] = hard }
+            return variant.loose && key.count < longKey ? nil : key
+        }
+    }
+
+    /// The same sounds, or in a long word all but one vowel ("Analyticum", "Analytichem").
+    private static func alike(_ heard: [Character], _ term: [Character], minimum: Int) -> Bool {
+        guard heard.count == term.count, heard.count >= minimum else { return false }
+        if heard == term { return true }
+        guard heard.count >= longKey else { return false }
+        let differing = zip(heard, term).filter { $0 != $1 }
+        return differing.count == 1 && differing.allSatisfy { vowels.contains($0) && vowels.contains($1) }
+    }
+
+    static func correct(_ text: String, vocabulary: [String]) -> String {
+        let terms = vocabulary.compactMap { term -> (text: String, words: Int, keys: [[Character]])? in
+            let words = term.split(whereSeparator: { $0 == " " || $0 == "-" })
+            let keys = keys(words.joined())
+            return keys.isEmpty ? nil : (term, words.count, keys)
+        }
+        guard let longest = terms.map(\.words).max() else { return text }
+        var words: [Range<String.Index>] = []
+        var start: String.Index?
+        for index in text.indices {
+            if text[index].isLetter {
+                if start == nil { start = index }
+            } else if let from = start {
+                words.append(from..<index)
+                start = nil
+            }
+        }
+        if let from = start { words.append(from..<text.endIndex) }
+
+        var result = ""
+        var copied = text.startIndex
+        var first = 0
+        search: while first < words.count {
+            for count in stride(from: min(longest + 1, words.count - first), through: 1, by: -1) {
+                let run = words[first..<(first + count)]
+                let gaps = zip(run, run.dropFirst()).map { text[$0.upperBound..<$1.lowerBound] }
+                guard gaps.allSatisfy({ [" ", "-", ", "].contains($0) }) else { continue }
+                let range = run.first!.lowerBound..<run.last!.upperBound
+                let heard = keys(run.map { String(text[$0]) }.joined())
+                // Two short words sound like a third one easily.
+                let minimum = gaps.contains(", ") ? longKey : count > 1 ? 6 : 4
+                guard let term = terms.first(where: { term in
+                    count <= term.words + 1 && (term.words == 1 || !gaps.contains(", "))
+                        && heard.contains { key in term.keys.contains { alike(key, $0, minimum: minimum) } }
+                }) else { continue }
+                // The word itself keeps the case the model gave it.
+                let same = text[range].lowercased() == term.text.lowercased()
+                result += text[copied..<range.lowerBound] + (same ? String(text[range]) : term.text)
+                copied = range.upperBound
+                first += count
+                continue search
+            }
+            first += 1
+        }
+        return result + text[copied...]
+    }
+}
+
 // MARK: - The models
 
 /// Parakeet (Ultra, Redux): one utterance per request with the vocabulary, no language.
@@ -509,9 +622,11 @@ class ParakeetBackend: SpeechBackend {
     }
 
     func transcribe(_ samples: [Float], language: String) throws -> String {
-        let terms = TranscriptFilters.parakeetTerms(vocabulary())
+        let vocabulary = vocabulary()
+        let terms = TranscriptFilters.parakeetTerms(vocabulary)
         // Equal parts: a fixed 30 s split can leave a tail below FluidAudio's minimum.
-        return try AudioSplitting.evenly(samples).map { try pcmRequest($0, terms: terms) }.filter { !$0.isEmpty }.joined(separator: " ")
+        let text = try AudioSplitting.evenly(samples).map { try pcmRequest($0, terms: terms) }.filter { !$0.isEmpty }.joined(separator: " ")
+        return SoundAlikes.correct(text, vocabulary: vocabulary)
     }
 
     func startStream(language: String) throws { throw EngineError.requestFailed }
