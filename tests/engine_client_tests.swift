@@ -59,9 +59,9 @@ enum FakeEngine {
             var header: [String: Any] = [:]
             var samples: [Float] = []
             let tag = first[0]
-            if tag <= 0x04 {
+            if tag <= 0x05 {
                 let body = read(u32(read(4)!))!
-                if tag == 0x03 || tag == 0x04 {
+                if (0x03...0x05).contains(tag) {
                     let length = u32(body.prefix(4))
                     header = (try? JSONSerialization.jsonObject(with: body.subdata(in: 4..<(4 + length)))) as? [String: Any] ?? [:]
                     samples = floats(body.subdata(in: (4 + length)..<body.count))
@@ -192,6 +192,23 @@ struct EngineClientTests {
                 defer { backend.close() }
                 try expectEqual(try backend.transcribe(full(400, 0.1), language: "auto"), "400 samples")
                 try expectEqual(fixture.requests()[0]["framing"] as? String, "json")
+            }),
+            ("Parakeet: the vocabulary goes with every request, edits apply at once", {
+                for binary in [true, false] {
+                    let fixture = EngineFixture()
+                    fixture.configure(binary: binary)
+                    var terms = ["LocalVoice", "Überprüfung"]
+                    let backend = ParakeetBackend(connection: fixture.connection("ultra"), vocabulary: { terms })
+                    defer { backend.close() }
+                    try expectEqual(try backend.transcribe(full(1600, 0.25), language: "auto"), "1600 samples")
+                    terms = []
+                    try expectEqual(try backend.transcribe(full(800, 0.25), language: "auto"), "800 samples")
+                    let requests = fixture.requests()
+                    try expectEqual(requests[0]["vocabulary"] as? [String], ["LocalVoice", "Überprüfung"])
+                    try expectEqual(requests[0]["first"] as? Double, 0.25)
+                    try expect(requests[1]["vocabulary"] == nil, "an empty vocabulary is not sent")
+                    try expectEqual(requests.map { $0["framing"] as? String }, Array(repeating: binary ? "binary" : "json", count: 2))
+                }
             }),
             ("a dead helper is replaced on the next request", {
                 let fixture = EngineFixture()
@@ -488,6 +505,13 @@ struct EngineClientTests {
                         try expect(kind == "Qwen" ? kept.first == words.first : kept.last == words.last,
                                    "\(kind), \(label): the wrong end was cut")
                     }
+                }
+                for words in [escaped, umlauts] {
+                    let terms = TranscriptFilters.parakeetTerms(words)
+                    let frame = try EngineConnection.headed(["vocabulary": terms], Data())
+                    try expect(frame.count - 4 <= maximumHeader, "Parakeet: a \(frame.count - 4)-byte header exceeds the helper's limit")
+                    try expect(frame.count > maximumHeader - 1024 - 200, "Parakeet: only \(frame.count) bytes used")
+                    try expectEqual(terms, Array(words.suffix(terms.count)))
                 }
                 try expectEqual(TranscriptFilters.wireBytes("Überprüfung"), "Überprüfung".utf8.count, "umlauts are sent as UTF-8")
                 try expectEqual(TranscriptFilters.wireBytes(#"a"b\c"#), 7)

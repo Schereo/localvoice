@@ -6,7 +6,7 @@ ctrlSPEAK is Copyright (c) Nav Patel and distributed under the MIT License; its 
 
 ## Silero VAD
 
-The app bundles the [Silero VAD](https://github.com/snakers4/silero-vad) v6.2.1 weights (`silero_vad.jit`, MIT) and runs them with its own Swift implementation of the model.
+The app bundles the [Silero VAD](https://github.com/snakers4/silero-vad) v6.3 weights (`silero_vad.jit`, MIT) and runs them with its own Swift implementation of the model.
 
 ## The engine helper
 

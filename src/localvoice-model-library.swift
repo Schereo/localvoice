@@ -35,9 +35,10 @@ enum DictationLanguage: String, CaseIterable {
 }
 
 /// The models that read the `vocabulary` list: Whisper as its initial prompt, Qwen3-ASR as
-/// its context. Parakeet and Nemotron take no prompt and ignore it.
+/// its context, Parakeet by favouring its words while decoding. Nemotron ignores it.
 enum DictationVocabulary {
-    static let models: Set<String> = ["whisper-turbo", "whisper-turbo-q5", "qwen3-asr-1.7b"]
+    static let models: Set<String> = ["whisper-turbo", "whisper-turbo-q5", "qwen3-asr-1.7b",
+                                      "parakeet-ultra", "parakeet-redux"]
 
     static func isSupported(by model: String) -> Bool { models.contains(model) }
 }

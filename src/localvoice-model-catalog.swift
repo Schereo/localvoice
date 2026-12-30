@@ -96,7 +96,7 @@ enum ModelCatalog {
                                 "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2")],
             minimumMacOS: 15
         ),
-        // FluidAudio v0.18.4 AsrModels.loadLocal with the .int8 encoder. Ultra and Redux are
+        // FluidAudio v0.18.8 AsrModels.loadLocal with the .int8 encoder. Ultra and Redux are
         // retrainings of Parakeet TDT 0.6B v3 with its component layout. No alternative
         // encoders, CTC head or .mlpackages.
         ModelSpec(
@@ -143,7 +143,7 @@ enum ModelCatalog {
             ]) + parakeetCommon,
             minimumMacOS: 15
         ),
-        // FluidAudio v0.18.4's UnifiedAsrManager computes log-mel in Swift and decodes
+        // FluidAudio v0.18.8's UnifiedAsrManager computes log-mel in Swift and decodes
         // offline with the int8 encoder (15 s windows, merged on overlap).
         ModelSpec(
             id: "nemotron-unified-0.6b", name: "Nemotron Unified 0.6B",
@@ -175,7 +175,7 @@ enum ModelCatalog {
             ],
             minimumMacOS: 14
         ),
-        // localvoice-engine (speech-swift 0.0.30) loads every *.safetensors in the
+        // localvoice-engine (speech-swift 0.0.31) loads every *.safetensors in the
         // directory and the Qwen2 BPE files; a single weights file needs no index. It
         // ignores the rest of the repo (chat template, preprocessor and generation
         // config). The weights are byte-identical to aufklarer/Qwen3-ASR-1.7B-MLX-8bit,

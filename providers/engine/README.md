@@ -1,6 +1,6 @@
 # LocalVoice Engine
 
-`localvoice-engine` is the Apple Silicon helper that runs LocalVoice's speech models offline: Whisper Large V3 Turbo through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6 (ggml on Metal), Parakeet and Nemotron Unified through [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.18.4 (Core ML), and Qwen3-ASR 1.7B through [speech-swift](https://github.com/soniqo/speech-swift) 0.0.30 (only its `Qwen3ASR` product, on MLX). Requires Swift 6.2 or later, CMake and Xcode's Metal toolchain to build; runs on macOS 15 or later. The app starts one helper per loaded model (`src/localvoice-engine-client.swift`) and talks to it over stdin and stdout.
+`localvoice-engine` is the Apple Silicon helper that runs LocalVoice's speech models offline: Whisper Large V3 Turbo through [whisper.cpp](https://github.com/ggml-org/whisper.cpp) v1.9.6 (ggml on Metal), Parakeet and Nemotron Unified through [FluidAudio](https://github.com/FluidInference/FluidAudio) 0.18.8 (Core ML), and Qwen3-ASR 1.7B through [speech-swift](https://github.com/soniqo/speech-swift) 0.0.31 (only its `Qwen3ASR` product, on MLX). Requires Swift 6.2 or later, CMake and Xcode's Metal toolchain to build; runs on macOS 15 or later. The app starts one helper per loaded model (`src/localvoice-engine-client.swift`) and talks to it over stdin and stdout.
 
 ## Build
 
@@ -65,6 +65,9 @@ One utterance per request; decoder state is fresh for each. Nemotron Unified tak
 | JSON | Binary |
 | --- | --- |
 | `{"pcm":"..."}` | tag `0x01`, payload: the PCM |
+| `{"pcm":"...","vocabulary":["LocalVoice","Qwen"]}` (Parakeet only) | tag `0x05`, payload: uint32 LE header length, the header `{"vocabulary":["LocalVoice","Qwen"]}` (UTF-8 JSON, at most 17 KiB), then the PCM |
+
+The vocabulary applies to its request alone. FluidAudio favours its words while Parakeet decodes (`AsrManager.setCustomVocabulary`): a token that starts or continues one gets a fixed bonus. Words under three letters are ignored. The bonus can turn silence into words, so each such request is decoded without it first and stays empty if that finds nothing. FluidAudio has no such bias for Nemotron Unified.
 
 ### Qwen3-ASR
 

@@ -2,13 +2,13 @@ import Accelerate
 import CryptoKit
 import Foundation
 
-// Silero VAD v6.2.1 in Swift, over the pinned upstream `silero_vad.jit`.
+// Silero VAD v6.3 in Swift, over the pinned upstream `silero_vad.jit`.
 //
 // The TorchScript archive is a ZIP whose 16 kHz model consists of 15 raw little-endian
 // float32 tensors (STFT basis, four Conv1d encoder blocks, an LSTMCell and a 1x1 output
 // head). The file is hashed before anything is read from it; the tensors are then taken
 // from the same bytes and the forward pass runs here, one 512-sample block at a time,
-// exactly as the NumPy port the Python service ran (utils/localvoice_vad.py).
+// exactly as the upstream PyTorch model computes it.
 
 enum SileroVADError: Error, Equatable {
     case digest
@@ -89,13 +89,13 @@ struct StoredZip {
     }
 }
 
-/// Silero VAD v6.2.1 for 16 kHz audio in 512-sample blocks.
+/// Silero VAD v6.3 for 16 kHz audio in 512-sample blocks.
 final class SileroVAD {
-    static let sha256 = "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720"
-    static let byteCount = 2_272_526
+    static let sha256 = "07b3e9d41c520f59db3ca3f38fb944eb87e641bc3108ba14254f062b3fd9b24a"
+    static let byteCount = 2_241_404
     static let chunkSamples = 512
     static let contextSamples = 64
-    private static let archivePrefix = "VADr_v6_10_25_noths_re/data/"
+    private static let archivePrefix = "silero_vad/data/"
     // (name, archive entry, element count), in upstream order.
     static let tensorSpecs: [(String, String, Int)] = [
         ("stft_basis", "2", 258 * 256),

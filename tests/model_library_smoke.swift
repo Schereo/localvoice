@@ -56,6 +56,9 @@ private struct ModelLibrarySmoke {
         try expect(backend.models.first(where: { $0.id == "unremovable" })?.removable == false,
                    "A model the store cannot remove must not expose Remove")
         try expect(!backend.allows(.remove, modelID: full), "The selected Q8 model must not be removable")
+        try expect(Set(ModelCatalog.all.map(\.id).filter { !DictationVocabulary.isSupported(by: $0) })
+                       == ["nemotron-unified-0.6b", nemotron],
+                   "Every model but Nemotron takes the vocabulary")
         try expect(backend.allows(.use, modelID: parakeet), "An installed Parakeet must be selectable")
         try expect(!backend.allows(.download, modelID: "parakeet-redux"),
                    "An unsupported macOS version must block download")

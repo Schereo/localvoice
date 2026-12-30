@@ -67,6 +67,7 @@ enum Worker {
                 finish = session.close
             default:
                 handle = try loadParakeet(variant: variant, directory: directory)
+                reader = LineReader(limit: ParakeetRequest.maximumLineBytes)
             }
         } catch {
             let backend = switch CommandLine.arguments.dropFirst().first {
@@ -108,10 +109,16 @@ enum Worker {
         )
         let manager = AsrManager(models: models)
         return { data in
-            let samples = try PCMRequest.decode(data)
-            var state = try TdtDecoderState(decoderLayers: version.decoderLayers)
-            let result = try await manager.transcribe(samples, decoderState: &state)
-            return .result(result.text)
+            let request = try ParakeetRequest.decode(data)
+            func text(favouring vocabulary: [String]) async throws -> String {
+                await manager.setCustomVocabulary(vocabulary.map { CustomVocabularyTerm(text: $0) })
+                var state = try TdtDecoderState(decoderLayers: version.decoderLayers)
+                return try await manager.transcribe(request.samples, decoderState: &state).text
+            }
+            // The bias can turn silence into words, so it only applies where the model hears some.
+            let plain = try await text(favouring: [])
+            if request.vocabulary.isEmpty || plain.isEmpty { return .result(plain) }
+            return .result(try await text(favouring: request.vocabulary))
         }
     }
 
