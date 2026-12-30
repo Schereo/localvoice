@@ -11,6 +11,24 @@ does it in Swift.
 
 ## [Unreleased]
 
+### Added
+
+- Vocabulary works with Parakeet Ultra and Parakeet Redux. They favour the
+  listed words while decoding, in German too. Words under three letters are
+  ignored. Nemotron still takes no vocabulary.
+
+### Changed
+
+- The engine helper builds against FluidAudio 0.18.8 (was 0.18.4) and
+  speech-swift 0.0.31 (was 0.0.30). The model files stay the same.
+- Speech detection uses the Silero VAD v6.3 weights (was v6.2.1).
+- In-app updates use Sparkle 2.11.2 (was 2.10.1), with its security fixes.
+
+### Fixed
+
+- Nemotron Unified no longer drops the last word or the final punctuation
+  when a recording ends at an unlucky length, about one in four.
+
 ## [2.1.0] — 2026-12-14
 
 ### Added

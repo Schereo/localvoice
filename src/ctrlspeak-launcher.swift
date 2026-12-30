@@ -3297,7 +3297,7 @@ private final class SettingsViewController: NSViewController, NSTokenFieldDelega
         onContentChange?()
     }
 
-    /// "Parakeet Ultra doesn't support custom vocabulary." and one model to choose instead:
+    /// "Nemotron Unified 0.6B doesn't support custom vocabulary." and one model to choose instead:
     /// a downloaded one if there is one, otherwise one that can be downloaded.
     static func vocabularyUnsupported(model: String, entries: [ModelLibraryEntry]) -> String {
         let name = entries.first { $0.id == model }?.name ?? "The selected model"

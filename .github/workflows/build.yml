@@ -57,12 +57,12 @@ jobs:
       base: ${{ steps.version.outputs.base }}
       build_number: ${{ steps.version.outputs.build_number }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0 # the tag check below needs main's history
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -101,7 +101,7 @@ jobs:
       # SwiftPM's build and checkouts, the whisper.cpp libraries and the metallib, each
       # skipped when unchanged. build-engine.sh pins whisper.cpp; patches/ holds its patches.
       - name: Cache engine build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/engine
           key: engine-${{ runner.os }}-${{ hashFiles('providers/engine/Package.swift', 'providers/engine/Package.resolved', 'providers/engine/Sources/**', 'providers/engine/patches/**', 'scripts/build-engine.sh') }}
@@ -221,11 +221,11 @@ jobs:
       VERSION_BASE: ${{ needs.build.outputs.base }}
       BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -466,7 +466,7 @@ jobs:
       VERSION_BASE: ${{ needs.build.outputs.base }}
       SHA256: ${{ needs.sign.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: Schereo/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}

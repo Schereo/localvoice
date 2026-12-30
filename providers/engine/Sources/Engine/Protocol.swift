@@ -25,13 +25,15 @@ enum PCMRequest {
     static let binaryPCMTag: UInt8 = 0x01
     static let binaryQwenTag: UInt8 = 0x03
     static let binaryWhisperTag: UInt8 = 0x04
-    static let binaryTags: Set<UInt8> = [binaryPCMTag, binaryQwenTag, binaryWhisperTag]
+    static let binaryParakeetTag: UInt8 = 0x05
+    static let binaryTags: Set<UInt8> = [binaryPCMTag, binaryQwenTag, binaryWhisperTag, binaryParakeetTag]
 
     /// The largest payload a binary frame with this tag may carry.
     static func maximumFrameBytes(tag: UInt8) -> Int {
         switch tag {
         case binaryQwenTag: QwenRequest.maximumFrameBytes
         case binaryWhisperTag: WhisperRequest.maximumFrameBytes
+        case binaryParakeetTag: ParakeetRequest.maximumFrameBytes
         default: maximumPCMBytes
         }
     }
@@ -81,6 +83,45 @@ enum PCMRequest {
             throw WorkerError.message("Expected nonempty base64 float32 PCM at 16 kHz, at most \(maximumSeconds) seconds")
         }
         return try decodeRawPCM(bytes, maximumSeconds: maximumSeconds)
+    }
+}
+
+/// One Parakeet utterance: PCM, and optionally the vocabulary its decoder favours.
+struct ParakeetRequest: Equatable {
+    static let maximumHeaderBytes = 17 * 1024
+    static let maximumFrameBytes = 4 + maximumHeaderBytes + PCMRequest.maximumPCMBytes
+    static let maximumLineBytes = PCMRequest.maximumLineBytes + maximumHeaderBytes
+
+    let samples: [Float]
+    let vocabulary: [String]
+
+    private struct Header: Decodable {
+        let vocabulary: [String]
+    }
+
+    private struct Payload: Decodable {
+        let pcm: String?
+        let vocabulary: [String]?
+    }
+
+    /// Binary: tag 0x05, then a uint32 LE header length, the JSON header
+    /// `{"vocabulary":[…]}` and raw float32 PCM; or tag 0x01 and the PCM alone.
+    /// JSON: `{"pcm":…,"vocabulary":[…]}`.
+    static func decode(_ line: Data) throws -> Self {
+        switch line.first {
+        case PCMRequest.binaryParakeetTag:
+            let (header, samples) = try HeaderedFrame.split(
+                line.dropFirst(), maximumHeaderBytes: maximumHeaderBytes, as: Header.self,
+                error: "Expected a Parakeet header with a vocabulary")
+            return Self(samples: samples, vocabulary: header.vocabulary)
+        case PCMRequest.binaryPCMTag:
+            return Self(samples: try PCMRequest.decode(line), vocabulary: [])
+        default:
+            guard let payload = try? JSONDecoder().decode(Payload.self, from: line) else {
+                throw WorkerError.message("Expected a Parakeet request with PCM")
+            }
+            return Self(samples: try PCMRequest.decodeBase64(payload.pcm), vocabulary: payload.vocabulary ?? [])
+        }
     }
 }
 

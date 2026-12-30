@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVICE_ID = "com.localvoice.app"
 # The bundle-relative paths of the helpers and data dictation uses.
 LAUNCH_CONFIG = "engine=../Helpers/localvoice-engine\nmic=../Helpers/ctrlspeak-mic\n"
-VAD_SHA256 = "e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720"
+VAD_SHA256 = "07b3e9d41c520f59db3ca3f38fb944eb87e641bc3108ba14254f062b3fd9b24a"
 VAD_CONFIG = "vad=silero_vad.jit\n"
 ENGINE_HELPER = "Contents/Helpers/localvoice-engine"
 # MLX loads its kernels from mlx.metallib beside the executable (Qwen3-ASR).
@@ -423,7 +423,7 @@ Inputs (not acquired by this script):
              --engine-notices, and any FluidAudio_FluidAudio.bundle via
              --engine-resources. A ThirdPartyLicenses/ directory beside the
              license is copied.
-   --vad-artifact: optional Silero VAD v6.2.1 silero_vad.jit
+   --vad-artifact: optional Silero VAD v6.3 silero_vad.jit
                    (SHA-256 {VAD_SHA256});
                    supply its upstream license with --vad-license.
 

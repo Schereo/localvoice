@@ -301,7 +301,7 @@ final class EngineConnection: @unchecked Sendable {
     }
 
     /// A header frame body: uint32 length, the JSON header, then the PCM.
-    static func headed(_ header: [String: String], _ pcm: Data) throws -> Data {
+    static func headed(_ header: [String: Any], _ pcm: Data) throws -> Data {
         let json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys, .withoutEscapingSlashes])
         var body = Data()
         withUnsafeBytes(of: UInt32(json.count).littleEndian) { body.append(contentsOf: $0) }
@@ -428,18 +428,27 @@ enum TranscriptFilters {
     /// Whisper's prompt: the vocabulary, newest words last. Whisper keeps the end of an
     /// oversized prompt, so the oldest words are the ones that fall off here too.
     static func whisperPrompt(_ vocabulary: [String]) -> String {
+        newestWords(vocabulary, separatorBytes: 2, limit: "Whisper prompt").joined(separator: ", ")
+    }
+
+    /// Parakeet's terms, sent as a JSON list: two quotes and a comma around each.
+    static func parakeetTerms(_ vocabulary: [String]) -> [String] {
+        newestWords(vocabulary, separatorBytes: 3, limit: "Parakeet")
+    }
+
+    private static func newestWords(_ vocabulary: [String], separatorBytes: Int, limit: String) -> [String] {
         var words: [String] = []
         var bytes = 0
         for word in vocabulary.reversed() {
-            let cost = wireBytes(word) + (words.isEmpty ? 0 : 2)
+            let cost = wireBytes(word) + (words.isEmpty ? 0 : separatorBytes)
             if cost > maximumPromptBytes - bytes {
-                dictationLog.warning("Vocabulary exceeds the Whisper prompt limit; the oldest words are left out.")
+                dictationLog.warning("Vocabulary exceeds the \(limit) limit; the oldest words are left out.")
                 break
             }
             bytes += cost
             words.append(word)
         }
-        return words.reversed().joined(separator: ", ")
+        return words.reversed()
     }
 
     /// Qwen's context prompt: the vocabulary, cut at a whole word to fit the helper.
@@ -461,15 +470,18 @@ enum TranscriptFilters {
 
 // MARK: - The models
 
-/// Parakeet (Ultra, Redux): one utterance per request, no language, no vocabulary.
+/// Parakeet (Ultra, Redux): one utterance per request with the vocabulary, no language.
 class ParakeetBackend: SpeechBackend {
     let connection: EngineConnection
+    /// Read per utterance, so vocabulary edits apply at once.
+    let vocabulary: () -> [String]
     var supportsForcedLanguage: Bool { false }
     var supportsStreaming: Bool { false }
     var streamingChunkMilliseconds: Int { 0 }
 
-    init(connection: EngineConnection) {
+    init(connection: EngineConnection, vocabulary: @escaping () -> [String] = { [] }) {
         self.connection = connection
+        self.vocabulary = vocabulary
     }
 
     func load() throws { try connection.load() }
@@ -477,13 +489,17 @@ class ParakeetBackend: SpeechBackend {
     func close() { connection.close() }
 
     /// One PCM request: a binary frame, or JSON.
-    func pcmRequest(_ samples: ArraySlice<Float>) throws -> String {
+    func pcmRequest(_ samples: ArraySlice<Float>, terms: [String] = []) throws -> String {
         let pcm = try EngineConnection.rawPCM(samples)
         let payload: Data
         if try connection.prepare() {
-            payload = EngineConnection.frame(tag: 0x01, pcm)
+            payload = terms.isEmpty
+                ? EngineConnection.frame(tag: 0x01, pcm)
+                : EngineConnection.frame(tag: 0x05, try EngineConnection.headed(["vocabulary": terms], pcm))
         } else {
-            payload = try EngineConnection.jsonLine(["pcm": pcm.base64EncodedString()])
+            var request: [String: Any] = ["pcm": pcm.base64EncodedString()]
+            if !terms.isEmpty { request["vocabulary"] = terms }
+            payload = try EngineConnection.jsonLine(request)
         }
         return try text(connection.exchange(payload))
     }
@@ -493,8 +509,9 @@ class ParakeetBackend: SpeechBackend {
     }
 
     func transcribe(_ samples: [Float], language: String) throws -> String {
+        let terms = TranscriptFilters.parakeetTerms(vocabulary())
         // Equal parts: a fixed 30 s split can leave a tail below FluidAudio's minimum.
-        try AudioSplitting.evenly(samples).map { try pcmRequest($0) }.filter { !$0.isEmpty }.joined(separator: " ")
+        return try AudioSplitting.evenly(samples).map { try pcmRequest($0, terms: terms) }.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     func startStream(language: String) throws { throw EngineError.requestFailed }
@@ -709,7 +726,7 @@ enum SpeechBackends {
         switch variant {
         case "qwen": return PromptedBackend(connection: connection, kind: .qwen, vocabulary: vocabulary)
         case "whisper": return PromptedBackend(connection: connection, kind: .whisper, vocabulary: vocabulary)
-        default: return ParakeetBackend(connection: connection)
+        default: return ParakeetBackend(connection: connection, vocabulary: vocabulary)
         }
     }
 }

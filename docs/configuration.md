@@ -186,9 +186,15 @@ the oldest (first) entries silently fall off. Whisper's control-token
 strings such as `<|endoftext|>` are removed from the list.
 
 Qwen3-ASR receives the same list as its *context*, the prompt it was trained
-to take domain terms from. Parakeet and Nemotron ignore the list. While one of
-them is in use, Settings greys **Vocabulary** out, names a model that reads
-it, and leaves the saved words untouched.
+to take domain terms from.
+
+Parakeet Ultra and Redux take no prompt. They favour the listed words while
+decoding, in every language they transcribe. Words under three letters are
+ignored, and past 16 KiB the oldest entries fall off. The more unusual a word
+sounds next to its spelling, the less this helps.
+
+Nemotron ignores the list. While it is in use, Settings greys **Vocabulary**
+out, names a model that reads it, and leaves the saved words untouched.
 
 ### `live-preview`
 

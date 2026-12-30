@@ -5,7 +5,7 @@ The release workflow runs this after the disk image is signed and notarized:
 
   SPARKLE_ED_PRIVATE_KEY=… scripts/make-appcast.py --channel release --tag v1.4.0 \\
       --build-number 312 --dmg build/LocalVoice-v1.4.0-arm64.dmg --notes notes.md \\
-      --sparkle build/sparkle/2.10.1 --out build/updates
+      --sparkle build/sparkle/2.11.2 --out build/updates
 
 It downloads the disk images of the last few releases of the same channel that
 already ship the updater (they have an appcast.xml), lets Sparkle's

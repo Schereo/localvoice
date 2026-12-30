@@ -38,9 +38,9 @@ SPEC.loader.exec_module(staging)
 SPARKLE_PUBLIC_KEY = "BWe3PVy/ap6CRQquFjr+TiR8+1UXLHb5gxoBpvyPBnM="
 # Parts of Sparkle.framework a non-sandboxed app never uses at run time.
 SPARKLE_UNUSED = ("XPCServices", "Headers", "PrivateHeaders", "Modules")
-# Silero VAD v6.2.1, as pinned for the weights (staging.VAD_SHA256): its license text
+# Silero VAD v6.3, as pinned for the weights (staging.VAD_SHA256): its license text
 # ships beside them, on this path as on build-app.py's.
-VAD_SOURCE = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.1"
+VAD_SOURCE = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3"
 VAD_LICENSE_SHA256 = "2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b"
 # The identity of tagged releases (build.yml's release channel). Only other identities,
 # such as the dev pre-releases' com.localvoice.dev, get the dev-only overrides.
@@ -128,7 +128,7 @@ def fetch_vad(destination):
     """The pinned Silero VAD weights and their license text, downloaded once."""
     destination.mkdir(parents=True, exist_ok=True)
     weights = fetch_checked(f"{VAD_SOURCE}/src/silero_vad/data/silero_vad.jit",
-                            destination / "silero_vad.jit", staging.VAD_SHA256, 2_272_526)
+                            destination / "silero_vad.jit", staging.VAD_SHA256, 2_241_404)
     license_text = fetch_checked(f"{VAD_SOURCE}/LICENSE", destination / "Silero-VAD-LICENSE",
                                  VAD_LICENSE_SHA256, 16_384)
     return weights, license_text

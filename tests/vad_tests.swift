@@ -1,17 +1,17 @@
 import Foundation
 
 // Usage: vad-tests [silero_vad.jit]
-// The Swift Silero VAD against the NumPy implementation it replaces: the probabilities in
-// tests/fixtures/silero-vad-vectors.json were computed by utils/localvoice_vad.py over the
-// pinned v6.2.1 weights for syntheticSignal(). Without the weights (scripts/check.sh finds
+// The Swift Silero VAD against the upstream model: the probabilities in
+// tests/fixtures/silero-vad-vectors.json were computed by PyTorch from the pinned v6.3
+// silero_vad.jit for syntheticSignal(). Without the weights (scripts/check.sh finds
 // them in build/dev or LOCALVOICE_VAD_PATH) that comparison is skipped, not failed.
 @main
 struct SileroVADTests {
     static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
     /// Integer arithmetic only, so Python and Swift build the same float32 input: LCG noise
-    /// at ±0.01 with a gliding pulse train (100-159 samples) under a syllable-like envelope
-    /// from 0.5 s to 2.5 s.
+    /// at ±0.01 with a gliding train of ringing pulses (130-189 samples apart) under a
+    /// syllable-like envelope from 0.5 s to 2.5 s.
     static func syntheticSignal(count: Int = 48_000) -> [Float] {
         var state: Int64 = 12345
         var phase = 0
@@ -20,9 +20,10 @@ struct SileroVADTests {
             state = (state * 1_103_515_245 + 12345) % 2_147_483_648
             var value = Int((state >> 16) % 2001) - 1000
             if 8000 <= index && index < 40000 {
-                let period = 100 + (index / 160) % 60
+                let period = 130 + (index / 160) % 60
                 phase = (phase + 1) % period
-                let pulse = phase < 4 ? 30000 : -400
+                let ring = phase < 80 ? 30000 * (80 - phase) / 80 : 0
+                let pulse = (phase / 14) % 2 == 0 ? ring : -ring
                 let syllable = (index / 250) % 16
                 let envelope = syllable < 8 ? syllable : 16 - syllable
                 value += pulse * envelope / 8
@@ -54,7 +55,7 @@ struct SileroVADTests {
             ("tensors are read from a stored ZIP archive", {
                 // zip -0 stores every entry uncompressed, as TorchScript does.
                 let scratch = scratchDirectory("vad-zip")
-                let data = scratch.appendingPathComponent("VADr_v6_10_25_noths_re/data", isDirectory: true)
+                let data = scratch.appendingPathComponent("silero_vad/data", isDirectory: true)
                 try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
                 for (_, entry, count) in SileroVAD.tensorSpecs {
                     try Data(count: count * 4).write(to: data.appendingPathComponent(entry))
@@ -63,7 +64,7 @@ struct SileroVADTests {
                 let zip = Process()
                 zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
                 zip.currentDirectoryURL = scratch
-                zip.arguments = ["-q", "-0", "-r", "model.zip", "VADr_v6_10_25_noths_re"]
+                zip.arguments = ["-q", "-0", "-r", "model.zip", "silero_vad"]
                 try zip.run()
                 zip.waitUntilExit()
                 try expectEqual(zip.terminationStatus, 0, "zip")
@@ -75,7 +76,7 @@ struct SileroVADTests {
                     throw TestFailure(description: "accepted a non-archive")
                 } catch SileroVADError.archive {}
             }),
-            ("probabilities match the NumPy implementation", {
+            ("probabilities match the upstream model", {
                 guard let url = weights() else {
                     // CI fetches the weights first and sets this: there, a skip would
                     // let an implementation that returns 0.5 for everything pass.
@@ -100,7 +101,7 @@ struct SileroVADTests {
                     }
                     try expect(worst < 1e-4, "largest difference \(worst)")
                     try expectEqual(expected.count, 93)
-                    try expect(expected.filter { $0 >= 0.5 }.count == 4, "the fixture has speech blocks")
+                    try expectEqual(expected.filter { $0 >= 0.5 }.count, 64, "speech blocks in the fixture")
                     if pass == 0 { vad.resetStates() }  // the second pass must repeat the first
                 }
             }),

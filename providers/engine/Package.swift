@@ -8,12 +8,12 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            exact: "0.18.4",
+            exact: "0.18.8",
             traits: []
         ),
         // Only the Qwen3ASR product (MLX backend) is used. The manifest also declares the
         // CSpeechCore binary target, which SwiftPM fetches and verifies but never links here.
-        .package(url: "https://github.com/soniqo/speech-swift", exact: "0.0.30"),
+        .package(url: "https://github.com/soniqo/speech-swift", exact: "0.0.31"),
     ],
     targets: [
         .executableTarget(

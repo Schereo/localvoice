@@ -8,6 +8,7 @@ enum ProtocolTests {
         try testBinaryFrames()
         try testMaximumDuration()
         try testLanguages()
+        try testParakeetRequests()
         try testQwenRequests()
         try testQwenFrames()
         testQwenRepetitions()
@@ -135,6 +136,36 @@ enum ProtocolTests {
         expect(json[1] == EventReply(event: "result", text: "1.0\n", error: nil, binary: nil), "wrong result")
         expect(json[3] == EventReply(event: "error", text: nil, error: "inference failed", binary: nil), "wrong error")
         expect(json[4] == json[1] && calls == 3, "worker did not recover")
+    }
+
+    static func testParakeetRequests() throws {
+        let pcm = Data([0, 0, 128, 63, 0, 0, 0, 191]) // [1.0, -0.5]
+        let encoded = pcm.base64EncodedString()
+        let header = #"{"vocabulary":["LocalVoice","Überprüfung"]}"#
+        let expected = ParakeetRequest(samples: [1, -0.5], vocabulary: ["LocalVoice", "Überprüfung"])
+        let plain = ParakeetRequest(samples: [1, -0.5], vocabulary: [])
+        let tag = Data([PCMRequest.binaryParakeetTag])
+        try expect(ParakeetRequest.decode(tag + qwenPayload(header: header, pcm: pcm)) == expected, "wrong binary request")
+        try expect(ParakeetRequest.decode(Data([PCMRequest.binaryPCMTag]) + pcm) == plain, "bare PCM refused")
+        try expect(ParakeetRequest.decode(Data(#"{"pcm":"\#(encoded)","vocabulary":["LocalVoice","Überprüfung"]}"#.utf8)) == expected,
+                   "wrong JSON request")
+        try expect(ParakeetRequest.decode(Data(#"{"pcm":"\#(encoded)"}"#.utf8)) == plain, "vocabulary must be optional")
+
+        let long = #"{"vocabulary":["\#(String(repeating: "x", count: ParakeetRequest.maximumHeaderBytes))"]}"#
+        for invalid in [tag, tag + qwenPayload(header: "{}", pcm: pcm), tag + qwenPayload(header: long, pcm: pcm),
+                        tag + qwenPayload(header: header, pcm: Data()), Data("{}".utf8), Data("invalid".utf8)] {
+            do {
+                _ = try ParakeetRequest.decode(invalid)
+            } catch WorkerError.message { continue }
+            preconditionFailure("invalid Parakeet request accepted")
+        }
+
+        let full = frame(tag: PCMRequest.binaryParakeetTag,
+                         payload: qwenPayload(header: header, pcm: Data(count: PCMRequest.maximumPCMBytes)))
+        var chunks = [full, Data()].makeIterator()
+        var reader = LineReader(limit: ParakeetRequest.maximumLineBytes, nextChunk: { chunks.next() ?? Data() })
+        guard case .bytes(let body)? = try reader.next() else { preconditionFailure("30 seconds with a vocabulary refused") }
+        try expect(ParakeetRequest.decode(body).samples.count == 480_000, "wrong length")
     }
 
     static func expectInvalidQwen(_ line: Data, _ message: String) {

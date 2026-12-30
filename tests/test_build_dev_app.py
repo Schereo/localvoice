@@ -137,7 +137,7 @@ class LicenseTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1] / "scripts/build-dev-app.py").read_text()
         self.assertIn('legal / "Silero-VAD-LICENSE"', source)
         self.assertEqual(len(build.VAD_LICENSE_SHA256), 64)
-        self.assertIn("v6.2.1", build.VAD_SOURCE)
+        self.assertIn("v6.3", build.VAD_SOURCE)
 
     def test_a_changed_download_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

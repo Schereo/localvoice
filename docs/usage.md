@@ -76,8 +76,8 @@ result is byte-for-byte the same either way. Details:
 
 Teach the transcriber your names and jargon: add them under **Vocabulary**
 in Settings › Dictation, or run `defaults write com.localvoice.app vocabulary "Ada, ctrlSPEAK, MLX"`. The words are fed to Whisper or Qwen3-ASR as context before every
-recording, which biases it strongly toward their exact spelling. Parakeet and
-Nemotron ignore the list; while one of them is in use, Settings greys
-**Vocabulary** out and keeps the words for later. Edits apply from the next
+recording, which biases it strongly toward their exact spelling. Parakeet
+favours them while decoding. Nemotron ignores the list; while it is in use,
+Settings greys **Vocabulary** out and keeps the words for later. Edits apply from the next
 recording. Details:
 [configuration.md](configuration.md#vocabulary).
