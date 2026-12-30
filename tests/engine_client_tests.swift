@@ -193,6 +193,24 @@ struct EngineClientTests {
                 try expectEqual(try backend.transcribe(full(400, 0.1), language: "auto"), "400 samples")
                 try expectEqual(fixture.requests()[0]["framing"] as? String, "json")
             }),
+            ("the vocabulary replaces words that sound like it, and no others", {
+                let terms = ["Kyrok", "Analytichem", "hesse", "Konapharma", "Anna Meyer", "Clara", "C#", "東京"]
+                for (heard, written) in [
+                    ("Kairock, Analyticum, Kona Pharma.", "Kyrok, Analytichem, Konapharma."),
+                    ("Bei Kairog und Kairok: Conafarma!", "Bei Kyrok und Kyrok: Konapharma!"),
+                    ("Kona-Pharma ruft Ana Maier an", "Konapharma ruft Anna Meyer an"),
+                    ("Hesse und KYROK", "Hesse und KYROK"),
+                    ("Die Kirche in Kairo, die Kunden in Hessen und Essen.", "Die Kirche in Kairo, die Kunden in Hessen und Essen."),
+                    ("mit analytischem Blick", "mit analytischem Blick"),
+                    ("Kona. Pharma", "Kona. Pharma"),
+                    ("Kona Farmer. Kona, Pharma, Konafama", "Konapharma. Konapharma, Konapharma"),
+                    ("Klara wird klarer, Anna, Meyer", "Clara wird klarer, Anna, Meyer"),
+                    ("", ""),
+                ] {
+                    try expectEqual(SoundAlikes.correct(heard, vocabulary: terms), written)
+                }
+                try expectEqual(SoundAlikes.correct("Kairock", vocabulary: []), "Kairock")
+            }),
             ("Parakeet: the vocabulary goes with every request, edits apply at once", {
                 for binary in [true, false] {
                     let fixture = EngineFixture()
