@@ -16,8 +16,9 @@ does it in Swift.
 ### Added
 
 - Vocabulary works with Parakeet Ultra and Parakeet Redux. They favour the
-  listed words while decoding, in German too. Words under three letters are
-  ignored. Nemotron still takes no vocabulary.
+  listed words while decoding, and words in the result that sound like a
+  listed one get its spelling: "Kairock" becomes "Kyrok". Words under three
+  letters are ignored. Nemotron still takes no vocabulary.
 
 ### Changed
 

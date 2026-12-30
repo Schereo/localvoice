@@ -189,9 +189,12 @@ Qwen3-ASR receives the same list as its *context*, the prompt it was trained
 to take domain terms from.
 
 Parakeet Ultra and Redux take no prompt. They favour the listed words while
-decoding, in every language they transcribe. Words under three letters are
-ignored, and past 16 KiB the oldest entries fall off. The more unusual a word
-sounds next to its spelling, the less this helps.
+decoding. Words under three letters are ignored, and past 16 KiB the oldest
+entries fall off. Then every word in the result that sounds like a listed one,
+read as German, gets its spelling: "Kairock" becomes "Kyrok", "Kona Pharma"
+becomes "Konapharma". In long words one vowel may differ, and a barely heard
+"r" does not count ("Kona Farmer"). A word that only resembles a listed one
+stays as it is, so "Hessel" does not become "Hesse".
 
 Nemotron ignores the list. While it is in use, Settings greys **Vocabulary**
 out, names a model that reads it, and leaves the saved words untouched.

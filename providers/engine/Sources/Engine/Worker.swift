@@ -108,10 +108,12 @@ enum Worker {
             encoderPrecision: .int8, encoderComputeUnits: .cpuAndGPU
         )
         let manager = AsrManager(models: models)
+        // FluidAudio's default of 4.5 breaks words that merely start like a term.
+        let vocabularyWeight: Float = 3
         return { data in
             let request = try ParakeetRequest.decode(data)
             func text(favouring vocabulary: [String]) async throws -> String {
-                await manager.setCustomVocabulary(vocabulary.map { CustomVocabularyTerm(text: $0) })
+                await manager.setCustomVocabulary(vocabulary.map { CustomVocabularyTerm(text: $0, weight: vocabularyWeight) })
                 var state = try TdtDecoderState(decoderLayers: version.decoderLayers)
                 return try await manager.transcribe(request.samples, decoderState: &state).text
             }

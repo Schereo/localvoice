@@ -67,7 +67,7 @@ One utterance per request; decoder state is fresh for each. Nemotron Unified tak
 | `{"pcm":"..."}` | tag `0x01`, payload: the PCM |
 | `{"pcm":"...","vocabulary":["LocalVoice","Qwen"]}` (Parakeet only) | tag `0x05`, payload: uint32 LE header length, the header `{"vocabulary":["LocalVoice","Qwen"]}` (UTF-8 JSON, at most 17 KiB), then the PCM |
 
-The vocabulary applies to its request alone. FluidAudio favours its words while Parakeet decodes (`AsrManager.setCustomVocabulary`): a token that starts or continues one gets a fixed bonus. Words under three letters are ignored. The bonus can turn silence into words, so each such request is decoded without it first and stays empty if that finds nothing. FluidAudio has no such bias for Nemotron Unified.
+The vocabulary applies to its request alone. FluidAudio favours its words while Parakeet decodes (`AsrManager.setCustomVocabulary`): a token that starts or continues one gets a fixed bonus, 3 instead of FluidAudio's 4.5, which broke words that merely start like a term. Words under three letters are ignored. The bonus can turn silence into words, so each such request is decoded without it first and stays empty if that finds nothing. FluidAudio has no such bias for Nemotron Unified.
 
 ### Qwen3-ASR
 
