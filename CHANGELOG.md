@@ -11,6 +11,8 @@ does it in Swift.
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-12-30
+
 ### Added
 
 - Vocabulary works with Parakeet Ultra and Parakeet Redux. They favour the
@@ -664,7 +666,8 @@ core and grows its error log by gigabytes a day.
 - Pre-speech onset buffer, so a soft word onset is no longer clipped.
 - Clipboard fallback when no focused field can take the text.
 
-[Unreleased]: https://github.com/Schereo/localvoice/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/Schereo/localvoice/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/Schereo/localvoice/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Schereo/localvoice/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Schereo/localvoice/compare/v1.4.0...v2.0.0
 [1.4.0]: https://github.com/Schereo/localvoice/compare/v1.3.0...v1.4.0
