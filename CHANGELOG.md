@@ -17,7 +17,7 @@ does it in Swift.
 
 - Vocabulary works with Parakeet Ultra and Parakeet Redux. They favour the
   listed words while decoding, and words in the result that sound like a
-  listed one get its spelling: "Kairock" becomes "Kyrok". Words under three
+  listed one get its spelling: "Superbase" becomes "Supabase". Words under three
   letters are ignored. Nemotron still takes no vocabulary.
 
 ### Changed
