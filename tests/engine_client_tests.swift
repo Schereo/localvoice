@@ -194,22 +194,22 @@ struct EngineClientTests {
                 try expectEqual(fixture.requests()[0]["framing"] as? String, "json")
             }),
             ("the vocabulary replaces words that sound like it, and no others", {
-                let terms = ["Kyrok", "Analytichem", "hesse", "Konapharma", "Anna Meyer", "Clara", "C#", "東京"]
+                let terms = ["Mylok", "Ibuprofen", "kasse", "Lunapharma", "Anna Meyer", "Clara", "C#", "東京"]
                 for (heard, written) in [
-                    ("Kairock, Analyticum, Kona Pharma.", "Kyrok, Analytichem, Konapharma."),
-                    ("Bei Kairog und Kairok: Conafarma!", "Bei Kyrok und Kyrok: Konapharma!"),
-                    ("Kona-Pharma ruft Ana Maier an", "Konapharma ruft Anna Meyer an"),
-                    ("Hesse und KYROK", "Hesse und KYROK"),
-                    ("Die Kirche in Kairo, die Kunden in Hessen und Essen.", "Die Kirche in Kairo, die Kunden in Hessen und Essen."),
-                    ("mit analytischem Blick", "mit analytischem Blick"),
-                    ("Kona. Pharma", "Kona. Pharma"),
-                    ("Kona Farmer. Kona, Pharma, Konafama", "Konapharma. Konapharma, Konapharma"),
+                    ("Mailock, Ibuprofin, Luna Pharma.", "Mylok, Ibuprofen, Lunapharma."),
+                    ("Bei Mailog und Mailok: Lunafarma!", "Bei Mylok und Mylok: Lunapharma!"),
+                    ("Luna-Pharma ruft Ana Maier an", "Lunapharma ruft Anna Meyer an"),
+                    ("Kasse und MYLOK", "Kasse und MYLOK"),
+                    ("Die Messe in Mailand, die Kassen und Tassen.", "Die Messe in Mailand, die Kassen und Tassen."),
+                    ("mit ibuprofenfreiem Gel", "mit ibuprofenfreiem Gel"),
+                    ("Luna. Pharma", "Luna. Pharma"),
+                    ("Luna Farmer. Luna, Pharma, Lunafama", "Lunapharma. Lunapharma, Lunapharma"),
                     ("Klara wird klarer, Anna, Meyer", "Clara wird klarer, Anna, Meyer"),
                     ("", ""),
                 ] {
                     try expectEqual(SoundAlikes.correct(heard, vocabulary: terms), written)
                 }
-                try expectEqual(SoundAlikes.correct("Kairock", vocabulary: []), "Kairock")
+                try expectEqual(SoundAlikes.correct("Mailock", vocabulary: []), "Mailock")
             }),
             ("Parakeet: the vocabulary goes with every request, edits apply at once", {
                 for binary in [true, false] {

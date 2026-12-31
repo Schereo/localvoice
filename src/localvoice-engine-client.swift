@@ -471,7 +471,7 @@ enum TranscriptFilters {
 // MARK: - Vocabulary by sound
 
 /// Puts the vocabulary's spelling where the model wrote a word that sounds the same:
-/// "Kairock" becomes "Kyrok", "Kona Pharma" becomes "Konapharma". The sounds are German.
+/// "Mailock" becomes "Mylok", "Luna Pharma" becomes "Lunapharma". The sounds are German.
 enum SoundAlikes {
     private static let vowels = Set("aeiouäöüAO")
     // Longest spellings first. Capitals are single sounds: S (sch), A (ei), O (eu).
@@ -524,7 +524,7 @@ enum SoundAlikes {
         }
     }
 
-    /// The same sounds, or in a long word all but one vowel ("Analyticum", "Analytichem").
+    /// The same sounds, or in a long word all but one vowel ("Ibuprofin", "Ibuprofen").
     private static func alike(_ heard: [Character], _ term: [Character], minimum: Int) -> Bool {
         guard heard.count == term.count, heard.count >= minimum else { return false }
         if heard == term { return true }

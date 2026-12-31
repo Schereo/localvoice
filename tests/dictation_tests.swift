@@ -489,17 +489,17 @@ struct DictationTests {
                  var before = field
                  field = "Mein Entwurf: Ich war bei Cairo"
                  stream.userEdited(from: before, to: field)
-                 update("Ich war bei Kyrok")
-                 try expectEqual(field, "Mein Entwurf: Ich war bei Kyrok")
+                 update("Ich war bei Mylok")
+                 try expectEqual(field, "Mein Entwurf: Ich war bei Mylok")
                  before = field
-                 field = "Mein Entwurf: Ich war bei KYROK"
+                 field = "Mein Entwurf: Ich war bei MYLOK"
                  stream.userEdited(from: before, to: field)
-                 update("Ich war gestern bei Kyrok und Orca")
-                 try expectEqual(field, "Mein Entwurf: Ich war bei KYROK und Orca")
-                 update("Ich war gestern bei Kyrok und Orca")
+                 update("Ich war gestern bei Mylok und Orca")
+                 try expectEqual(field, "Mein Entwurf: Ich war bei MYLOK und Orca")
+                 update("Ich war gestern bei Mylok und Orca")
                  update("Ich war gestern")
-                 update("Ich war gestern bei Kyrok und Orca. Danach war ich zu Hause.")
-                 try expectEqual(field, "Mein Entwurf: Ich war bei KYROK und Orca. Danach war ich zu Hause.")
+                 update("Ich war gestern bei Mylok und Orca. Danach war ich zu Hause.")
+                 try expectEqual(field, "Mein Entwurf: Ich war bei MYLOK und Orca. Danach war ich zu Hause.")
 
                  let selection = NSRange(location: 1, length: 4)
                  let append = NSRange(location: field.utf16.count, length: 0)
